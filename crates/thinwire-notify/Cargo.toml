@@ -39,12 +39,12 @@ zbus = { version = "5", default-features = false, features = [
 # writes the app id key with a safe API: the workspace forbids unsafe.
 # MIT or Apache-2.0, the windows-rs versions that Cargo.lock already has.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
   "Data_Xml_Dom",
   "Foundation",
   "UI_Notifications",
 ] }
-windows-registry = "0.100"
+windows-registry = "0.101"
 
 # macOS: UNUserNotificationCenter with a safe API: the workspace forbids
 # unsafe (#161). It needs a bundle id and a code signature; `cargo run`
