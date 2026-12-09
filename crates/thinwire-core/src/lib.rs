@@ -14,6 +14,7 @@ compile_error!(
 );
 
 mod clock;
+pub mod control;
 mod core;
 pub mod demo;
 pub mod instance;

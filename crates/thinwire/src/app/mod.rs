@@ -6,6 +6,7 @@ mod audio;
 mod auth;
 mod bot_keyboard;
 mod chat_details;
+mod control;
 mod dock;
 mod emoji_picker;
 mod emoji_table;
@@ -442,6 +443,8 @@ impl ThinwireApp {
         close_on_stop_signal(runtime.handle(), ctx.clone());
         let wake = ctx.clone();
         startup::listen_for_show(move || wake.request_repaint());
+        let wake = ctx.clone();
+        startup::listen_for_control(move || wake.request_repaint());
         let clicks = Arc::new(Mutex::new(Vec::new()));
         let clicked = Arc::clone(&clicks);
         let wake = ctx.clone();
@@ -763,6 +766,7 @@ impl eframe::App for ThinwireApp {
             self.core.dispatch(Intent::SetNetworkCost(cost));
         }
         self.raise_for_show(ctx, frame);
+        control::serve(&self.core, ctx, self.close_gate != CloseGate::Open);
         if theme_mode::follow_os_live(ctx, self.core.view().theme(), &mut self.last_os_theme) {
             ctx.request_repaint();
         }

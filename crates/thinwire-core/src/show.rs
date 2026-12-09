@@ -124,6 +124,46 @@ fn pipe_stem(lock_path: &Path) -> String {
     format!("thinwire-instance-{hash:016x}")
 }
 
+/// One local endpoint next to `instance.lock`: a Unix socket file, or a
+/// named pipe on Windows. The show endpoint and the control endpoint
+/// ([`crate::control`]) each have one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Endpoint {
+    /// The socket file. Windows makes no file.
+    #[cfg_attr(windows, allow(dead_code))]
+    socket: PathBuf,
+    /// The path that names the pipe on Windows ([`pipe_stem`]).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pipe_key: PathBuf,
+}
+
+impl Endpoint {
+    /// The endpoint of a second launch. Its pipe name comes from the lock
+    /// path, as in every earlier build.
+    pub(crate) fn show(lock_path: &Path) -> Self {
+        Self {
+            socket: socket_path(lock_path),
+            pipe_key: lock_path.to_path_buf(),
+        }
+    }
+
+    /// An endpoint with the file name `file_name` next to the lock. Its
+    /// pipe name comes from that path, so it is not the show pipe.
+    pub(crate) fn beside(lock_path: &Path, file_name: &str) -> Self {
+        let socket = lock_path.with_file_name(file_name);
+        Self {
+            pipe_key: socket.clone(),
+            socket,
+        }
+    }
+
+    /// The socket file. Windows makes no file there.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn socket(&self) -> &Path {
+        &self.socket
+    }
+}
+
 /// Shared listener state. The UI thread and the listener thread both use it.
 struct State {
     closing: AtomicBool,
@@ -201,15 +241,20 @@ impl ShowListener {
     ///
     /// The endpoint is already in use, or it could not be created.
     pub fn spawn(lock_path: &Path) -> io::Result<Self> {
-        let listener = transport::bind(lock_path)?;
+        let endpoint = Endpoint::show(lock_path);
+        let listener = transport::bind(&endpoint)?;
         let state = Arc::new(State::new());
         let thread_state = Arc::clone(&state);
         let spawned = thread::Builder::new()
             .name("thinwire-instance-show".into())
-            .spawn(move || transport::serve(listener, thread_state));
+            .spawn(move || {
+                transport::serve(listener, move |mut stream| {
+                    server_exchange(&mut stream, &thread_state);
+                });
+            });
         if let Err(error) = spawned {
             tracing::warn!(%error, "the show listener thread did not start");
-            let _ = transport::release_after_failed_start(lock_path);
+            let _ = transport::release_after_failed_start(&endpoint);
             return Err(error);
         }
         Ok(Self { state })
@@ -247,7 +292,7 @@ pub fn ask(lock_path: &Path) -> ShowReply {
 }
 
 fn ask_within(lock_path: &Path, limit: Duration) -> ShowReply {
-    match transport::connect(lock_path, limit) {
+    match transport::connect(&Endpoint::show(lock_path), limit) {
         Ok(mut stream) => client_exchange(&mut stream, limit),
         Err(error) => {
             tracing::debug!(%error, "show request got no connection");
@@ -307,7 +352,11 @@ fn read_message(stream: &mut impl Read, deadline: Instant) -> Vec<u8> {
     buf[..len].to_vec()
 }
 
-fn write_all_bounded(stream: &mut impl Write, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+pub(crate) fn write_all_bounded(
+    stream: &mut impl Write,
+    bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
     let mut sent = 0;
     while sent < bytes.len() {
         if Instant::now() >= deadline {
@@ -331,7 +380,7 @@ fn write_all_bounded(stream: &mut impl Write, bytes: &[u8], deadline: Instant) -
 }
 
 /// Sleep a short step, and stop when `deadline` has passed.
-fn pause_until(deadline: Instant) -> bool {
+pub(crate) fn pause_until(deadline: Instant) -> bool {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return false;
@@ -341,59 +390,61 @@ fn pause_until(deadline: Instant) -> bool {
 }
 
 #[cfg(unix)]
-mod transport {
+pub(crate) mod transport {
     use std::fs;
     use std::io::{self, ErrorKind};
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
-    use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{State, server_exchange, socket_path};
+    use super::Endpoint;
 
-    pub(super) fn connect(lock_path: &Path, limit: Duration) -> io::Result<UnixStream> {
+    /// One accepted or connected stream. It does not block.
+    pub(crate) type Stream = UnixStream;
+    pub(crate) fn connect(endpoint: &Endpoint, limit: Duration) -> io::Result<UnixStream> {
         // `limit` bounds the read and the write after this returns. A pathname
         // connect has no timeout in `std`: it returns at once, or it blocks
         // while the listener queue is full. This crate forbids unsafe code, so
         // the call stays blocking.
         let _ = limit;
-        let stream = UnixStream::connect(socket_path(lock_path))?;
+        let stream = UnixStream::connect(endpoint.socket())?;
         stream.set_nonblocking(true)?;
         Ok(stream)
     }
 
-    pub(super) fn bind(lock_path: &Path) -> io::Result<UnixListener> {
-        let path = socket_path(lock_path);
-        clear_stale_socket(&path)?;
-        let listener = UnixListener::bind(&path)?;
-        if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+    pub(crate) fn bind(endpoint: &Endpoint) -> io::Result<UnixListener> {
+        let path = endpoint.socket();
+        clear_stale_socket(path)?;
+        let listener = UnixListener::bind(path)?;
+        if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
             drop(listener);
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(path);
             return Err(error);
         }
         Ok(listener)
     }
 
-    pub(super) fn serve(listener: UnixListener, state: Arc<State>) {
+    /// Give each accepted stream to `handle`, on this thread. It never
+    /// returns.
+    pub(crate) fn serve(listener: UnixListener, mut handle: impl FnMut(UnixStream)) {
         loop {
             match listener.accept() {
                 Ok((stream, _)) => {
                     if stream.set_nonblocking(true).is_ok() {
-                        let mut stream = stream;
-                        server_exchange(&mut stream, &state);
+                        handle(stream);
                     }
                 }
                 Err(error) => {
-                    tracing::debug!(%error, "show listener did not accept");
+                    tracing::debug!(%error, "a local endpoint did not accept");
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
         }
     }
 
-    pub(super) fn release_after_failed_start(lock_path: &Path) -> io::Result<()> {
-        clear_stale_socket(&socket_path(lock_path))
+    pub(crate) fn release_after_failed_start(endpoint: &Endpoint) -> io::Result<()> {
+        clear_stale_socket(endpoint.socket())
     }
 
     /// Remove a socket that refuses a connect. A live listener, a symlink,
@@ -407,7 +458,7 @@ mod transport {
         if !meta.file_type().is_socket() {
             return Err(io::Error::new(
                 ErrorKind::AlreadyExists,
-                "instance.show exists and is not a socket",
+                "the endpoint file exists and is not a socket",
             ));
         }
         match UnixStream::connect(path) {
@@ -415,7 +466,7 @@ mod transport {
                 drop(stream);
                 Err(io::Error::new(
                     ErrorKind::AddrInUse,
-                    "the show socket is already listening",
+                    "the endpoint socket is already listening",
                 ))
             }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -428,28 +479,26 @@ mod transport {
 }
 
 #[cfg(windows)]
-mod transport {
+pub(crate) mod transport {
     use std::io;
-    use std::path::Path;
-    use std::sync::Arc;
     use std::time::Duration;
 
     use interprocess::ConnectWaitMode;
     use interprocess::local_socket::prelude::*;
-    use interprocess::local_socket::{
-        ConnectOptions, GenericNamespaced, Listener, ListenerOptions,
-    };
+    use interprocess::local_socket::{ConnectOptions, GenericNamespaced, ListenerOptions};
     use interprocess::os::windows::local_socket::ListenerOptionsExt;
     use interprocess::os::windows::security_descriptor::SecurityDescriptor;
     use widestring::u16cstr;
 
-    use super::{State, pipe_stem, server_exchange};
+    use super::{Endpoint, pipe_stem};
 
-    pub(super) fn connect(
-        lock_path: &Path,
-        limit: Duration,
-    ) -> io::Result<interprocess::local_socket::Stream> {
-        let stem = pipe_stem(lock_path);
+    /// One accepted or connected stream. It does not block.
+    pub(crate) type Stream = interprocess::local_socket::Stream;
+    /// The bound endpoint.
+    pub(crate) type Listener = interprocess::local_socket::Listener;
+
+    pub(crate) fn connect(endpoint: &Endpoint, limit: Duration) -> io::Result<Stream> {
+        let stem = pipe_stem(&endpoint.pipe_key);
         let name = stem.to_ns_name::<GenericNamespaced>()?;
         let stream = ConnectOptions::new()
             .name(name)
@@ -459,8 +508,8 @@ mod transport {
         Ok(stream)
     }
 
-    pub(super) fn bind(lock_path: &Path) -> io::Result<Listener> {
-        let stem = pipe_stem(lock_path);
+    pub(crate) fn bind(endpoint: &Endpoint) -> io::Result<Listener> {
+        let stem = pipe_stem(&endpoint.pipe_key);
         let name = stem.to_ns_name::<GenericNamespaced>()?;
         // `OW` is the Owner Rights SID. The allow entry matches the owner
         // of the new pipe, which is this user, and nobody else. `P` keeps
@@ -473,24 +522,25 @@ mod transport {
             .create_sync()
     }
 
-    pub(super) fn serve(listener: Listener, state: Arc<State>) {
+    /// Give each accepted stream to `handle`, on this thread. It never
+    /// returns.
+    pub(crate) fn serve(listener: Listener, mut handle: impl FnMut(Stream)) {
         loop {
             match listener.accept() {
                 Ok(stream) => {
                     if stream.set_nonblocking(true).is_ok() {
-                        let mut stream = stream;
-                        server_exchange(&mut stream, &state);
+                        handle(stream);
                     }
                 }
                 Err(error) => {
-                    tracing::debug!(%error, "show listener did not accept");
+                    tracing::debug!(%error, "a local endpoint did not accept");
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
         }
     }
 
-    pub(super) fn release_after_failed_start(_lock_path: &Path) -> io::Result<()> {
+    pub(crate) fn release_after_failed_start(_endpoint: &Endpoint) -> io::Result<()> {
         // The pipe disappears with the listener handle. There is no file.
         Ok(())
     }

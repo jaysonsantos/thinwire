@@ -4,6 +4,19 @@ use eframe::egui;
 use tracing_subscriber::prelude::*;
 
 fn main() -> eframe::Result<()> {
+    // A command of the control endpoint (ADR 0016) opens no window and
+    // takes no instance lock: it asks the thinwire that runs.
+    match thinwire::cli::parse(std::env::args_os().skip(1)) {
+        Ok(None) => {}
+        Ok(Some(invocation)) => {
+            init_command_tracing();
+            std::process::exit(exit_status(thinwire::cli::run(invocation)));
+        }
+        Err(usage) => {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        }
+    }
     init_tracing();
     if let Some(job) = thinwire::update::apply_from_args() {
         thinwire::update::apply_and_relaunch(job);
@@ -66,6 +79,21 @@ fn init_tracing() {
     let layer = tracing_subscriber::fmt::layer()
         .with_filter(tracing_subscriber::EnvFilter::from_default_env().and(quiet_log_filter()));
     tracing_subscriber::registry().with(layer).init();
+}
+
+/// The logs of a control command go to stderr: stdout has the output of
+/// the command, and for `thinwire mcp` only the protocol lines.
+fn init_command_tracing() {
+    use tracing_subscriber::filter::FilterExt;
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_filter(tracing_subscriber::EnvFilter::from_default_env().and(quiet_log_filter()));
+    tracing_subscriber::registry().with(layer).init();
+}
+
+/// `ExitCode` has no number to give to `process::exit`.
+fn exit_status(code: std::process::ExitCode) -> i32 {
+    i32::from(code != std::process::ExitCode::SUCCESS)
 }
 
 fn quiet_log_filter()

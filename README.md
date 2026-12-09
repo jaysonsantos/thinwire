@@ -304,6 +304,29 @@ The prompt shows the build id, short notes, Install, and Later. Install replaces
 
 Gatekeeper accepts a quarantined main artifact, because that app is notarized and stapled. An ad-hoc build, including `scripts/local-build.sh` and the `notify-os` bundle, can still show "Thinwire" Not Opened. Click Done. Do not click Move to Trash. Then open System Settings > Privacy & Security and click Open Anyway. The command `xattr -dr com.apple.quarantine Thinwire.app` clears quarantine for that ad-hoc copy. The in-app check does not run for an ad-hoc build, for `cargo run`, or for a main build from before `BUILD_ID` existed. Install one current main artifact by hand. After that, the app can update itself. If macOS has opened the app from App Translocation, the prompt asks you to move `Thinwire.app` to the Applications folder and open it from there. If `Thinwire.app` is missing after an install, open `Thinwire.app.new` or `Thinwire.app.previous` in the same folder, and rename the one you opened back to `Thinwire.app`.
 
+## Command line and MCP server
+
+The `thinwire` program has commands that ask the app that runs (ADR `0016-local-control-endpoint`). They open no window.
+
+1. Start the app.
+2. Turn on Settings > Local control > "Let the CLI and MCP read chats". It is off by default.
+3. Run a command.
+
+```bash
+thinwire status                               # the accounts and the unread count
+thinwire chats --limit 20                     # the chats, newest first
+thinwire chats --json                         # the same reply as one JSON line
+thinwire messages --account telegram --chat <id>
+thinwire screenshot window.png                # a PNG of the window
+thinwire mcp                                  # an MCP server on stdin and stdout
+```
+
+- The commands read. No command sends a message, opens a chat, or marks a chat as read.
+- `thinwire messages` shows the messages that the app has loaded. For a chat that is not loaded, open the chat in the window first.
+- `thinwire screenshot` gives a tool a picture of the window with no accessibility permission of the OS. The picture has everything in the window, also a pairing QR code. The window must be on the screen: a minimized window can give no picture, and the command then says so.
+- With the switch on, each program that runs as you on this computer can read your chats through these commands. The endpoint is a local socket of your user. It has no network port.
+- An MCP client starts the server with the command `thinwire` and the argument `mcp`. The tools are `thinwire_status`, `thinwire_chats`, `thinwire_messages`, and `thinwire_screenshot`.
+
 ## Design rules
 
 - MIT public repo under `jaysonsantos/thinwire`

@@ -51,6 +51,16 @@ Product lock change (2026-09-23): WhatsApp, Discord, and Slack run in parallel w
 - [ ] #161 — replace, dismiss, and click a notification on macOS and Windows. Windows is done via #194. macOS is #197. #197 waits for the user's Mac test.
 - [ ] #173 — raise the window on a notification click on KDE Wayland. This waits for user decision D4.
 
+### Command line and MCP (`0016`)
+
+`0016` (accepted 2026-12-09): the app serves a local control endpoint, and the `thinwire` program has the commands `status`, `chats`, `messages`, `screenshot`, and `mcp`. Each request reads.
+
+- [x] The endpoint, the Settings switch (off by default), the commands, and the MCP server.
+- [ ] Owner decision: a request that sends a message, and a request that clicks or types in the window. Each is automation of a personal account.
+- [ ] `thinwire --headless`: the core and the endpoint with no window.
+- [ ] Load a chat for `messages` with no change of its read state. Now a chat that the user did not open answers `"loaded": false`.
+- [ ] A live test of the endpoint on macOS and Windows.
+
 ### Other protocols (parallel with Telegram)
 
 - [ ] #34 — WhatsApp experimental linked-device inbox (feature `whatsapp-web`, `0001`). The AGPL client runs in the WhatsApp helper program (`0013`, #246). Release builds turn it on. Honest ToS labels. Full-screen ToS/ban gate before QR or pair. Never call it reliable.

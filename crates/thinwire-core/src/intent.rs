@@ -146,6 +146,10 @@ pub enum Intent {
     /// Settings: show the unread count on the Dock or the launcher (#513).
     /// Disk I/O runs off the caller thread.
     SetUnreadBadge(bool),
+    /// Settings: the control endpoint answers the CLI and the MCP server
+    /// (ADR 0016). Only the user sends it: no request of that endpoint
+    /// does. Disk I/O runs off the caller thread.
+    SetLocalControl(bool),
     /// Settings: one bubble color for each other person of a chat (#581),
     /// or one color for all of them. Disk I/O runs off the caller thread.
     SetPersonColors(bool),

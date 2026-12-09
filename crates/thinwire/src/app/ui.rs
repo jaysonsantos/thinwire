@@ -473,23 +473,59 @@ fn settings_menu(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) 
     ui.set_min_width(232.0);
     ui.spacing_mut().button_padding = egui::vec2(space::S, 6.0);
     ui.spacing_mut().item_spacing.y = 4.0;
-    if ui.button("Refresh").clicked() {
-        out.push(Intent::Refresh);
-        ui.close();
-    }
-    if snapshot.can_add_account() && ui.button("Advanced").clicked() {
-        out.push(Intent::Telegram(TelegramIntent::OpenApiOverride));
-        ui.close();
-    }
-    ui.separator();
-    theme_control(ui, snapshot.theme(), out);
-    ui.separator();
-    notification_control(ui, snapshot, out);
-    ui.separator();
-    typing_control(ui, snapshot, out);
-    ui.separator();
-    about_control(ui);
+    // The menu is higher than a small window. It scrolls there, so each
+    // row stays in reach.
+    let room =
+        (ui.ctx().content_rect().height() - SETTINGS_MENU_MARGIN).max(SETTINGS_MENU_MIN_HEIGHT);
+    egui::ScrollArea::vertical()
+        .max_height(room)
+        // The popup gives its content only the space that the content
+        // used before. Without this, a menu that scrolls stays short.
+        .min_scrolled_height(room)
+        .show(ui, |ui| {
+            if ui.button("Refresh").clicked() {
+                out.push(Intent::Refresh);
+                ui.close();
+            }
+            if snapshot.can_add_account() && ui.button("Advanced").clicked() {
+                out.push(Intent::Telegram(TelegramIntent::OpenApiOverride));
+                ui.close();
+            }
+            ui.separator();
+            theme_control(ui, snapshot.theme(), out);
+            ui.separator();
+            notification_control(ui, snapshot, out);
+            ui.separator();
+            typing_control(ui, snapshot, out);
+            ui.separator();
+            local_control(ui, snapshot, out);
+            ui.separator();
+            about_control(ui);
+        });
 }
+
+/// The window height that the Settings menu does not use: its frame and
+/// the space to the window edges.
+const SETTINGS_MENU_MARGIN: f32 = 48.0;
+/// The Settings menu keeps this height in a very small window.
+const SETTINGS_MENU_MIN_HEIGHT: f32 = 160.0;
+
+/// Settings switch for the control endpoint (ADR 0016). It is off until
+/// the user turns it on here: no request of the endpoint can.
+fn local_control(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
+    menu_caption(ui, "Local control");
+    let mut on = snapshot.local_control();
+    if ui
+        .checkbox(&mut on, "Let the CLI and MCP read chats")
+        .on_hover_text(LOCAL_CONTROL_HINT)
+        .changed()
+    {
+        out.push(Intent::SetLocalControl(on));
+    }
+}
+
+/// What the switch of [`local_control`] permits.
+const LOCAL_CONTROL_HINT: &str = "Programs that run as you on this computer can then read your chats and take a picture of this window, with the thinwire command line or its MCP server. They cannot send a message.";
 
 /// About Thinwire and Check for Updates. On Linux and Windows this is the
 /// only place for them. On macOS the menu bar has them too.

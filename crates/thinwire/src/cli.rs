@@ -1,0 +1,481 @@
+//! The command line of the control endpoint (ADR 0016): `thinwire status`,
+//! `thinwire chats`, `thinwire messages`, `thinwire screenshot`, and
+//! `thinwire mcp`.
+//!
+//! These commands open no window and link no protocol. They ask the
+//! thinwire that runs, through [`thinwire_core::control`]. The endpoint is
+//! off until the user turns it on in Settings.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use base64::Engine as _;
+use thinwire_core::control::{self, Command, Reply};
+use thinwire_core::instance::InstanceLock;
+
+/// The text of `thinwire help`.
+pub const USAGE: &str = "\
+thinwire                      Start the app.
+thinwire status               List the accounts and the unread count.
+thinwire chats                List the chats, newest first.
+    --account <key>           Only this account, for example telegram or whatsapp#1.
+    --limit <n>               The most chats (default 50, 500 at most).
+thinwire messages             Show the loaded messages of one chat.
+    --account <key>           The account of the chat.
+    --chat <id>               The chat id, from `thinwire chats --json`.
+    --limit <n>               The most messages, from the newest.
+thinwire screenshot [<file>]  Save a PNG of the window (default thinwire.png).
+thinwire mcp                  Run an MCP server on stdin and stdout.
+
+Options of every command:
+    --json                    Print the reply as one JSON line.
+    --instance <path>         The instance.lock of the app to ask.
+
+The app must run, and Settings > Local control must be on.
+These commands read. They cannot send a message.
+";
+
+/// What one command line asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Print [`USAGE`].
+    Help,
+    /// Send one request and print its reply.
+    Ask {
+        command: Command,
+        /// Where a picture goes.
+        file: Option<PathBuf>,
+    },
+    /// Run the MCP server.
+    Mcp,
+}
+
+/// One parsed command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    pub action: Action,
+    pub json: bool,
+    /// The lock path of the app. `None`: the default path.
+    pub instance: Option<PathBuf>,
+}
+
+/// Parse the arguments after the program name. `Ok(None)`: no control
+/// command, so the app starts.
+///
+/// # Errors
+///
+/// The text to print, for a command with a wrong argument.
+pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Invocation>, String> {
+    let mut args = args.into_iter();
+    let Some(name) = args.next() else {
+        return Ok(None);
+    };
+    let name = name.to_string_lossy().into_owned();
+    if !matches!(
+        name.as_str(),
+        "status" | "chats" | "messages" | "screenshot" | "mcp" | "help" | "--help" | "-h"
+    ) {
+        // An option is for the app: `--apply-update` of the updater, or an
+        // argument that the OS adds. A word that is no command is a typing
+        // error, and it must not start the app.
+        if name.starts_with('-') {
+            return Ok(None);
+        }
+        return Err(format!("Unknown command: {name}\n\n{USAGE}"));
+    }
+    let mut json = false;
+    let mut instance = None;
+    let mut account = None;
+    let mut chat = None;
+    let mut limit = None;
+    let mut file = None;
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy().into_owned();
+        let mut value = |flag: &str| {
+            args.next()
+                .ok_or_else(|| format!("{flag} needs a value.\n\n{USAGE}"))
+        };
+        match text.as_str() {
+            "--json" => json = true,
+            "--instance" => instance = Some(PathBuf::from(value("--instance")?)),
+            "--account" if matches!(name.as_str(), "chats" | "messages") => {
+                account = Some(value("--account")?.to_string_lossy().into_owned());
+            }
+            "--chat" if name == "messages" => {
+                chat = Some(value("--chat")?.to_string_lossy().into_owned());
+            }
+            "--limit" if matches!(name.as_str(), "chats" | "messages") => {
+                let text = value("--limit")?.to_string_lossy().into_owned();
+                limit = Some(
+                    text.parse::<u32>()
+                        .map_err(|_| format!("--limit needs a number.\n\n{USAGE}"))?,
+                );
+            }
+            _ if name == "screenshot" && file.is_none() && !text.starts_with("--") => {
+                file = Some(PathBuf::from(arg));
+            }
+            _ => return Err(format!("Unknown argument: {text}\n\n{USAGE}")),
+        }
+    }
+    let action = match name.as_str() {
+        "status" => ask(Command::Status),
+        "chats" => ask(Command::Chats { account, limit }),
+        "messages" => {
+            let (Some(account), Some(chat)) = (account, chat) else {
+                return Err(format!("messages needs --account and --chat.\n\n{USAGE}"));
+            };
+            ask(Command::Messages {
+                account,
+                chat,
+                limit,
+            })
+        }
+        "screenshot" => Action::Ask {
+            command: Command::Screenshot,
+            file: Some(file.unwrap_or_else(|| PathBuf::from("thinwire.png"))),
+        },
+        "mcp" => Action::Mcp,
+        _ => Action::Help,
+    };
+    Ok(Some(Invocation {
+        action,
+        json,
+        instance,
+    }))
+}
+
+const fn ask(command: Command) -> Action {
+    Action::Ask {
+        command,
+        file: None,
+    }
+}
+
+/// Run one command line. The result is the exit code of the process.
+#[must_use]
+pub fn run(invocation: Invocation) -> ExitCode {
+    let lock = invocation.instance.or_else(InstanceLock::default_path);
+    match invocation.action {
+        Action::Help => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Action::Mcp => {
+            let Some(lock) = lock else {
+                eprintln!("thinwire has no data folder on this system.");
+                return ExitCode::FAILURE;
+            };
+            let stdin = std::io::stdin().lock();
+            let stdout = std::io::stdout().lock();
+            crate::mcp::serve(stdin, stdout, |command| control::ask(&lock, command));
+            ExitCode::SUCCESS
+        }
+        Action::Ask { command, file } => {
+            let Some(lock) = lock else {
+                eprintln!("thinwire has no data folder on this system.");
+                return ExitCode::FAILURE;
+            };
+            let reply = match control::ask(&lock, &command) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let failed = matches!(reply, Reply::Error { .. });
+            let shown = if invocation.json {
+                serde_json::to_string(&reply).map_err(|error| error.to_string())
+            } else {
+                text(&reply, file.as_deref())
+            };
+            match shown {
+                // The text of an error is for a person. A JSON line is for
+                // a program, which reads stdout.
+                Ok(text) if failed && !invocation.json => eprintln!("{text}"),
+                Ok(text) => {
+                    // A closed pipe (`thinwire chats | head`) is not an error.
+                    let _ = writeln!(std::io::stdout(), "{text}");
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if failed {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+    }
+}
+
+/// The reply as text for a person. A picture goes to `file`.
+///
+/// # Errors
+///
+/// The picture could not be written.
+pub fn text(reply: &Reply, file: Option<&std::path::Path>) -> Result<String, String> {
+    Ok(match reply {
+        Reply::Status {
+            accounts, unread, ..
+        } => {
+            let mut out = format!("Unread: {unread}");
+            for row in accounts {
+                out.push_str(&format!(
+                    "\n{}\t{}\t{}\tunread {}",
+                    row.account, row.name, row.state, row.unread
+                ));
+            }
+            out
+        }
+        Reply::Chats { chats } => {
+            let rows: Vec<String> = chats
+                .iter()
+                .map(|row| {
+                    format!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        row.account,
+                        row.id,
+                        row.unread,
+                        one_line(&row.title),
+                        one_line(&row.preview)
+                    )
+                })
+                .collect();
+            if rows.is_empty() {
+                "No chats.".to_owned()
+            } else {
+                rows.join("\n")
+            }
+        }
+        Reply::Messages { loaded: false, .. } => {
+            "This chat is not loaded. Open it in the thinwire window first.".to_owned()
+        }
+        Reply::Messages { messages, .. } => messages
+            .iter()
+            .map(|row| {
+                let who = if row.outbound { "You" } else { &row.sender };
+                let media = row
+                    .media
+                    .as_deref()
+                    .map_or_else(String::new, |kind| format!(" [{kind}]"));
+                format!(
+                    "{}\t{}\t{}{media}",
+                    time(row.sent_at),
+                    one_line(who),
+                    one_line(&row.text)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Reply::Screenshot {
+            width,
+            height,
+            png_base64,
+            ..
+        } => {
+            let file = file.unwrap_or_else(|| std::path::Path::new("thinwire.png"));
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(png_base64)
+                .map_err(|_| "The picture in the reply is not valid.".to_owned())?;
+            std::fs::write(file, png)
+                .map_err(|error| format!("{} was not written: {error}", file.display()))?;
+            format!("{} ({width} x {height})", file.display())
+        }
+        Reply::Error { message, .. } => message.clone(),
+    })
+}
+
+/// Text on one line: a row of the output is one chat or one message.
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r', '\t'], " ")
+}
+
+/// Local date and time of a Unix time in seconds.
+fn time(seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(seconds, 0).map_or_else(
+        || seconds.to_string(),
+        |utc| {
+            utc.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thinwire_core::control::{ChatInfo, ErrorCode, MessageInfo};
+
+    fn parsed(args: &[&str]) -> Result<Option<Invocation>, String> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn no_argument_and_an_unknown_first_argument_start_the_app() {
+        assert_eq!(parsed(&[]), Ok(None));
+        assert_eq!(parsed(&["--apply-update", "/a", "/b"]), Ok(None));
+        assert_eq!(parsed(&["-psn_0_1"]), Ok(None));
+    }
+
+    #[test]
+    fn each_command_parses_its_arguments() {
+        let status = parsed(&["status", "--json"]).expect("ok").expect("command");
+        assert!(status.json);
+        assert_eq!(status.action, ask(Command::Status));
+
+        let chats = parsed(&["chats", "--account", "telegram#1", "--limit", "5"])
+            .expect("ok")
+            .expect("command");
+        assert_eq!(
+            chats.action,
+            ask(Command::Chats {
+                account: Some("telegram#1".into()),
+                limit: Some(5),
+            })
+        );
+
+        let messages = parsed(&[
+            "messages",
+            "--chat",
+            "42",
+            "--account",
+            "signal",
+            "--instance",
+            "/tmp/x/instance.lock",
+        ])
+        .expect("ok")
+        .expect("command");
+        assert_eq!(
+            messages.instance,
+            Some(PathBuf::from("/tmp/x/instance.lock"))
+        );
+        assert_eq!(
+            messages.action,
+            ask(Command::Messages {
+                account: "signal".into(),
+                chat: "42".into(),
+                limit: None,
+            })
+        );
+
+        let shot = parsed(&["screenshot", "out.png"])
+            .expect("ok")
+            .expect("command");
+        assert_eq!(
+            shot.action,
+            Action::Ask {
+                command: Command::Screenshot,
+                file: Some(PathBuf::from("out.png")),
+            }
+        );
+        let shot = parsed(&["screenshot"]).expect("ok").expect("command");
+        assert_eq!(
+            shot.action,
+            Action::Ask {
+                command: Command::Screenshot,
+                file: Some(PathBuf::from("thinwire.png")),
+            }
+        );
+        assert_eq!(
+            parsed(&["mcp"]).expect("ok").expect("command").action,
+            Action::Mcp
+        );
+        assert_eq!(
+            parsed(&["--help"]).expect("ok").expect("command").action,
+            Action::Help
+        );
+    }
+
+    #[test]
+    fn a_wrong_argument_is_an_error_with_the_usage() {
+        for args in [
+            &["messages", "--account", "telegram"][..],
+            &["chats", "--limit", "many"],
+            &["chats", "--limit"],
+            &["status", "--chat", "1"],
+            &["status", "send"],
+            &["screenshot", "a.png", "b.png"],
+        ] {
+            let error = parsed(args).expect_err("an error");
+            assert!(error.contains("thinwire status"), "{error}");
+        }
+    }
+
+    #[test]
+    fn no_command_sends_a_message_and_an_unknown_word_does_not_start_the_app() {
+        for name in ["send", "type", "click", "reply", "chat"] {
+            let error = parsed(&[name, "x"]).expect_err("not a command");
+            assert!(error.starts_with("Unknown command"), "{error}");
+        }
+        assert!(USAGE.contains("They cannot send a message."));
+    }
+
+    #[test]
+    fn a_reply_prints_one_row_for_each_chat_and_message() {
+        let chats = Reply::Chats {
+            chats: vec![ChatInfo {
+                account: "telegram".into(),
+                id: "42".into(),
+                title: "Book\tclub".into(),
+                preview: "line one\nline two".into(),
+                unread: 3,
+                muted: false,
+                group: true,
+                last_at: 0,
+            }],
+        };
+        assert_eq!(
+            text(&chats, None).expect("text"),
+            "telegram\t42\t3\tBook club\tline one line two"
+        );
+        let messages = Reply::Messages {
+            loaded: true,
+            messages: vec![MessageInfo {
+                id: "1".into(),
+                sender: "Ada".into(),
+                text: "hello".into(),
+                outbound: true,
+                sent_at: 0,
+                edited: false,
+                delivery: Some("sent".into()),
+                reply_to: None,
+                media: Some("photo".into()),
+            }],
+        };
+        let line = text(&messages, None).expect("text");
+        assert!(line.ends_with("\tYou\thello [photo]"), "{line}");
+        let not_loaded = Reply::Messages {
+            loaded: false,
+            messages: Vec::new(),
+        };
+        assert!(
+            text(&not_loaded, None)
+                .expect("text")
+                .contains("not loaded")
+        );
+        let off = Reply::error(ErrorCode::Off, "Local control is off.");
+        assert_eq!(text(&off, None).expect("text"), "Local control is off.");
+    }
+
+    #[test]
+    fn a_picture_goes_to_the_file() {
+        let folder = std::env::temp_dir().join(format!("tw-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let file = folder.join("shot.png");
+        let reply = Reply::Screenshot {
+            width: 1,
+            height: 1,
+            pixels_per_point: 1.0,
+            png_base64: base64::engine::general_purpose::STANDARD.encode(b"png bytes"),
+        };
+        let line = text(&reply, Some(&file)).expect("text");
+        assert!(line.ends_with("(1 x 1)"), "{line}");
+        assert_eq!(std::fs::read(&file).expect("file"), b"png bytes");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}

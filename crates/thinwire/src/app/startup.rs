@@ -23,6 +23,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use thinwire_core::control::ControlListener;
 use thinwire_core::instance::{InstanceLock, LockError, RETRY_STEP, ShowListener, ShowReply, ask};
 
 use super::{
@@ -83,6 +84,8 @@ static HELD: OnceLock<InstanceLock> = OnceLock::new();
 /// The show listener. It stays up while the process closes, so a second
 /// launch hears "closing" instead of bringing the hidden window back.
 static SHOW: OnceLock<ShowListener> = OnceLock::new();
+/// The control listener (ADR 0016). It stays up for the same time.
+static CONTROL: OnceLock<ControlListener> = OnceLock::new();
 
 fn hold(lock: InstanceLock) {
     tracing::debug!(path = %lock.path().display(), "single-instance lock taken");
@@ -98,6 +101,30 @@ fn hold(lock: InstanceLock) {
             tracing::warn!(%error, "a second launch cannot bring this window forward");
         }
     }
+    // The endpoint of the command line and the MCP server (ADR 0016). It
+    // always listens, and it refuses each request while the Settings switch
+    // is off: a client then reads why it has no answer.
+    match ControlListener::spawn(&path) {
+        Ok(listener) => {
+            let _ = CONTROL.set(listener);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the control endpoint did not start");
+        }
+    }
+}
+
+/// Wake the UI when a control request arrives.
+pub(crate) fn listen_for_control(wake: impl Fn() + Send + 'static) {
+    if let Some(listener) = CONTROL.get() {
+        listener.set_wake(wake);
+    }
+}
+
+/// The control requests that arrived since the last call.
+#[must_use]
+pub(crate) fn take_control() -> Vec<thinwire_core::control::Pending> {
+    CONTROL.get().map(ControlListener::take).unwrap_or_default()
 }
 
 /// Wake the UI when a second launch asks to show the window.

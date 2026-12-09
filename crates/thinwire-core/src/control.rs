@@ -1,0 +1,1145 @@
+//! The control endpoint: other programs of this user ask the running
+//! thinwire for its chats, its messages, and a picture of its window
+//! (ADR 0016).
+//!
+//! Only one process can own the sessions ([`crate::instance`]). So the
+//! command line and the MCP server do not link the protocols: they ask the
+//! process that holds the instance lock.
+//!
+//! The endpoint is next to [`instance.lock`](crate::instance::LOCK_FILE_NAME):
+//! a Unix socket with mode `0600`, or on Windows a named pipe that only its
+//! owner can open. It has the transport of the show endpoint
+//! ([`crate::show`]) and its own name.
+//!
+//! One connection carries one request line and one reply line, as JSON. A
+//! request has the [`CONTROL_VERSION`] of its sender. A request of another
+//! version gets [`ErrorCode::Version`], because the installed app and a
+//! newer command line can talk to each other.
+//!
+//! A request reads. No request changes the state of the core: an answer
+//! comes from a [`View`], which cannot change it. So a request opens no
+//! chat, marks nothing as read, and sends no message. The endpoint is off
+//! until the user turns it on (`local_control` in `settings.toml`), and no
+//! request can turn it on.
+//!
+//! The lines carry message text. `Debug` of a request or a reply shows no
+//! user data, and no log line has a body.
+
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use thinwire_protocol::{AccountState, ChatMessage, Conversation, Delivery, ProtocolId};
+
+use crate::View;
+use crate::show::{Endpoint, pause_until, transport, write_all_bounded};
+
+/// Socket file name, next to `instance.lock`.
+pub const CONTROL_FILE_NAME: &str = "instance.control";
+
+/// The version of the request and reply lines. Raise it for a change that
+/// an older peer cannot read. A new optional field needs no new version.
+pub const CONTROL_VERSION: u32 = 1;
+
+/// The longest request line, in bytes.
+const REQUEST_LIMIT: usize = 64 * 1024;
+/// The longest reply line, in bytes. A picture of a large window on a
+/// high-density display is some megabytes as a PNG in base64.
+const REPLY_LIMIT: usize = 64 * 1024 * 1024;
+/// How long a client may take to send its request.
+const REQUEST_TIME: Duration = Duration::from_secs(2);
+/// How long the frontend may take to answer. A picture waits for a frame.
+const ANSWER_TIME: Duration = Duration::from_secs(10);
+/// How long the write of one reply may take.
+const WRITE_TIME: Duration = Duration::from_secs(10);
+/// Connections served at the same time. One more is closed at once.
+const MAX_CONNECTIONS: usize = 8;
+
+/// The most chats or messages of one reply, and the count with no `limit`.
+pub const MAX_ROWS: u32 = 500;
+/// The count of chats or messages of a reply with no `limit`.
+pub const DEFAULT_ROWS: u32 = 50;
+
+/// What a client asks for.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum Command {
+    /// The accounts and the unread count.
+    Status,
+    /// The chats of every account, newest first.
+    Chats {
+        /// Only the chats of this account ([`ProtocolId::key`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        /// The most chats. [`DEFAULT_ROWS`] when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// The loaded messages of one chat, the newest last.
+    Messages {
+        /// The account of the chat ([`ProtocolId::key`]).
+        account: String,
+        /// The chat id, as [`ChatInfo::id`] has it.
+        chat: String,
+        /// The most messages, counted from the newest. [`DEFAULT_ROWS`]
+        /// when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// A picture of the window, as it is now.
+    Screenshot,
+}
+
+impl Command {
+    /// The name of the command, with no user data.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Chats { .. } => "chats",
+            Self::Messages { .. } => "messages",
+            Self::Screenshot => "screenshot",
+        }
+    }
+}
+
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Command")
+            .field("name", &self.name())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One request line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    /// [`CONTROL_VERSION`] of the sender.
+    pub version: u32,
+    #[serde(flatten)]
+    pub command: Command,
+}
+
+/// Why a request has no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// The user did not turn the endpoint on.
+    Off,
+    /// The line is not a request of this version.
+    BadRequest,
+    /// The request has another [`CONTROL_VERSION`].
+    Version,
+    /// No such account or chat.
+    NotFound,
+    /// The app is closing.
+    Closing,
+    /// No answer in time. A picture needs a frame of the window.
+    Timeout,
+    /// This frontend cannot do it.
+    Unsupported,
+}
+
+/// One account of the sidebar.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountInfo {
+    /// [`ProtocolId::key`]: "telegram", "telegram#1".
+    pub account: String,
+    /// [`ProtocolId::label`]: "Telegram", "Telegram 2".
+    pub name: String,
+    /// "linked", "linking", or "unlinked".
+    pub state: String,
+    /// The unread count of the chats that are not muted.
+    pub unread: u32,
+}
+
+/// One chat of the chat list.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInfo {
+    pub account: String,
+    pub id: String,
+    pub title: String,
+    pub preview: String,
+    pub unread: u32,
+    pub muted: bool,
+    pub group: bool,
+    /// The time of the newest message, in seconds of Unix time. 0 with no
+    /// message.
+    pub last_at: i64,
+}
+
+/// One message of a thread.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageInfo {
+    pub id: String,
+    /// The sender name. Empty for an own message of some protocols.
+    pub sender: String,
+    pub text: String,
+    pub outbound: bool,
+    /// Seconds of Unix time.
+    pub sent_at: i64,
+    pub edited: bool,
+    /// For an own message: "sending", "sent", "read", or "not sent".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<String>,
+    /// The id of the message that this one answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// "photo", "audio", "video", or "file".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<String>,
+}
+
+/// One reply line.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "reply", rename_all = "snake_case")]
+pub enum Reply {
+    Status {
+        /// [`CONTROL_VERSION`] of the app.
+        version: u32,
+        accounts: Vec<AccountInfo>,
+        /// The unread count of every chat that is not muted.
+        unread: u32,
+    },
+    Chats {
+        chats: Vec<ChatInfo>,
+    },
+    Messages {
+        /// `false`: the core has no page of this chat yet. The user opens
+        /// the chat in the window to load it.
+        loaded: bool,
+        messages: Vec<MessageInfo>,
+    },
+    Screenshot {
+        /// The size of the picture, in pixels.
+        width: u32,
+        height: u32,
+        /// Pixels for each point of the UI.
+        pixels_per_point: f32,
+        /// The PNG file, in standard base64.
+        png_base64: String,
+    },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+impl Reply {
+    /// An error reply.
+    #[must_use]
+    pub fn error(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::Error {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// The reply while the endpoint is off.
+    #[must_use]
+    pub fn off() -> Self {
+        Self::error(
+            ErrorCode::Off,
+            "Local control is off. Turn it on in thinwire: Settings > Local control.",
+        )
+    }
+}
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status { accounts, .. } => f
+                .debug_struct("Status")
+                .field("accounts", &accounts.len())
+                .finish_non_exhaustive(),
+            Self::Chats { chats } => f
+                .debug_struct("Chats")
+                .field("chats", &chats.len())
+                .finish(),
+            Self::Messages { loaded, messages } => f
+                .debug_struct("Messages")
+                .field("loaded", loaded)
+                .field("messages", &messages.len())
+                .finish(),
+            Self::Screenshot { width, height, .. } => f
+                .debug_struct("Screenshot")
+                .field("width", width)
+                .field("height", height)
+                .finish_non_exhaustive(),
+            // The message of an error is fixed text of this module or of
+            // the frontend. It has no user data.
+            Self::Error { code, .. } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Answer `command` from the state. A [`View`] cannot change the core, so
+/// no chat opens, nothing is marked as read, and no command goes to an
+/// adapter.
+///
+/// [`Command::Screenshot`] needs a window: the frontend answers it before
+/// it calls this function.
+#[must_use]
+pub fn answer(view: &View<'_>, command: &Command) -> Reply {
+    if !view.local_control() {
+        return Reply::off();
+    }
+    match command {
+        Command::Status => status(view),
+        Command::Chats { account, limit } => chats(view, account.as_deref(), *limit),
+        Command::Messages {
+            account,
+            chat,
+            limit,
+        } => messages(view, account, chat, *limit),
+        Command::Screenshot => Reply::error(ErrorCode::Unsupported, "This frontend has no window."),
+    }
+}
+
+fn status(view: &View<'_>) -> Reply {
+    let accounts = view
+        .accounts
+        .iter()
+        .filter(|row| row.signal_retained.is_none() && view.shows_in_switcher(row.caps.id))
+        .map(|row| AccountInfo {
+            account: row.caps.id.key(),
+            name: row.caps.id.label(),
+            state: match row.state {
+                AccountState::Linked => "linked",
+                AccountState::Linking => "linking",
+                AccountState::Unlinked => "unlinked",
+            }
+            .to_owned(),
+            unread: view.account_unread(row.caps.id),
+        })
+        .collect();
+    Reply::Status {
+        version: CONTROL_VERSION,
+        accounts,
+        unread: view.unread_total(),
+    }
+}
+
+fn row_count(limit: Option<u32>) -> usize {
+    limit.unwrap_or(DEFAULT_ROWS).min(MAX_ROWS) as usize
+}
+
+fn no_account() -> Reply {
+    Reply::error(
+        ErrorCode::NotFound,
+        "No such account. The status command lists the accounts.",
+    )
+}
+
+fn chats(view: &View<'_>, account: Option<&str>, limit: Option<u32>) -> Reply {
+    let account = match account {
+        Some(key) => match ProtocolId::from_key(key) {
+            Some(id) => Some(id),
+            None => return no_account(),
+        },
+        None => None,
+    };
+    let chats = view
+        .control_chats()
+        .into_iter()
+        .filter(|row| account.is_none_or(|id| row.protocol == id))
+        .take(row_count(limit))
+        .map(|row| chat_info(view, row))
+        .collect();
+    Reply::Chats { chats }
+}
+
+fn chat_info(view: &View<'_>, row: &Conversation) -> ChatInfo {
+    ChatInfo {
+        account: row.protocol.key(),
+        id: row.id.clone(),
+        title: row.title.clone(),
+        preview: row.preview.clone(),
+        unread: row.unread,
+        muted: view.chat_mute(row.protocol, &row.id).is_muted(),
+        group: row.is_group,
+        last_at: row.last_at,
+    }
+}
+
+fn messages(view: &View<'_>, account: &str, chat: &str, limit: Option<u32>) -> Reply {
+    let Some(protocol) = ProtocolId::from_key(account) else {
+        return no_account();
+    };
+    let Some(row) = view
+        .control_chats()
+        .into_iter()
+        .find(|row| row.protocol == protocol && row.id == chat)
+    else {
+        return Reply::error(
+            ErrorCode::NotFound,
+            "No such chat. The chats command lists the chats.",
+        );
+    };
+    if row.has_topics {
+        return Reply::error(
+            ErrorCode::Unsupported,
+            "This chat has topics. This version reads no topic.",
+        );
+    }
+    let Some(rows) = view.control_messages(protocol, chat) else {
+        return Reply::Messages {
+            loaded: false,
+            messages: Vec::new(),
+        };
+    };
+    let skip = rows.len().saturating_sub(row_count(limit));
+    Reply::Messages {
+        loaded: true,
+        messages: rows[skip..].iter().map(message_info).collect(),
+    }
+}
+
+fn message_info(row: &ChatMessage) -> MessageInfo {
+    let media = if row.video.is_some() {
+        Some("video")
+    } else if row.photo.is_some() {
+        Some("photo")
+    } else if row.audio.is_some() {
+        Some("audio")
+    } else if row.file.is_some() {
+        Some("file")
+    } else {
+        None
+    };
+    let delivery = row.outbound.then_some(match row.delivery {
+        Delivery::Pending => "sending",
+        Delivery::Sent => "sent",
+        Delivery::Read => "read",
+        Delivery::Failed => "not sent",
+    });
+    MessageInfo {
+        id: row.id.clone(),
+        sender: row.sender.clone(),
+        text: row.body.clone(),
+        outbound: row.outbound,
+        sent_at: row.sent_at,
+        edited: row.edited,
+        delivery: delivery.map(str::to_owned),
+        reply_to: row.reply_to.clone(),
+        media: media.map(str::to_owned),
+    }
+}
+
+/// One request that waits for the frontend.
+pub struct Pending {
+    pub command: Command,
+    pub replier: Replier,
+}
+
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pending")
+            .field("command", &self.command)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Sends the reply of one request. It can move to another thread. A
+/// replier that is dropped with no reply gives the client
+/// [`ErrorCode::Timeout`].
+pub struct Replier {
+    reply: SyncSender<Reply>,
+}
+
+impl Replier {
+    /// A replier and the receiver of its reply. A test of a frontend uses
+    /// it too.
+    #[must_use]
+    pub fn channel() -> (Self, mpsc::Receiver<Reply>) {
+        let (reply, receive) = mpsc::sync_channel(1);
+        (Self { reply }, receive)
+    }
+
+    /// Answer the request. A client that already left gets nothing.
+    pub fn send(self, reply: Reply) {
+        let _ = self.reply.try_send(reply);
+    }
+}
+
+/// The requests that wait, and the wake of the frontend.
+struct Queue {
+    pending: Mutex<Vec<Pending>>,
+    /// Wakes the frontend. Empty until the window exists.
+    wake: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Connections that a thread serves now.
+    live: AtomicUsize,
+}
+
+impl Queue {
+    fn push(&self, pending: Pending) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(pending);
+        let wake = self.wake.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(wake) = wake.as_ref() {
+            wake();
+        }
+    }
+}
+
+/// The listener for this process. The accept loop runs on its own thread,
+/// and each connection has a thread of its own.
+pub struct ControlListener {
+    queue: Arc<Queue>,
+}
+
+impl std::fmt::Debug for ControlListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlListener").finish_non_exhaustive()
+    }
+}
+
+impl ControlListener {
+    /// Bind the endpoint and start the accept loop. Call it only while this
+    /// process holds the instance lock: that is what makes a leftover
+    /// socket stale.
+    ///
+    /// # Errors
+    ///
+    /// The endpoint is already in use, or it could not be created.
+    pub fn spawn(lock_path: &Path) -> io::Result<Self> {
+        let endpoint = Endpoint::beside(lock_path, CONTROL_FILE_NAME);
+        let listener = transport::bind(&endpoint)?;
+        let queue = Arc::new(Queue {
+            pending: Mutex::new(Vec::new()),
+            wake: Mutex::new(None),
+            live: AtomicUsize::new(0),
+        });
+        let thread_queue = Arc::clone(&queue);
+        let spawned = thread::Builder::new()
+            .name("thinwire-control".into())
+            .spawn(move || {
+                transport::serve(listener, move |stream| accept(stream, &thread_queue));
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "the control listener thread did not start");
+            let _ = transport::release_after_failed_start(&endpoint);
+            return Err(error);
+        }
+        Ok(Self { queue })
+    }
+
+    /// Wake the frontend when a request arrives. The callback must not
+    /// block and must not call back into this listener.
+    pub fn set_wake(&self, wake: impl Fn() + Send + 'static) {
+        let mut slot = self
+            .queue
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(Box::new(wake));
+        let waiting = !self
+            .queue
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        if waiting && let Some(wake) = slot.as_ref() {
+            wake();
+        }
+    }
+
+    /// The requests that arrived since the last call, oldest first.
+    #[must_use]
+    pub fn take(&self) -> Vec<Pending> {
+        std::mem::take(
+            &mut *self
+                .queue
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+}
+
+/// Serve one connection on its own thread. Over the limit, close it.
+fn accept(stream: transport::Stream, queue: &Arc<Queue>) {
+    if queue.live.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+        queue.live.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+    let thread_queue = Arc::clone(queue);
+    let spawned = thread::Builder::new()
+        .name("thinwire-control-client".into())
+        .spawn(move || {
+            let mut stream = stream;
+            serve_one(&mut stream, &thread_queue);
+            thread_queue.live.fetch_sub(1, Ordering::AcqRel);
+        });
+    if spawned.is_err() {
+        queue.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn serve_one(stream: &mut (impl Read + Write), queue: &Queue) {
+    let line = read_line(stream, REQUEST_LIMIT, Instant::now() + REQUEST_TIME);
+    let reply = match parse_request(&line) {
+        Ok(command) => {
+            tracing::debug!(command = command.name(), "control request");
+            let (replier, receive) = Replier::channel();
+            queue.push(Pending { command, replier });
+            match receive.recv_timeout(ANSWER_TIME) {
+                Ok(reply) => reply,
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                    Reply::error(ErrorCode::Timeout, "thinwire did not answer in time.")
+                }
+            }
+        }
+        Err(reply) => reply,
+    };
+    let Ok(mut bytes) = serde_json::to_vec(&reply) else {
+        return;
+    };
+    bytes.push(b'\n');
+    let _ = write_all_bounded(stream, &bytes, Instant::now() + WRITE_TIME);
+}
+
+/// The command of one request line, or the error reply for it.
+fn parse_request(line: &[u8]) -> Result<Command, Reply> {
+    let bad = || Reply::error(ErrorCode::BadRequest, "The line is not a thinwire request.");
+    let value: serde_json::Value = serde_json::from_slice(line).map_err(|_| bad())?;
+    let version = value.get("version").and_then(serde_json::Value::as_u64);
+    if version != Some(u64::from(CONTROL_VERSION)) {
+        return Err(Reply::error(
+            ErrorCode::Version,
+            format!(
+                "This thinwire has control version {CONTROL_VERSION}. Use the thinwire program of the app that runs."
+            ),
+        ));
+    }
+    serde_json::from_value::<Request>(value)
+        .map(|request| request.command)
+        .map_err(|_| bad())
+}
+
+/// Read up to the first line end, `limit` bytes, or `deadline`. The result
+/// has no line end. A line that is too long comes back cut, and is then
+/// not valid JSON.
+fn read_line(stream: &mut impl Read, limit: usize, deadline: Instant) -> Vec<u8> {
+    let mut line = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    while line.len() < limit && Instant::now() < deadline {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                if let Some(end) = buf[..read].iter().position(|byte| *byte == b'\n') {
+                    line.extend_from_slice(&buf[..end]);
+                    break;
+                }
+                line.extend_from_slice(&buf[..read]);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error)
+                if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut =>
+            {
+                if !pause_until(deadline) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    line.truncate(limit);
+    line
+}
+
+/// Why [`ask`] has no reply.
+#[derive(Debug)]
+pub enum AskError {
+    /// No thinwire listens at this lock path.
+    NotRunning(io::Error),
+    /// The connection ended before the reply was complete.
+    Io(io::Error),
+    /// The reply is not a reply line of this version.
+    BadReply,
+}
+
+impl std::fmt::Display for AskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning(_) => f.write_str("thinwire does not run. Start the app first."),
+            Self::Io(_) => f.write_str("The connection to thinwire ended before its reply."),
+            Self::BadReply => f.write_str(
+                "The reply is not a reply of this version. Use the thinwire program of the app that runs.",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AskError {}
+
+/// Send `command` to the thinwire that holds `lock_path` and read its
+/// reply.
+///
+/// # Errors
+///
+/// No app listens, the connection ended, or the reply cannot be read.
+pub fn ask(lock_path: &Path, command: &Command) -> Result<Reply, AskError> {
+    let endpoint = Endpoint::beside(lock_path, CONTROL_FILE_NAME);
+    let mut stream = transport::connect(&endpoint, REQUEST_TIME).map_err(AskError::NotRunning)?;
+    let request = Request {
+        version: CONTROL_VERSION,
+        command: command.clone(),
+    };
+    let mut bytes = serde_json::to_vec(&request).map_err(|_| AskError::BadReply)?;
+    bytes.push(b'\n');
+    write_all_bounded(&mut stream, &bytes, Instant::now() + REQUEST_TIME).map_err(AskError::Io)?;
+    let deadline = Instant::now() + REQUEST_TIME + ANSWER_TIME + WRITE_TIME;
+    let line = read_line(&mut stream, REPLY_LIMIT, deadline);
+    if line.is_empty() {
+        return Err(AskError::Io(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "no reply line",
+        )));
+    }
+    serde_json::from_slice(&line).map_err(|_| AskError::BadReply)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::demo::Scenario;
+    use crate::{Core, Intent};
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    /// A demo core with the endpoint on.
+    fn demo(runtime: &tokio::runtime::Runtime, scenario: Scenario) -> Core {
+        let mut core = scenario.build(runtime.handle());
+        core.dispatch(Intent::SetLocalControl(true));
+        core
+    }
+
+    fn chats_of(reply: Reply) -> Vec<ChatInfo> {
+        match reply {
+            Reply::Chats { chats } => chats,
+            other => panic!("not a chat list: {other:?}"),
+        }
+    }
+
+    fn code_of(reply: &Reply) -> Option<ErrorCode> {
+        match reply {
+            Reply::Error { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn every_request_is_refused_while_the_switch_is_off() {
+        let runtime = runtime();
+        let core = Scenario::LongChat.build(runtime.handle());
+        for command in [
+            Command::Status,
+            Command::Chats {
+                account: None,
+                limit: None,
+            },
+            Command::Messages {
+                account: "telegram".into(),
+                chat: "x".into(),
+                limit: None,
+            },
+            Command::Screenshot,
+        ] {
+            let reply = answer(&core.view(), &command);
+            assert_eq!(code_of(&reply), Some(ErrorCode::Off), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn status_lists_the_accounts_of_the_sidebar() {
+        let runtime = runtime();
+        let core = demo(&runtime, Scenario::SeveralProtocols);
+        let Reply::Status {
+            version, accounts, ..
+        } = answer(&core.view(), &Command::Status)
+        else {
+            panic!("not a status");
+        };
+        assert_eq!(version, CONTROL_VERSION);
+        assert!(
+            accounts
+                .iter()
+                .any(|row| row.account == "telegram" && row.state == "linked"),
+            "the demo Telegram account is linked"
+        );
+    }
+
+    #[test]
+    fn chats_are_the_list_of_every_account_and_messages_read_the_loaded_thread() {
+        let runtime = runtime();
+        let core = demo(&runtime, Scenario::LongChat);
+        let all = chats_of(answer(
+            &core.view(),
+            &Command::Chats {
+                account: None,
+                limit: None,
+            },
+        ));
+        assert!(!all.is_empty());
+        let one = chats_of(answer(
+            &core.view(),
+            &Command::Chats {
+                account: None,
+                limit: Some(1),
+            },
+        ));
+        assert_eq!(one.len(), 1);
+        assert!(one[0] == all[0], "the limit keeps the newest chats");
+
+        let open = core.view().pane.conversation.clone().expect("an open chat");
+        let account = core.view().pane.protocol.key();
+        let shown = core.view().selected_messages().len();
+        assert!(shown > 2);
+        let Reply::Messages { loaded, messages } = answer(
+            &core.view(),
+            &Command::Messages {
+                account: account.clone(),
+                chat: open.clone(),
+                limit: Some(2),
+            },
+        ) else {
+            panic!("not messages");
+        };
+        assert!(loaded);
+        assert_eq!(messages.len(), 2);
+        let newest = core
+            .view()
+            .selected_messages()
+            .last()
+            .expect("a message")
+            .id
+            .clone();
+        assert_eq!(
+            messages[1].id, newest,
+            "the limit keeps the newest messages"
+        );
+
+        // A chat that the core has no page of: the reply says so.
+        let other = all.iter().find(|row| {
+            row.id != open
+                && core
+                    .view()
+                    .control_messages(ProtocolId::from_key(&row.account).expect("key"), &row.id)
+                    .is_none()
+        });
+        if let Some(other) = other {
+            let reply = answer(
+                &core.view(),
+                &Command::Messages {
+                    account: other.account.clone(),
+                    chat: other.id.clone(),
+                    limit: None,
+                },
+            );
+            assert_eq!(
+                reply,
+                Reply::Messages {
+                    loaded: false,
+                    messages: Vec::new()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_account_or_chat_is_not_found() {
+        let runtime = runtime();
+        let core = demo(&runtime, Scenario::LongChat);
+        let reply = answer(
+            &core.view(),
+            &Command::Chats {
+                account: Some("icq".into()),
+                limit: None,
+            },
+        );
+        assert_eq!(code_of(&reply), Some(ErrorCode::NotFound));
+        let reply = answer(
+            &core.view(),
+            &Command::Messages {
+                account: "telegram".into(),
+                chat: "no-such-chat".into(),
+                limit: None,
+            },
+        );
+        assert_eq!(code_of(&reply), Some(ErrorCode::NotFound));
+    }
+
+    /// A request reads only: the selection, the unread counts, and the
+    /// adapter commands stay as they were.
+    #[test]
+    fn a_request_changes_nothing() {
+        let runtime = runtime();
+        let core = demo(&runtime, Scenario::MutedInbox);
+        let before: Vec<(String, u32)> = core
+            .view()
+            .control_chats()
+            .iter()
+            .map(|row| (row.id.clone(), row.unread))
+            .collect();
+        let pane = core.view().pane.conversation.clone();
+        for row in chats_of(answer(
+            &core.view(),
+            &Command::Chats {
+                account: None,
+                limit: None,
+            },
+        )) {
+            let _ = answer(
+                &core.view(),
+                &Command::Messages {
+                    account: row.account,
+                    chat: row.id,
+                    limit: None,
+                },
+            );
+        }
+        let after: Vec<(String, u32)> = core
+            .view()
+            .control_chats()
+            .iter()
+            .map(|row| (row.id.clone(), row.unread))
+            .collect();
+        assert_eq!(before, after);
+        assert_eq!(core.view().pane.conversation, pane);
+    }
+
+    #[test]
+    fn a_request_line_has_the_version_and_the_command() {
+        let request = Request {
+            version: CONTROL_VERSION,
+            command: Command::Messages {
+                account: "telegram".into(),
+                chat: "42".into(),
+                limit: Some(5),
+            },
+        };
+        let line = serde_json::to_string(&request).expect("json");
+        assert_eq!(
+            line,
+            r#"{"version":1,"command":"messages","account":"telegram","chat":"42","limit":5}"#
+        );
+        assert_eq!(parse_request(line.as_bytes()).ok(), Some(request.command));
+        assert_eq!(
+            parse_request(br#"{"version":1,"command":"status"}"#).ok(),
+            Some(Command::Status)
+        );
+    }
+
+    #[test]
+    fn a_bad_line_and_another_version_are_refused() {
+        let code = |line: &[u8]| parse_request(line).err().as_ref().and_then(code_of);
+        assert_eq!(code(b"show"), Some(ErrorCode::BadRequest));
+        assert_eq!(code(b""), Some(ErrorCode::BadRequest));
+        assert_eq!(
+            code(br#"{"version":1,"command":"send","text":"x"}"#),
+            Some(ErrorCode::BadRequest),
+            "no request sends a message"
+        );
+        assert_eq!(
+            code(br#"{"version":2,"command":"status"}"#),
+            Some(ErrorCode::Version)
+        );
+        assert_eq!(code(br#"{"command":"status"}"#), Some(ErrorCode::Version));
+    }
+
+    #[test]
+    fn debug_shows_no_user_data() {
+        let command = Command::Messages {
+            account: "telegram".into(),
+            chat: "secret-chat-id".into(),
+            limit: None,
+        };
+        let text = format!("{command:?}");
+        assert!(text.contains("messages"), "{text}");
+        assert!(!text.contains("secret-chat-id"), "{text}");
+
+        let reply = Reply::Chats {
+            chats: vec![ChatInfo {
+                account: "telegram".into(),
+                id: "secret-chat-id".into(),
+                title: "Ada Park".into(),
+                preview: "the door code is 4711".into(),
+                unread: 1,
+                muted: false,
+                group: false,
+                last_at: 0,
+            }],
+        };
+        let text = format!("{reply:?}");
+        for secret in ["secret-chat-id", "Ada", "4711"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        let reply = Reply::Messages {
+            loaded: true,
+            messages: vec![MessageInfo {
+                id: "1".into(),
+                sender: "Ada Park".into(),
+                text: "the door code is 4711".into(),
+                outbound: false,
+                sent_at: 0,
+                edited: false,
+                delivery: None,
+                reply_to: None,
+                media: None,
+            }],
+        };
+        let text = format!("{reply:?}");
+        for secret in ["Ada", "4711"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        std::env::temp_dir()
+            .join(format!("tw-ctl-{name}-{}-{nanos}", std::process::id()))
+            .join("instance.lock")
+    }
+
+    /// Answer each request as a frontend does, until `count` are done.
+    fn serve(listener: &ControlListener, count: usize, reply: impl Fn(&Command) -> Option<Reply>) {
+        let mut done = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while done < count && Instant::now() < deadline {
+            for pending in listener.take() {
+                done += 1;
+                if let Some(reply) = reply(&pending.command) {
+                    pending.replier.send(reply);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_request_crosses_the_socket_and_its_reply_comes_back() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = scratch("round");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let listener = ControlListener::spawn(&path).expect("listen");
+        let socket = path.with_file_name(CONTROL_FILE_NAME);
+        let mode = std::fs::metadata(&socket)
+            .expect("socket")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "only this user opens the socket");
+
+        // A reply larger than one socket buffer, as a picture is.
+        let large = "A".repeat(3 * 1024 * 1024);
+        let sent = large.clone();
+        let client_path = path.clone();
+        let client = thread::spawn(move || ask(&client_path, &Command::Screenshot));
+        serve(&listener, 1, |command| {
+            assert_eq!(command, &Command::Screenshot);
+            Some(Reply::Screenshot {
+                width: 2,
+                height: 1,
+                pixels_per_point: 1.5,
+                png_base64: sent.clone(),
+            })
+        });
+        let reply = client.join().expect("client").expect("reply");
+        assert_eq!(
+            reply,
+            Reply::Screenshot {
+                width: 2,
+                height: 1,
+                pixels_per_point: 1.5,
+                png_base64: large,
+            }
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bad_line_gets_an_error_and_does_not_reach_the_frontend() {
+        use std::os::unix::net::UnixStream;
+
+        let path = scratch("bad");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let listener = ControlListener::spawn(&path).expect("listen");
+        let mut client =
+            UnixStream::connect(path.with_file_name(CONTROL_FILE_NAME)).expect("connect");
+        client.write_all(b"show\n").expect("write");
+        let mut line = String::new();
+        client.read_to_string(&mut line).expect("read");
+        let reply: Reply = serde_json::from_str(line.trim_end()).expect("a reply line");
+        assert_eq!(code_of(&reply), Some(ErrorCode::BadRequest));
+        assert!(listener.take().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn no_thinwire_at_the_path_is_not_running() {
+        let path = scratch("none");
+        assert!(matches!(
+            ask(&path, &Command::Status),
+            Err(AskError::NotRunning(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_request_that_arrives_before_the_window_still_wakes_it() {
+        use std::sync::atomic::AtomicBool;
+
+        let path = scratch("wake");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let listener = ControlListener::spawn(&path).expect("listen");
+        let client_path = path.clone();
+        let client = thread::spawn(move || ask(&client_path, &Command::Status));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut waiting = Vec::new();
+        while waiting.is_empty() && Instant::now() < deadline {
+            waiting = listener.take();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(waiting.len(), 1);
+        // Put it back as the listener had it, then register the wake.
+        listener
+            .queue
+            .pending
+            .lock()
+            .expect("queue")
+            .append(&mut waiting);
+        let woke = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&woke);
+        listener.set_wake(move || flag.store(true, Ordering::Release));
+        assert!(woke.load(Ordering::Acquire));
+        for pending in listener.take() {
+            pending.replier.send(Reply::off());
+        }
+        let reply = client.join().expect("client").expect("reply");
+        assert_eq!(code_of(&reply), Some(ErrorCode::Off));
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+}

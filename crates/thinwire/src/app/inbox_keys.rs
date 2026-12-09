@@ -179,6 +179,7 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
             Intent::SetRailCollapsed(collapsed) => state.settings.set_rail_collapsed(collapsed),
             Intent::SetSendTyping(on) => state.settings.set_send_typing(on),
             Intent::SetUnreadBadge(on) => state.settings.set_unread_badge(on),
+            Intent::SetLocalControl(on) => state.settings.set_local_control(on),
             Intent::SetPersonColors(on) => state.settings.set_person_colors(on),
             Intent::SetMediaDownload(value) => state.settings.set_media_download(value),
             Intent::UseEmoji(emoji) => state.settings.use_emoji(&emoji),
@@ -1766,6 +1767,16 @@ fn a_person_who_types_shows_over_the_compose_field() {
         harness.run();
         assert!(!harness.state().settings.unread_badge());
     }
+    // The same menu has the switch of the control endpoint (ADR 0016). It
+    // is off until the user turns it on here.
+    assert!(!harness.state().settings.local_control());
+    harness.get_by_label("Settings").click();
+    harness.run();
+    harness
+        .get_by_label("Let the CLI and MCP read chats")
+        .click();
+    harness.run();
+    assert!(harness.state().settings.local_control());
     // The same menu has the "Message colors" choice (#581).
     assert!(!harness.state().settings.person_colors());
     harness.get_by_label("Settings").click();

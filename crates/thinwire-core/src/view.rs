@@ -120,6 +120,12 @@ impl View<'_> {
         self.settings.unread_badge()
     }
 
+    /// Settings switch: the control endpoint answers (ADR 0016).
+    #[must_use]
+    pub fn local_control(&self) -> bool {
+        self.settings.local_control()
+    }
+
     /// The count for the Dock or the launcher (#513):
     /// [`Self::unread_total`], or 0 when the switch is off. 0 shows no
     /// badge.

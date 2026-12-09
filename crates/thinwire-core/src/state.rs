@@ -4349,6 +4349,25 @@ impl Snapshot {
         rows
     }
 
+    /// The chats that the control endpoint lists (ADR 0016): the list of
+    /// every account, whatever the pane shows.
+    pub(crate) fn control_chats(&self) -> Vec<&Conversation> {
+        self.all_conversations()
+    }
+
+    /// The loaded messages of the main thread of one chat, for the control
+    /// endpoint. `None` when the core has no page of that chat. This reads
+    /// the state only: no chat opens and no command goes out.
+    pub(crate) fn control_messages(
+        &self,
+        protocol: ProtocolId,
+        chat: &str,
+    ) -> Option<&[ChatMessage]> {
+        self.messages
+            .get(&thread_key(protocol, chat, None))
+            .map(Vec::as_slice)
+    }
+
     /// Chats in the middle column: the chats of the selected account, or
     /// the chats of every account ([`Pane::all`]).
     pub fn visible_conversations(&self) -> Vec<&Conversation> {
