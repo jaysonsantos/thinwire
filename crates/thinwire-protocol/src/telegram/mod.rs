@@ -41,7 +41,7 @@ pub use inbox::parse_telegram_chat_id;
 #[cfg(test)]
 use super::adapter::TelegramCodeVia;
 use super::adapter::{
-    AdapterCommand, AdapterError, AdapterEvent, AdapterStatus, EventTx, MessageTopic,
+    AdapterCommand, AdapterError, AdapterEvent, AdapterStatus, EventTx, ForwardTopic, MessageTopic,
     ProtocolAdapter, ProtocolCapabilities, ProtocolId, SupportClass, TelegramAuthPhase,
     TelegramAuthStep, emit_flush_secrets, emit_older_history_loaded, emit_send_rejected,
     emit_status,
@@ -600,12 +600,14 @@ impl ProtocolAdapter for TelegramAdapter {
                 from_conversation_id,
                 message_ids,
                 to_conversation_id,
+                to_topic,
             } => self.dispatch_live(
                 events,
                 LiveCall::ForwardMessages {
                     from_conversation_id,
                     message_ids,
                     to_conversation_id,
+                    to_topic,
                 },
             ),
             AdapterCommand::SetTyping {
@@ -758,6 +760,7 @@ enum LiveCall {
         from_conversation_id: String,
         message_ids: Vec<String>,
         to_conversation_id: String,
+        to_topic: ForwardTopic,
     },
     SetTyping {
         conversation_id: String,
@@ -988,12 +991,14 @@ impl TelegramAdapter {
                     from_conversation_id,
                     message_ids,
                     to_conversation_id,
+                    to_topic,
                 } => {
                     self.tdlib.enqueue_message_action(
                         tdlib::TdlibCommand::ForwardMessages {
                             from_conversation_id,
                             message_ids,
                             to_conversation_id,
+                            to_topic,
                         },
                         secrets,
                         source,
@@ -1880,6 +1885,13 @@ mod tests {
         let call = body.find("functions::forward_messages(").expect("call");
         assert!(ids < batch && batch < call);
         assert!(body.contains("forward_notice(forwarded, ids.len())"));
+        // A new topic is made once, before the first batch, and every
+        // batch goes into the same topic.
+        let create = body
+            .find("create_topic(client_id, to_chat, name)")
+            .expect("topic");
+        assert!(ids < create && create < batch);
+        assert!(body[call..].contains("topic.clone(),"));
     }
 
     #[test]

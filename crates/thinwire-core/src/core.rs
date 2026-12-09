@@ -1245,6 +1245,15 @@ impl Core {
             Intent::SetForwardQuery(query) => self.state.set_forward_query(query.into_inner()),
             Intent::ForwardTo { conversation_id } => self.state.forward_to(&conversation_id),
             Intent::CancelForward => self.state.cancel_forward(),
+            Intent::ForwardToTopic { topic } => {
+                self.state
+                    .forward_to_topic(thinwire_protocol::ForwardTopic::Topic(topic));
+            }
+            Intent::ForwardToNewTopic { name } => {
+                self.state
+                    .forward_to_topic(thinwire_protocol::ForwardTopic::New(name.into_inner()));
+            }
+            Intent::ForwardBack => self.state.forward_back(),
             Intent::DeleteMessage {
                 protocol,
                 conversation_id,

@@ -8,7 +8,7 @@ use thinwire_protocol::ProtocolKind;
 use thinwire_protocol::WhatsAppPhoneVault;
 use thinwire_protocol::{
     AccountState, AdapterCommand, AdapterEvent, AdapterStatus, AudioPath, ChatMessage, ChatTopic,
-    Conversation, Delivery, DiscordAdapter, FoundMessage, HelperFault, HelperState,
+    Conversation, Delivery, DiscordAdapter, ForwardTopic, FoundMessage, HelperFault, HelperState,
     HistoryStoreCursor, MAX_ATTACHMENTS, MessageAudio, MessageTopic, OutgoingFile,
     ProtocolCapabilities, ProtocolId, StoreAccessReason, TelegramApiSource, TelegramAuthError,
     TelegramAuthPhase, TelegramAuthStep, TelegramCodeVia, TelegramSecretVault, VoiceStop, catalog,
@@ -755,8 +755,11 @@ pub struct Snapshot {
     chat_list_loading: HashSet<ProtocolId>,
     /// Chats whose history is loading, per protocol.
     history_loading: HashSet<(ProtocolId, String)>,
-    /// The last note of each protocol (`AdapterEvent::Notice`). Never an error.
-    notices: HashMap<ProtocolId, String>,
+    /// The last note of each protocol (`AdapterEvent::Notice`), with the
+    /// number of that note. Never an error.
+    notices: HashMap<ProtocolId, (String, u64)>,
+    /// The number of the last note of any protocol.
+    notice_serial: u64,
     /// The chat the adapters were last told the user looks at (`ViewChat`
     /// or `ViewTopic`). The topic is `None` for a chat that has no topics.
     /// The topic list is not a viewed chat.
@@ -976,6 +979,9 @@ struct ForwardDraft {
     conversation_id: String,
     message_ids: Vec<String>,
     query: String,
+    /// The chat with topics that the picker shows the topics of. `None`:
+    /// the picker shows the chats.
+    topic_chat: Option<String>,
 }
 
 impl std::fmt::Debug for ForwardDraft {
@@ -985,6 +991,7 @@ impl std::fmt::Debug for ForwardDraft {
             .field("conversation_id", &self.conversation_id)
             .field("message_ids", &self.message_ids)
             .field("query_len", &self.query.len())
+            .field("topic_chat", &self.topic_chat)
             .finish()
     }
 }
@@ -998,6 +1005,12 @@ pub struct ForwardPicker<'a> {
     pub query: &'a str,
     /// The chats of the same account that match the search, in inbox order.
     pub targets: Vec<&'a Conversation>,
+    /// The chat with topics whose topics the picker shows, after a click on
+    /// it. `None`: the picker shows the chats.
+    pub topic_chat: Option<&'a Conversation>,
+    /// The forum topics of `topic_chat` that take messages, in list order.
+    /// Empty while the list is not loaded.
+    pub topics: Vec<&'a ChatTopic>,
 }
 
 /// A message can be forwarded when the server has it: not a send that
@@ -1242,6 +1255,7 @@ impl Snapshot {
             paging: Paging::default(),
             list_on_link: HashSet::new(),
             notices: HashMap::new(),
+            notice_serial: 0,
             viewed: None,
             window_focused: true,
             timed_out: Vec::new(),
@@ -1586,7 +1600,8 @@ impl Snapshot {
                 detail,
             } => self.command_failed(protocol, conversation_id.as_deref(), &detail),
             AdapterEvent::Notice { protocol, text } => {
-                self.notices.insert(protocol, text);
+                self.notice_serial += 1;
+                self.notices.insert(protocol, (text, self.notice_serial));
             }
             // Internal: the host unwraps stamped login events in poll_events.
             AdapterEvent::Login { .. } => {}
@@ -2593,7 +2608,34 @@ impl Snapshot {
     /// The last note of this protocol, if any. It is not an error.
     #[must_use]
     pub fn notice(&self, protocol: ProtocolId) -> Option<&str> {
-        self.notices.get(&protocol).map(String::as_str)
+        self.notices.get(&protocol).map(|(text, _)| text.as_str())
+    }
+
+    /// The note of this protocol that floats for a short time: a note of a
+    /// linked account tells what an action did ("Message forwarded."). A note
+    /// of an account that is not linked tells why, so it stays on the strip
+    /// ([`Self::standing_notice`]). It gives the text and the number.
+    #[must_use]
+    pub fn passing_notice(&self, protocol: ProtocolId) -> Option<(&str, u64)> {
+        let (text, serial) = self.notices.get(&protocol)?;
+        self.protocol_linked(protocol)
+            .then_some((text.as_str(), *serial))
+    }
+
+    /// The note of this protocol that stays on the strip: the account is
+    /// not linked, for example after Discord refused the bot token.
+    #[must_use]
+    pub fn standing_notice(&self, protocol: ProtocolId) -> Option<&str> {
+        let (text, _) = self.notices.get(&protocol)?;
+        (!self.protocol_linked(protocol)).then_some(text.as_str())
+    }
+
+    /// The number of the last note of this protocol. Each note gets a new
+    /// number, also a note with the same text, so the frontend can time each
+    /// one.
+    #[must_use]
+    pub fn notice_serial(&self, protocol: ProtocolId) -> Option<u64> {
+        self.notices.get(&protocol).map(|(_, serial)| *serial)
     }
 
     /// Show the chat list of one account. The list of every account
@@ -3641,6 +3683,7 @@ impl Snapshot {
             conversation_id: conversation_id.to_owned(),
             message_ids,
             query: String::new(),
+            topic_chat: None,
         });
     }
 
@@ -3654,6 +3697,13 @@ impl Snapshot {
     /// Close the forward picker. The selection stays.
     pub fn cancel_forward(&mut self) {
         self.forwarding = None;
+    }
+
+    /// Leave the topics of a chat: the picker shows the chats again.
+    pub fn forward_back(&mut self) {
+        if let Some(draft) = self.forwarding.as_mut() {
+            draft.topic_chat = None;
+        }
     }
 
     /// The forward picker, when it is open.
@@ -3673,44 +3723,94 @@ impl Snapshot {
                     || row.participant.to_lowercase().contains(&query)
             })
             .collect();
+        let topic_chat = draft.topic_chat.as_deref().and_then(|id| {
+            self.conversations
+                .get(&draft.protocol)?
+                .iter()
+                .find(|row| row.id == id)
+        });
+        let topics = draft
+            .topic_chat
+            .as_ref()
+            .and_then(|id| self.topics.get(&(draft.protocol, id.clone())))
+            .map(|rows| {
+                ordered_topics(rows)
+                    .into_iter()
+                    .filter(|row| matches!(row.topic, MessageTopic::Forum(_)) && !row.closed)
+                    .collect()
+            })
+            .unwrap_or_default();
         Some(ForwardPicker {
             count: draft.message_ids.len(),
             query: &draft.query,
             targets,
+            topic_chat,
+            topics,
         })
     }
 
     /// Forward the messages of the picker to `target`, a chat of the same
     /// account. The picker and the selection close.
+    /// A chat with topics opens its topics first ([`Self::forward_to_topic`]).
     pub fn forward_to(&mut self, target: &str) {
         let Some(draft) = self.forwarding.as_ref() else {
             return;
         };
-        let known = self
+        let Some(row) = self
             .conversations
             .get(&draft.protocol)
             .into_iter()
             .flatten()
-            .any(|row| row.id == target && self.chat_in_open_account(&row.id));
-        if !known {
+            .find(|row| row.id == target && self.chat_in_open_account(&row.id))
+        else {
+            return;
+        };
+        if row.has_topics {
+            if let Some(draft) = self.forwarding.as_mut() {
+                draft.topic_chat = Some(target.to_owned());
+            }
             return;
         }
+        self.send_forward(target, ForwardTopic::Chat);
+    }
+
+    /// Forward to a topic of the chat whose topics the picker shows: one of
+    /// them, or a new topic with a name. A topic that is not in the list,
+    /// or is closed, and an empty name do nothing.
+    pub fn forward_to_topic(&mut self, topic: ForwardTopic) {
+        let Some(picker) = self.forward_picker() else {
+            return;
+        };
+        let Some(chat) = picker.topic_chat.map(|row| row.id.clone()) else {
+            return;
+        };
+        let topic = match topic {
+            ForwardTopic::Topic(id) if picker.topics.iter().any(|row| row.topic == id) => {
+                ForwardTopic::Topic(id)
+            }
+            ForwardTopic::New(name) if !name.trim().is_empty() => {
+                ForwardTopic::New(name.trim().to_owned())
+            }
+            _ => return,
+        };
+        self.send_forward(&chat, topic);
+    }
+
+    /// Send the forward of the picker. The picker and the selection close.
+    fn send_forward(&mut self, target: &str, to_topic: ForwardTopic) {
         let Some(draft) = self.forwarding.take() else {
             return;
         };
-        let count = draft.message_ids.len();
         self.selection = None;
+        // No status line: the strip would move the layout. The adapter
+        // answers with a note ("Message forwarded.") or a failure.
         self.push(AdapterCommand::ForwardMessages {
             protocol: draft.protocol,
             from_conversation_id: draft.conversation_id,
             message_ids: draft.message_ids,
             to_conversation_id: target.to_owned(),
+            to_topic,
         });
-        self.status_text = if count == 1 {
-            "Forwarding the message…".into()
-        } else {
-            format!("Forwarding {count} messages…")
-        };
     }
 
     // endregion: forward
@@ -11769,11 +11869,97 @@ mod tests {
                     from_conversation_id,
                     message_ids,
                     to_conversation_id,
+                    to_topic: ForwardTopic::Chat,
                 } if from_conversation_id == "telegram:1" => {
                     Some((message_ids, to_conversation_id))
                 }
                 _ => None,
             })
+    }
+
+    fn forward_topic(snapshot: &mut Snapshot) -> Option<(String, ForwardTopic)> {
+        snapshot
+            .take_commands()
+            .into_iter()
+            .find_map(|command| match command {
+                AdapterCommand::ForwardMessages {
+                    to_conversation_id,
+                    to_topic,
+                    ..
+                } => Some((to_conversation_id, to_topic)),
+                _ => None,
+            })
+    }
+
+    /// A chat with topics opens its topics first. A click forwards into a
+    /// topic that takes messages; a closed topic, a thread, and an empty
+    /// new name send nothing. Back shows the chats again.
+    #[test]
+    fn a_forward_to_a_forum_picks_a_topic_or_makes_one() {
+        let mut snapshot = forward_chat();
+        let mut camp = test_support::telegram_chat(9, "Camp forum", 30);
+        camp.has_topics = true;
+        camp.is_group = true;
+        snapshot.apply(AdapterEvent::ConversationUpsert { conversation: camp });
+        let (trail, food) = (MessageTopic::Forum(2), MessageTopic::Forum(3));
+        let mut closed = forum_row("telegram:9", MessageTopic::Forum(4), "Old", 0, 10);
+        closed.closed = true;
+        for topic in [
+            forum_row("telegram:9", trail, "Trail", 0, 100),
+            forum_row("telegram:9", food, "Food", 0, 50),
+            closed,
+            forum_row("telegram:9", MessageTopic::Thread(7), "Thread", 0, 5),
+        ] {
+            snapshot.apply(AdapterEvent::TopicUpsert { topic });
+        }
+        snapshot.take_commands();
+        let (tg, chat) = (ProtocolId::Telegram, "telegram:1");
+
+        snapshot.open_forward(tg, chat, Some("telegram:1:6"));
+        snapshot.forward_to("telegram:9");
+        assert_eq!(forward_topic(&mut snapshot), None, "the topics show first");
+        let picker = snapshot.forward_picker().expect("open");
+        assert_eq!(
+            picker.topic_chat.map(|row| row.title.as_str()),
+            Some("Camp forum")
+        );
+        let names: Vec<&str> = picker.topics.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["Trail", "Food"]);
+
+        snapshot.forward_to_topic(ForwardTopic::Topic(MessageTopic::Forum(4)));
+        snapshot.forward_to_topic(ForwardTopic::Topic(MessageTopic::Thread(7)));
+        snapshot.forward_to_topic(ForwardTopic::New("  ".into()));
+        assert_eq!(forward_topic(&mut snapshot), None);
+
+        snapshot.forward_back();
+        assert!(
+            snapshot
+                .forward_picker()
+                .expect("open")
+                .topic_chat
+                .is_none()
+        );
+        snapshot.forward_to("telegram:9");
+        snapshot.forward_to_topic(ForwardTopic::Topic(food));
+        assert_eq!(
+            forward_topic(&mut snapshot),
+            Some(("telegram:9".into(), ForwardTopic::Topic(food)))
+        );
+        assert!(snapshot.forward_picker().is_none());
+
+        snapshot.open_forward(tg, chat, Some("telegram:1:6"));
+        snapshot.forward_to("telegram:9");
+        snapshot.forward_to_topic(ForwardTopic::New(" Plans ".into()));
+        assert_eq!(
+            forward_topic(&mut snapshot),
+            Some(("telegram:9".into(), ForwardTopic::New("Plans".into())))
+        );
+    }
+
+    #[test]
+    fn the_name_of_a_new_topic_stays_out_of_debug() {
+        let shown = format!("{:?}", ForwardTopic::New("Secret plans".into()));
+        assert!(!shown.contains("Secret"), "{shown}");
     }
 
     /// Select toggles messages of the open thread. Forward sends all of them
@@ -11834,7 +12020,6 @@ mod tests {
         );
         assert!(snapshot.forward_picker().is_none());
         assert!(!snapshot.selecting());
-        assert_eq!(snapshot.status_text, "Forwarding 2 messages…");
     }
 
     /// Forward from the menu takes one message and keeps the selection.
@@ -11860,7 +12045,6 @@ mod tests {
             forward_command(&mut snapshot),
             Some((vec!["telegram:1:6".to_string()], "telegram:2".to_string()))
         );
-        assert_eq!(snapshot.status_text, "Forwarding the message…");
     }
 
     /// No forward for a send that waits or failed, for a protocol with no
@@ -19942,6 +20126,16 @@ mod tests {
             Some("The bot cannot read this channel.")
         );
         assert_eq!(snapshot.notice(ProtocolId::Telegram), None);
+        let first = snapshot.notice_serial(ProtocolId::Discord);
+        snapshot.apply(AdapterEvent::Notice {
+            protocol: ProtocolId::Discord,
+            text: "The bot cannot read this channel.".into(),
+        });
+        assert_ne!(
+            snapshot.notice_serial(ProtocolId::Discord),
+            first,
+            "the same text again is a new note"
+        );
     }
 
     /// Plan item 11 (Codex #47): an error status never unlinks.

@@ -814,11 +814,14 @@ pub enum AdapterCommand {
     /// their media, to `to_conversation_id` of the same account. The new
     /// messages come as `Message` events of that chat. The adapter answers
     /// with `Notice`, or with `CommandFailed` when nothing was forwarded.
+    /// `to_topic` is the topic of a forum chat, or a new topic that the
+    /// adapter makes first.
     ForwardMessages {
         protocol: ProtocolId,
         from_conversation_id: String,
         message_ids: Vec<String>,
         to_conversation_id: String,
+        to_topic: ForwardTopic,
     },
     /// Download one video file for the in-app player (ADR 0015). The file
     /// stays on disk. The adapter reports a path.
@@ -1827,6 +1830,30 @@ fn match_window(text: &str, query: &str, lead: usize) -> (usize, bool) {
 pub enum MessageTopic {
     Forum(i64),
     Thread(i64),
+}
+
+/// Where a forward goes in the chat that gets it.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub enum ForwardTopic {
+    /// The chat: a chat with no topics.
+    #[default]
+    Chat,
+    /// One forum topic of the chat.
+    Topic(MessageTopic),
+    /// A new forum topic with this name. The adapter makes it, then
+    /// forwards into it.
+    New(String),
+}
+
+/// The name of a new topic is user text: it does not show.
+impl std::fmt::Debug for ForwardTopic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Chat => f.write_str("Chat"),
+            Self::Topic(topic) => f.debug_tuple("Topic").field(topic).finish(),
+            Self::New(name) => write!(f, "New({} chars)", name.chars().count()),
+        }
+    }
 }
 
 /// The mute id of one topic. The mute file stays one id per line.

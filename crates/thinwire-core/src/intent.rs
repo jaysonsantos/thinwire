@@ -314,6 +314,13 @@ pub enum Intent {
     /// Forward to this chat of the same account. The picker and the
     /// selection close.
     ForwardTo { conversation_id: String },
+    /// Forward to one forum topic of the chat whose topics the picker shows.
+    ForwardToTopic { topic: MessageTopic },
+    /// Make a topic with this name in the chat whose topics the picker
+    /// shows, and forward into it. `SecretText` keeps the name out of `Debug`.
+    ForwardToNewTopic { name: SecretText },
+    /// Leave the topics of a chat: the picker shows the chats again.
+    ForwardBack,
     /// Close the forward picker. The selection stays.
     CancelForward,
     /// Telegram login and account actions.

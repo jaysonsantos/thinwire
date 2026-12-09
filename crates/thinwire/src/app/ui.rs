@@ -695,6 +695,60 @@ fn status_strip(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
     }
 }
 
+/// How long a protocol note shows, in seconds.
+const NOTE_SECS: f64 = 6.0;
+
+/// The last note of the selected protocol when its account is linked
+/// (`Snapshot::passing_notice`, for example "Message forwarded."), as a
+/// card over the bottom of the center panel (`area`), above the compose
+/// field. It is
+/// information, not an error: it floats, so the layout does not move, and it
+/// goes away after [`NOTE_SECS`] or a click.
+fn note_toast(ui: &egui::Ui, snapshot: &View<'_>, area: egui::Rect) {
+    let protocol = snapshot.pane.protocol;
+    let Some((text, serial)) = snapshot.passing_notice(protocol) else {
+        return;
+    };
+    let ctx = ui.ctx();
+    let now = ctx.input(|input| input.time);
+    let since_id = egui::Id::unique(("note-since", serial));
+    let gone_id = egui::Id::unique(("note-gone", serial));
+    let since = ctx.data_mut(|data| *data.get_temp_mut_or(since_id, now));
+    let left = NOTE_SECS - (now - since);
+    if left <= 0.0 || ctx.data(|data| data.get_temp::<bool>(gone_id).unwrap_or(false)) {
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+    let palette = theme::palette(ui);
+    let card = egui::Area::new(egui::Id::unique("note-toast"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(egui::pos2(area.center().x, area.bottom() - NOTE_LIFT))
+        .sense(egui::Sense::click())
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(palette.surface)
+                .stroke(egui::Stroke::new(1.0, palette.border_strong))
+                .corner_radius(egui::CornerRadius::same(theme::radius::CARD))
+                .shadow(ui.visuals().popup_shadow)
+                .inner_margin(egui::Margin::symmetric(space::M as i8, space::S as i8))
+                .show(ui, |ui| {
+                    ui.set_max_width(NOTE_MAX_WIDTH);
+                    banner_line(ui, Tone::Info, text, palette.text);
+                });
+        });
+    if card.response.clicked() {
+        ctx.data_mut(|data| data.insert_temp(gone_id, true));
+    }
+}
+
+/// The widest note card.
+const NOTE_MAX_WIDTH: f32 = 480.0;
+
+/// The space under a note card: it stays over the compose field, so it
+/// hides no chat name and no draft.
+const NOTE_LIFT: f32 = 88.0;
+
 /// How serious the strip is. It picks the tint of the banner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tone {
@@ -732,8 +786,8 @@ struct StripContent {
     /// A status line that is not a running load, and whether it is a failure.
     line: Option<(String, bool)>,
     notice: Option<&'static str>,
-    /// A protocol note (`AdapterEvent::Notice`) for the selected protocol.
-    /// Information, not an error.
+    /// A protocol note of an account that is not linked: it tells why, so
+    /// it stays. A note of a linked account floats ([`note_toast`]).
     note: Option<String>,
     error: Option<thinwire_core::state::UserError>,
 }
@@ -745,7 +799,9 @@ impl StripContent {
             line: strip_status(snapshot, &line)
                 .map(|text| (text.to_owned(), load_failure_text(&line).is_some())),
             notice,
-            note: snapshot.notice(snapshot.pane.protocol).map(str::to_owned),
+            note: snapshot
+                .standing_notice(snapshot.pane.protocol)
+                .map(str::to_owned),
             error: if snapshot.auth == AuthScreen::Idle {
                 snapshot.error.clone()
             } else {
@@ -2689,6 +2745,9 @@ fn center_panel(
             }
         } else if enter && !super::links::take_enter(ui.ctx()) {
             out.push(Intent::Key(AuthKey::Enter));
+        }
+        if !hints.passive {
+            note_toast(ui, snapshot, ui.max_rect());
         }
         // Another view or another login step fades in. A chat switch keeps
         // the view: the thread fades its own messages.
@@ -5685,13 +5744,24 @@ mod tests {
         snapshot.status_text = "Sending…".into();
         assert!(status_strip_visible(&snapshot, None));
 
-        // A note of the selected protocol shows the strip too.
+        // A note of a linked account floats over the window: no strip.
         snapshot.status_text = "Recent messages loaded.".into();
-        snapshot.apply(thinwire_protocol::AdapterEvent::Notice {
-            protocol: snapshot.pane.protocol,
-            text: "Read-only channel.".into(),
-        });
+        let protocol = snapshot.pane.protocol;
+        let account = |state| thinwire_protocol::AdapterEvent::Account { protocol, state };
+        let note = |text: &str| thinwire_protocol::AdapterEvent::Notice {
+            protocol,
+            text: text.into(),
+        };
+        snapshot.apply(account(thinwire_protocol::AccountState::Linked));
+        snapshot.apply(note("Message forwarded."));
+        assert!(!status_strip_visible(&snapshot, None));
+        assert!(snapshot.passing_notice(protocol).is_some());
+
+        // A note of an account that is not linked tells why: it stays.
+        snapshot.apply(account(thinwire_protocol::AccountState::Unlinked));
+        snapshot.apply(note("Replace the bot token."));
         assert!(status_strip_visible(&snapshot, None));
+        assert!(snapshot.passing_notice(protocol).is_none());
     }
 
     #[test]

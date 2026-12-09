@@ -176,6 +176,17 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
             Intent::SetForwardQuery(query) => state.snapshot.set_forward_query(query.into_inner()),
             Intent::ForwardTo { conversation_id } => state.snapshot.forward_to(&conversation_id),
             Intent::CancelForward => state.snapshot.cancel_forward(),
+            Intent::ForwardToTopic { topic } => {
+                state
+                    .snapshot
+                    .forward_to_topic(thinwire_protocol::ForwardTopic::Topic(topic));
+            }
+            Intent::ForwardToNewTopic { name } => {
+                state
+                    .snapshot
+                    .forward_to_topic(thinwire_protocol::ForwardTopic::New(name.into_inner()));
+            }
+            Intent::ForwardBack => state.snapshot.forward_back(),
             Intent::SetRailCollapsed(collapsed) => state.settings.set_rail_collapsed(collapsed),
             Intent::SetSendTyping(on) => state.settings.set_send_typing(on),
             Intent::SetUnreadBadge(on) => state.settings.set_unread_badge(on),
@@ -1709,11 +1720,98 @@ fn selected_messages_forward_through_the_chat_picker() {
             from_conversation_id: "telegram:1".into(),
             message_ids: vec!["telegram:1:8".into(), "telegram:1:9".into()],
             to_conversation_id: "telegram:2".into(),
+            to_topic: thinwire_protocol::ForwardTopic::Chat,
         }),
         "{commands:?}"
     );
     assert!(harness.query_by_label("Forward 2 messages").is_none());
     assert!(harness.query_by_label("2 selected").is_none());
+}
+
+/// A chat with topics opens its topics in the picker. Each chat row has
+/// its picture. "New topic" makes a topic and forwards into it.
+#[test]
+fn a_forward_to_a_forum_offers_its_topics_and_a_new_one() {
+    use thinwire_protocol::{ChatTopic, ForwardTopic, MessageTopic};
+
+    let mut state = InboxUi::ready();
+    state.snapshot.apply(AdapterEvent::MessageReceived {
+        message: chat_message("telegram:1:8", "First line", 1_790_299_000),
+    });
+    let mut forum = telegram_chat(9, "Camp forum", 30);
+    forum.has_topics = true;
+    forum.is_group = true;
+    state.snapshot.apply(AdapterEvent::ConversationUpsert {
+        conversation: forum,
+    });
+    state.snapshot.apply(AdapterEvent::TopicUpsert {
+        topic: ChatTopic {
+            protocol: ProtocolId::Telegram,
+            conversation_id: "telegram:9".into(),
+            topic: MessageTopic::Forum(3),
+            name: "Food".into(),
+            unread: 0,
+            last_at: 1,
+            general: false,
+            hidden: false,
+            closed: false,
+            muted: false,
+        },
+    });
+    let mut harness = harness(state);
+    harness.run();
+
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Pane, "First line")
+        .click_secondary();
+    harness.run();
+    harness.get_by_label("Forward…").click();
+    harness.run();
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Forward to Camp forum")
+        .click();
+    harness.run();
+    assert!(
+        harness
+            .query_by_role_and_label(egui::accesskit::Role::Button, "Forward to Food")
+            .is_some()
+    );
+    assert!(
+        harness
+            .state_mut()
+            .snapshot
+            .take_commands()
+            .iter()
+            .all(|command| !matches!(
+                command,
+                thinwire_protocol::AdapterCommand::ForwardMessages { .. }
+            )),
+        "a chat with topics sends nothing yet"
+    );
+
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::TextInput, "New topic name")
+        .click();
+    harness.run();
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::TextInput, "New topic name")
+        .type_text("Plans");
+    harness.run();
+    harness.get_by_label("Create").click();
+    harness.run();
+
+    let commands = harness.state_mut().snapshot.take_commands();
+    assert!(
+        commands.contains(&thinwire_protocol::AdapterCommand::ForwardMessages {
+            protocol: ProtocolId::Telegram,
+            from_conversation_id: "telegram:1".into(),
+            message_ids: vec!["telegram:1:8".into()],
+            to_conversation_id: "telegram:9".into(),
+            to_topic: ForwardTopic::New("Plans".into()),
+        }),
+        "{commands:?}"
+    );
+    assert!(harness.query_by_label("Forward message").is_none());
 }
 
 /// A person who types in the open chat shows over the compose field. A

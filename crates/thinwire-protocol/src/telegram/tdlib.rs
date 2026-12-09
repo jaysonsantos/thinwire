@@ -24,8 +24,8 @@ use super::lifecycle::{
 };
 use super::router::{self, Router};
 use crate::adapter::{
-    AdapterEvent, AdapterStatus, Arrival, ChatMessage, ChatTopic, Delivery, EventTx, LoginEpoch,
-    MessageTopic, OutgoingUpdate, ProtocolId, TelegramAuthError, TelegramAuthPhase,
+    AdapterEvent, AdapterStatus, Arrival, ChatMessage, ChatTopic, Delivery, EventTx, ForwardTopic,
+    LoginEpoch, MessageTopic, OutgoingUpdate, ProtocolId, TelegramAuthError, TelegramAuthPhase,
     TelegramAuthStep, TelegramCodeVia, emit_chat_list_loaded, emit_conversation,
     emit_conversation_removed, emit_history_loaded, emit_message, emit_message_delivery,
     emit_message_edited, emit_message_keyboard, emit_message_links, emit_message_media,
@@ -73,6 +73,7 @@ pub(super) enum TdlibCommand {
         from_conversation_id: String,
         message_ids: Vec<String>,
         to_conversation_id: String,
+        to_topic: ForwardTopic,
     },
     /// Tell the chat, or one topic of it, that this account types or stopped.
     SetTyping {
@@ -1216,12 +1217,14 @@ fn spawn_tdlib_worker(
                             from_conversation_id,
                             message_ids,
                             to_conversation_id,
+                            to_topic,
                         } => {
                             forward_messages(
                                 client_id,
                                 &from_conversation_id,
                                 &message_ids,
                                 &to_conversation_id,
+                                to_topic,
                                 &events,
                             )
                             .await;
@@ -4089,6 +4092,7 @@ async fn forward_messages(
     from_conversation_id: &str,
     message_ids: &[String],
     to_conversation_id: &str,
+    to_topic: ForwardTopic,
     events: &EventTx,
 ) {
     let failed = |detail: &str| {
@@ -4111,11 +4115,29 @@ async fn forward_messages(
         failed("Select a message to forward.");
         return;
     }
+    let topic = match to_topic {
+        ForwardTopic::Chat => None,
+        // TDLib forwards into a forum topic only, not into a thread.
+        ForwardTopic::Topic(topic @ MessageTopic::Forum(_)) => td_topic(topic),
+        ForwardTopic::Topic(MessageTopic::Thread(_)) => {
+            failed("Telegram cannot forward into this topic.");
+            return;
+        }
+        ForwardTopic::New(name) => match create_topic(client_id, to_chat, name).await {
+            Some(topic) => Some(topic),
+            None => {
+                failed(
+                    "Telegram did not make the topic. You may not have the right to make topics in this chat.",
+                );
+                return;
+            }
+        },
+    };
     let mut forwarded = 0;
     for batch in ids.chunks(FORWARD_BATCH) {
         match tdlib_rs::functions::forward_messages(
             to_chat,
-            None,
+            topic.clone(),
             from_chat,
             batch.to_vec(),
             None,
@@ -4136,6 +4158,39 @@ async fn forward_messages(
         None => failed("Telegram did not forward the messages."),
     }
 }
+
+/// Make a forum topic for a forward, with the first icon color of TDLib.
+/// The topic row comes as an update. `None`: TDLib refused it, for example
+/// with no right to make topics.
+async fn create_topic(
+    client_id: i32,
+    chat_id: i64,
+    name: String,
+) -> Option<tdlib_rs::enums::MessageTopic> {
+    let name: String = name.trim().chars().take(TOPIC_NAME_CHARS).collect();
+    if name.is_empty() {
+        return None;
+    }
+    let icon = tdlib_rs::types::ForumTopicIcon {
+        color: TOPIC_ICON_COLOR,
+        custom_emoji_id: 0,
+    };
+    match tdlib_rs::functions::create_forum_topic(chat_id, name, false, icon, client_id).await {
+        Ok(tdlib_rs::enums::ForumTopicInfo::ForumTopicInfo(info)) => {
+            td_topic(MessageTopic::Forum(i64::from(info.forum_topic_id)))
+        }
+        Err(error) => {
+            log_tdlib_error("createForumTopic", &error);
+            None
+        }
+    }
+}
+
+/// The longest topic name of TDLib.
+const TOPIC_NAME_CHARS: usize = 128;
+
+/// The blue of the topic icons of TDLib (`0x6FB9F0`).
+const TOPIC_ICON_COLOR: i32 = 0x6F_B9_F0;
 
 async fn edit_message(
     client_id: i32,

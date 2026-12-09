@@ -588,6 +588,91 @@ mod bot_buttons {
     }
 }
 
+/// The forward picker: the chats with their pictures, and the topics of a
+/// forum with the field for a new topic.
+mod forward_picker {
+    use super::*;
+    use thinwire_protocol::ProtocolId;
+
+    fn shoot(scenario: Scenario, chat: &str, message: &str, topics: bool, theme: ThemeMode) {
+        let step = if topics {
+            "forward_topics"
+        } else {
+            "forward_picker"
+        };
+        let name = format!("{step}-{}-1100x720", theme_slug(theme));
+        let (runtime, built) = scene(scenario, theme);
+        let mut harness = Harness::builder()
+            .with_size([1100.0, 720.0])
+            .wgpu()
+            .build_ui_state(draw, built);
+        harness.run();
+        let core = &mut harness.state_mut().core;
+        core.dispatch(Intent::OpenForward {
+            protocol: ProtocolId::Telegram,
+            conversation_id: chat.into(),
+            message_id: Some(message.into()),
+        });
+        if topics {
+            core.dispatch(Intent::ForwardTo {
+                conversation_id: chat.into(),
+            });
+        }
+        harness.run();
+        settle_images(&mut harness);
+        if topics {
+            harness.get_by_role_and_label(Role::Button, "Forward to Trail");
+        } else {
+            harness.get_by_role_and_label(Role::Button, "Forward to Milo Chen");
+        }
+        harness.snapshot(&name);
+        drop(harness);
+        drop(runtime);
+    }
+
+    fn chats(theme: ThemeMode) {
+        let chat = "telegram:demo-book-club";
+        shoot(
+            Scenario::GroupChat,
+            chat,
+            &format!("{chat}:6"),
+            false,
+            theme,
+        );
+    }
+
+    fn topics(theme: ThemeMode) {
+        let chat = "telegram:demo-camp";
+        shoot(
+            Scenario::OpenForumTopic,
+            chat,
+            &format!("{chat}:2"),
+            true,
+            theme,
+        );
+    }
+
+    #[test]
+    fn chats_light_1100x720() {
+        chats(ThemeMode::Light);
+    }
+
+    #[test]
+    fn chats_dark_1100x720() {
+        chats(ThemeMode::Dark);
+    }
+
+    #[test]
+    fn topics_light_1100x720() {
+        topics(ThemeMode::Light);
+    }
+
+    #[test]
+    fn topics_dark_1100x720() {
+        topics(ThemeMode::Dark);
+    }
+}
+
 /// The list of names after "@", open over the compose field of a group.
 mod mention_list {
     use super::*;
