@@ -21,6 +21,10 @@ const QUOTE_CHARS: usize = 80;
 
 /// The width of the accent bar beside a quote.
 const QUOTE_BAR: f32 = 3.0;
+/// The space between the text of a quote and the top and bottom of its fill.
+const QUOTE_PAD_Y: f32 = space::XS;
+/// The space between the text of a quote and the right edge of its fill.
+const QUOTE_PAD_X: f32 = space::S;
 
 /// One message, as the menu needs it.
 pub(crate) struct Target<'a> {
@@ -227,13 +231,10 @@ pub(crate) fn reactions(
     );
 }
 
-/// The message that a reply answers, at the top of its bubble. Returns the
-/// area of the quote, so the bubble can make it a click target.
-pub(crate) fn quote(
-    ui: &mut egui::Ui,
-    replied: Option<&ChatMessage>,
-    outbound: bool,
-) -> egui::Rect {
+/// The message that a reply answers, at the top of its bubble. The bubble
+/// paints its fill ([`Quote::paint`]) when its width is known, and makes the
+/// block a click target.
+pub(crate) fn quote(ui: &mut egui::Ui, replied: Option<&ChatMessage>, outbound: bool) -> Quote {
     let palette = theme::palette(ui);
     let (bar, name, text) = if outbound {
         (palette.on_out, palette.on_out, palette.out_meta)
@@ -245,9 +246,12 @@ pub(crate) fn quote(
         None => ("", "An older message".to_owned()),
     };
     // The fill goes under the quote: its shape is added first and set when
-    // the size of the quote is known.
+    // the width of the bubble is known (`Quote::paint`).
     let under = ui.painter().add(egui::Shape::Noop);
     let rect = lined(ui, bar, |ui| {
+        // The right space of the fill stays inside the bubble.
+        ui.set_max_width((ui.available_width() - QUOTE_PAD_X).max(0.0));
+        ui.add_space(QUOTE_PAD_Y);
         if !sender.is_empty() {
             ui.label(
                 RichText::new(sender)
@@ -257,24 +261,37 @@ pub(crate) fn quote(
             );
         }
         ui.add(egui::Label::new(RichText::new(snippet).small().color(text)).truncate());
+        ui.add_space(QUOTE_PAD_Y);
     });
-    let block = egui::Rect::from_min_max(
-        rect.min,
-        egui::pos2(
-            (rect.max.x + space::S).min(ui.max_rect().max.x),
-            rect.max.y + space::XS,
-        ),
-    );
-    ui.painter().set(
+    ui.expand_to_include_x(rect.max.x + QUOTE_PAD_X);
+    ui.add_space(space::XS);
+    Quote {
+        rect,
         under,
-        egui::Shape::rect_filled(
-            block,
-            egui::CornerRadius::same(4),
-            theme::quote_fill(ui.visuals().dark_mode, outbound),
-        ),
-    );
-    ui.add_space(space::XS * 2.0);
-    rect
+        fill: theme::quote_fill(ui.visuals().dark_mode, outbound),
+    }
+}
+
+/// The quote of a reply, drawn, with its fill still to paint.
+pub(crate) struct Quote {
+    rect: egui::Rect,
+    under: egui::layers::ShapeIdx,
+    fill: egui::Color32,
+}
+
+impl Quote {
+    /// Paints the fill of the quote from its bar to `right`, the right edge
+    /// of the bubble content, and gives the rect of the block. The text of a
+    /// quote that is the widest part of the bubble keeps [`QUOTE_PAD_X`] to
+    /// the edge of the fill.
+    pub(crate) fn paint(&self, ui: &egui::Ui, right: f32) -> egui::Rect {
+        let block = egui::Rect::from_min_max(self.rect.min, egui::pos2(right, self.rect.max.y));
+        ui.painter().set(
+            self.under,
+            egui::Shape::rect_filled(block, egui::CornerRadius::same(4), self.fill),
+        );
+        block
+    }
 }
 
 /// The line over the compose field: the message that the next send answers,

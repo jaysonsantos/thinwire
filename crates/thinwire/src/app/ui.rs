@@ -4016,6 +4016,7 @@ fn bubble(
                 ui.set_max_width(max_width);
                 let meta_width =
                     meta_column_width(ui, &message.layout.time, message.delivery, message.outbound);
+                let mut quote = None;
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     if message.layout.show_sender {
                         let ink = theme::sender_ink(message.sender, ui.visuals().dark_mode);
@@ -4029,8 +4030,7 @@ fn bubble(
                         hide_from_accesskit(ui, response.id);
                     }
                     if let Some(replied) = message.reply {
-                        let rect = super::message_menu::quote(ui, replied, message.outbound);
-                        reply_jump_target(ui, rect, message, out);
+                        quote = Some(super::message_menu::quote(ui, replied, message.outbound));
                     }
                     // A tap on the thumbnail of a video plays the video, not
                     // the still picture.
@@ -4170,6 +4170,12 @@ fn bubble(
                         }
                     });
                 });
+                // The fill of the quote spans the bubble content, so it is
+                // painted when the widest part of the bubble is known.
+                if let Some(quote) = quote {
+                    let block = quote.paint(ui, ui.min_rect().max.x);
+                    reply_jump_target(ui, block, message, out);
+                }
             })
             .response;
         if message.photo.is_some() {
