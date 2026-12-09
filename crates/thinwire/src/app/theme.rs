@@ -328,6 +328,26 @@ pub(crate) fn person_fill(sender: &str, dark: bool) -> Color32 {
     }
 }
 
+/// Translucent fill of the quote at the top of a reply bubble, so the
+/// quoted message stands apart from the text of the reply. The fill moves
+/// the bubble color away from the ink of the quote, so the contrast of the
+/// name and the text only goes up: a shade of black in an own bubble and in
+/// a dark theme, and a light of white in a bubble of another person in a
+/// light theme.
+#[must_use]
+pub(crate) fn quote_fill(dark: bool, outbound: bool) -> Color32 {
+    if outbound || dark {
+        Color32::from_black_alpha(QUOTE_SHADE)
+    } else {
+        Color32::from_white_alpha(QUOTE_LIGHT)
+    }
+}
+
+/// Alpha of the black shade behind a quote.
+const QUOTE_SHADE: u8 = 56;
+/// Alpha of the white light behind a quote in a light bubble.
+const QUOTE_LIGHT: u8 = 160;
+
 /// Ink for a disabled "Muted in {protocol}" control (#206).
 ///
 /// Title and reason are full palette colors on `bg` (the menu popup and the
@@ -1032,6 +1052,54 @@ mod tests {
             ] {
                 let ratio = contrast(ink, fill);
                 assert!(ratio >= TEXT_AA, "{theme} {part}: {ratio:.2} < {TEXT_AA}");
+            }
+        }
+    }
+
+    /// `overlay` (premultiplied) painted over the opaque `fill`.
+    fn over(fill: Color32, overlay: Color32) -> Color32 {
+        let keep = 255 - u16::from(overlay.a());
+        let mix = |top: u8, base: u8| {
+            u8::try_from(u16::from(top) + (u16::from(base) * keep + 127) / 255).unwrap_or(255)
+        };
+        Color32::from_rgb(
+            mix(overlay.r(), fill.r()),
+            mix(overlay.g(), fill.g()),
+            mix(overlay.b(), fill.b()),
+        )
+    }
+
+    /// The quote of a reply has its own fill, different from the bubble,
+    /// and the name and the text of the quote stay readable on it.
+    #[test]
+    fn a_quote_stands_apart_from_its_bubble_with_readable_text() {
+        for (theme, dark, palette) in [
+            ("dark", true, Palette::DARK),
+            ("light", false, Palette::LIGHT),
+        ] {
+            for (side, outbound, bubble, name, text) in [
+                ("own", true, palette.out, palette.on_out, palette.out_meta),
+                (
+                    "other",
+                    false,
+                    palette.surface,
+                    palette.accent,
+                    palette.text2,
+                ),
+            ] {
+                let fill = over(bubble, quote_fill(dark, outbound));
+                assert_ne!(fill, bubble, "{theme} {side}");
+                for (part, ink) in [("name", name), ("text", text)] {
+                    let ratio = contrast(ink, fill);
+                    assert!(
+                        ratio >= contrast(ink, bubble),
+                        "{theme} {side} quote {part}: the fill lowers the contrast"
+                    );
+                    assert!(
+                        ratio >= TEXT_AA,
+                        "{theme} {side} quote {part}: {ratio:.2} < {TEXT_AA}"
+                    );
+                }
             }
         }
     }

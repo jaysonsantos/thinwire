@@ -244,6 +244,9 @@ pub(crate) fn quote(
         Some(message) => (message.sender.as_str(), snippet(&message.body)),
         None => ("", "An older message".to_owned()),
     };
+    // The fill goes under the quote: its shape is added first and set when
+    // the size of the quote is known.
+    let under = ui.painter().add(egui::Shape::Noop);
     let rect = lined(ui, bar, |ui| {
         if !sender.is_empty() {
             ui.label(
@@ -255,7 +258,22 @@ pub(crate) fn quote(
         }
         ui.add(egui::Label::new(RichText::new(snippet).small().color(text)).truncate());
     });
-    ui.add_space(space::XS);
+    let block = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(
+            (rect.max.x + space::S).min(ui.max_rect().max.x),
+            rect.max.y + space::XS,
+        ),
+    );
+    ui.painter().set(
+        under,
+        egui::Shape::rect_filled(
+            block,
+            egui::CornerRadius::same(4),
+            theme::quote_fill(ui.visuals().dark_mode, outbound),
+        ),
+    );
+    ui.add_space(space::XS * 2.0);
     rect
 }
 
