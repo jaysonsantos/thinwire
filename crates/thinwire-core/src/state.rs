@@ -11228,7 +11228,8 @@ mod tests {
             vec![thinwire_protocol::Reaction {
                 emoji: "👍".into(),
                 count: 1,
-                mine: true
+                mine: true,
+                names: Vec::new(),
             }]
         );
         assert!(matches!(

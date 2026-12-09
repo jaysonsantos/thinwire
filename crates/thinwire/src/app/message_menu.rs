@@ -172,7 +172,8 @@ fn menu(ui: &mut egui::Ui, target: &Target<'_>, actions: MessageActions, out: &m
 }
 
 /// The reactions under a bubble. A click on one adds or removes the reaction
-/// of this account, when the protocol allows it.
+/// of this account, when the protocol allows it. The tooltip of a reaction
+/// names the people who chose it, as far as the protocol tells.
 pub(crate) fn reactions(
     ui: &mut egui::Ui,
     target: &Target<'_>,
@@ -213,7 +214,11 @@ pub(crate) fn reactions(
                     .fill(palette.surface)
                     .corner_radius(radius::PILL)
                     .small();
-                let response = ui.add(chip);
+                let mut response = ui.add(chip);
+                if let Some(people) = reaction.people() {
+                    // Who chose it: "You", then the names that the protocol sent.
+                    response = response.on_hover_text(format!("{} {people}", reaction.emoji));
+                }
                 if actions.react && response.clicked() {
                     out.push(target.react(&reaction.emoji, !reaction.mine));
                 }

@@ -30,8 +30,9 @@ use crate::SecretText;
 /// [`WireMessage::file`], [`WireCommand::DownloadDocument`],
 /// [`WireEvent::FileReady`], and [`WireEvent::FileFailed`]. Version 11 adds
 /// [`WireCommand::MarkRead`]. Version 12 adds
-/// [`WireCommand::SetAutoDownload`]. An older peer cannot read those lines.
-pub const PROTOCOL_VERSION: u32 = 12;
+/// [`WireCommand::SetAutoDownload`]. Version 13 adds
+/// [`WireReaction::names`]. An older peer cannot read those lines.
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// One unreadable stretch on a history page.
 ///
@@ -433,6 +434,10 @@ pub struct WireReaction {
     pub count: u32,
     /// This account chose it.
     pub mine: bool,
+    /// The names of other people who chose it (version 13). This account
+    /// is not in the list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
 }
 
 impl fmt::Debug for WireReaction {
@@ -958,6 +963,7 @@ mod tests {
             emoji: "👍".into(),
             count: 2,
             mine: true,
+            names: vec!["Ada".into()],
         }];
         with_menu.reply_to = Some("m0".into());
         let line = HelperLine::Event {
@@ -995,11 +1001,12 @@ mod tests {
                 WireReaction {
                     emoji: "👍".into(),
                     count: 2,
-                    mine: true
+                    mine: true,
+                    names: vec!["Ada".into()],
                 }
             ),
             "WireReaction(2)",
-            "Debug shows no emoji"
+            "Debug shows no emoji and no name"
         );
     }
 

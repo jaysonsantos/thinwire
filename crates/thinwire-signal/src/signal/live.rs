@@ -1777,7 +1777,7 @@ async fn run_linked(
                                     )
                                     .await;
                                     let viewed = session.viewed();
-                                    emit_reaction(&events, &session, content.as_ref());
+                                    emit_reaction(&events, &session, content.as_ref(), &names);
                                     apply_read_sync(
                                         &events,
                                         content.as_ref(),
@@ -1981,7 +1981,7 @@ async fn run_linked(
                     .is_ok()
                 {
                     let reactions = session.with_reactions(|_, book| {
-                        book.apply(&message_id, super::react::ME, &emoji, !add)
+                        book.apply(&message_id, super::react::ME, &emoji, !add, &names)
                     });
                     let _ = events.send(AdapterEvent::MessageReactions {
                         protocol: ProtocolId::Signal,
@@ -2358,7 +2358,7 @@ async fn publish_chats(
                 Some(session.media()),
             );
         }
-        emit_page_reactions(events, session, &page.rows);
+        emit_page_reactions(events, session, &page.rows, &names);
     }
     let groups = manager.store().groups().await.map_err(|_| ())?;
     for group in groups.flatten() {
@@ -2393,7 +2393,7 @@ async fn publish_chats(
                 Some(session.media()),
             );
         }
-        emit_page_reactions(events, session, &page.rows);
+        emit_page_reactions(events, session, &page.rows, &names);
     }
     Ok((known, group_titles))
 }
@@ -2849,7 +2849,7 @@ async fn load_older_page(
             Some(session.media()),
         );
     }
-    emit_page_reactions(events, session, &page);
+    emit_page_reactions(events, session, &page, names);
     let _ = events.send(AdapterEvent::OlderHistoryLoaded {
         protocol: ProtocolId::Signal,
         conversation_id: conversation_id.to_string(),
@@ -4082,13 +4082,24 @@ struct ReactionParts {
 /// A live reaction: a data message of another person, or a transcript of a
 /// reaction that this account sent from another device. It sends the new
 /// counts of the message.
-fn emit_reaction(events: &EventTx, session: &Session, content: &Content) {
+fn emit_reaction(
+    events: &EventTx,
+    session: &Session,
+    content: &Content,
+    names: &HashMap<String, String>,
+) {
     session.with_reactions(|own_aci, book| {
         let Some(parts) = reaction_parts(content, own_aci) else {
             return;
         };
         for message_id in parts.message_ids {
-            let reactions = book.apply(&message_id, &parts.reactor, &parts.emoji, parts.remove);
+            let reactions = book.apply(
+                &message_id,
+                &parts.reactor,
+                &parts.emoji,
+                parts.remove,
+                names,
+            );
             let _ = events.send(AdapterEvent::MessageReactions {
                 protocol: ProtocolId::Signal,
                 conversation_id: parts.conversation_id.clone(),
@@ -4102,7 +4113,12 @@ fn emit_reaction(events: &EventTx, session: &Session, content: &Content) {
 /// The reactions in one stored page apply in time order. Then each row of
 /// the page that has reactions gets its counts. The rows are on screen
 /// already, so the counts land on them.
-fn emit_page_reactions(events: &EventTx, session: &Session, page: &[Content]) {
+fn emit_page_reactions(
+    events: &EventTx,
+    session: &Session,
+    page: &[Content],
+    names: &HashMap<String, String>,
+) {
     session.with_reactions(|own_aci, book| {
         let mut reactions: Vec<(i64, ReactionParts)> = page
             .iter()
@@ -4114,7 +4130,13 @@ fn emit_page_reactions(events: &EventTx, session: &Session, page: &[Content]) {
         reactions.sort_by_key(|(at, _)| *at);
         for (_, parts) in reactions {
             for message_id in &parts.message_ids {
-                book.apply(message_id, &parts.reactor, &parts.emoji, parts.remove);
+                book.apply(
+                    message_id,
+                    &parts.reactor,
+                    &parts.emoji,
+                    parts.remove,
+                    names,
+                );
             }
         }
         for content in page {
@@ -4124,7 +4146,7 @@ fn emit_page_reactions(events: &EventTx, session: &Session, page: &[Content]) {
             let millis =
                 u64::try_from(content.metadata.client_timestamp.timestamp_millis()).unwrap_or(0);
             let message_id = signal_message_id(millis, &contact_id(&content.metadata.sender));
-            let Some(reactions) = book.get(&message_id) else {
+            let Some(reactions) = book.get(&message_id, names) else {
                 continue;
             };
             let _ = events.send(AdapterEvent::MessageReactions {
@@ -4916,7 +4938,8 @@ mod tests {
         let session = Session::new();
         session.set_own_aci(Uuid::from_u128(1).to_string());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        emit_page_reactions(&tx, &session, &page);
+        let names = HashMap::from([(Uuid::from_u128(8).to_string(), "Ada".to_owned())]);
+        emit_page_reactions(&tx, &session, &page, &names);
         let id = format!("1700000000000:{author}");
         let mut counts = None;
         while let Ok(event) = rx.try_recv() {
@@ -4935,7 +4958,8 @@ mod tests {
             Some(vec![thinwire_protocol::Reaction {
                 emoji: "❤️".into(),
                 count: 1,
-                mine: false
+                mine: false,
+                names: vec!["Ada".into()],
             }])
         );
 

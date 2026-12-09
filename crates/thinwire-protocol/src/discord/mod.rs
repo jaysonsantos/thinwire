@@ -2583,7 +2583,8 @@ mod tests {
             &vec![crate::Reaction {
                 emoji: "👍".into(),
                 count: 1,
-                mine: true
+                mine: true,
+                names: Vec::new(),
             }]
         );
 

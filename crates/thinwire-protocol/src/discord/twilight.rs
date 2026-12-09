@@ -220,6 +220,9 @@ fn message_summary(message: Message) -> MessageSummary {
                     emoji: name.clone(),
                     count: u32::try_from(reaction.count).unwrap_or(u32::MAX),
                     mine: reaction.me,
+                    // The message gives a count only. The names need one
+                    // request for each emoji.
+                    names: Vec::new(),
                 })
             }
             twilight_model::channel::message::EmojiReactionType::Custom { .. } => None,

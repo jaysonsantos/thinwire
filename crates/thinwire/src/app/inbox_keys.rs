@@ -1277,6 +1277,7 @@ fn a_right_click_opens_the_message_menu_and_delete_asks() {
         emoji: "👍".into(),
         count: 2,
         mine: false,
+        names: vec!["Ada".into()],
     }];
     let mut own = chat_message("telegram:1:9", "My own line", 1_790_300_000);
     own.outbound = true;
@@ -1292,6 +1293,12 @@ fn a_right_click_opens_the_message_menu_and_delete_asks() {
     assert!(
         harness.query_all_by_label("Their line").count() >= 2,
         "the row and the quote of the reply"
+    );
+    harness.get_by_label("👍 2").hover();
+    harness.run_steps(40);
+    assert!(
+        harness.query_by_label("👍 Ada and 1 more").is_some(),
+        "the tooltip names who reacted"
     );
     harness.get_by_label("👍 2").click();
     harness.run();

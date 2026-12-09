@@ -1089,6 +1089,7 @@ fn showcase_thread() -> Vec<ChatMessage> {
         emoji: "❤".into(),
         count: 3,
         mine: false,
+        names: vec!["Ada".into(), "Milo".into(), "Nora".into()],
     }];
     let mut voice = message(BOOK_CLUB, 3, "Milo", "", NOW - 2 * HOUR);
     voice.audio = MessageAudio::new(42, 3, None);
@@ -1106,6 +1107,7 @@ fn showcase_thread() -> Vec<ChatMessage> {
         emoji: "👍".into(),
         count: 2,
         mine: true,
+        names: vec!["Ada".into()],
     }];
     vec![question, photo, answer, voice, ask]
 }

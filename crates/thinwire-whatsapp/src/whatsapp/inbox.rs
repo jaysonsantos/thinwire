@@ -457,19 +457,33 @@ pub(super) fn set_reaction(reactions: &mut Vec<(String, String)>, reactor: &str,
 }
 
 /// The counts of each emoji, in the order of the first person who chose it.
-pub(super) fn reaction_counts(reactions: &[(String, String)]) -> Vec<thinwire_protocol::Reaction> {
+/// `name` gives the name of each other person.
+pub(super) fn reaction_counts(
+    reactions: &[(String, String)],
+    name: impl Fn(&str) -> String,
+) -> Vec<thinwire_protocol::Reaction> {
     let mut counts: Vec<thinwire_protocol::Reaction> = Vec::new();
     for (who, emoji) in reactions {
-        match counts.iter_mut().find(|reaction| &reaction.emoji == emoji) {
-            Some(reaction) => {
-                reaction.count = reaction.count.saturating_add(1);
-                reaction.mine |= who == ME;
+        let index = match counts.iter().position(|reaction| &reaction.emoji == emoji) {
+            Some(index) => {
+                counts[index].count = counts[index].count.saturating_add(1);
+                index
             }
-            None => counts.push(thinwire_protocol::Reaction {
-                emoji: emoji.clone(),
-                count: 1,
-                mine: who == ME,
-            }),
+            None => {
+                counts.push(thinwire_protocol::Reaction {
+                    emoji: emoji.clone(),
+                    count: 1,
+                    mine: false,
+                    names: Vec::new(),
+                });
+                counts.len() - 1
+            }
+        };
+        let reaction = &mut counts[index];
+        if who == ME {
+            reaction.mine = true;
+        } else {
+            reaction.names.push(name(who));
         }
     }
     counts
@@ -1304,11 +1318,12 @@ impl Inbox {
                 continue;
             };
             set_reaction(&mut message.reactions, &reaction.reactor, &reaction.emoji);
+            let reactions = message.reactions.clone();
             events.push(AdapterEvent::MessageReactions {
                 protocol: ProtocolId::WhatsApp,
                 conversation_id: conversation_id(&reaction.chat_jid),
                 message_id: reaction.target_id.clone(),
-                reactions: reaction_counts(&message.reactions),
+                reactions: self.reaction_counts(&reactions),
             });
         }
         events
@@ -1974,6 +1989,15 @@ impl Inbox {
             })
     }
 
+    /// The counts of each emoji, with the name of each person: a known name,
+    /// else the phone number.
+    fn reaction_counts(&self, reactions: &[(String, String)]) -> Vec<thinwire_protocol::Reaction> {
+        reaction_counts(reactions, |jid| {
+            self.person_name(jid)
+                .unwrap_or_else(|| self.fallback_label(jid))
+        })
+    }
+
     /// The label of a person with no name: the phone number. A LID shows
     /// its phone number when the inbox knows it.
     fn fallback_label(&self, jid: &str) -> String {
@@ -2289,7 +2313,7 @@ impl Inbox {
                 .document
                 .as_ref()
                 .map(|document| document.file(voice_file_id(&message.chat_jid, &message.id))),
-            reactions: reaction_counts(&message.reactions),
+            reactions: self.reaction_counts(&message.reactions),
             reply_to: message.reply_to.clone(),
             edited: false,
             keyboard: None,
@@ -2642,12 +2666,14 @@ pub(super) mod tests {
         set_reaction(&mut reactions, ME, "👍");
         set_reaction(&mut reactions, "c@s.whatsapp.net", "❤️");
         set_reaction(&mut reactions, "c@s.whatsapp.net", "👍");
-        let counts = reaction_counts(&reactions);
+        let name = |jid: &str| jid.split('@').next().unwrap_or_default().to_owned();
+        let counts = reaction_counts(&reactions, name);
         assert_eq!(counts.len(), 1);
         assert_eq!((counts[0].count, counts[0].mine), (3, true));
+        assert_eq!(counts[0].names, vec!["b", "c"], "this account is mine");
         set_reaction(&mut reactions, ME, "");
         assert_eq!(
-            reaction_counts(&reactions)[0].count,
+            reaction_counts(&reactions, name)[0].count,
             2,
             "an empty emoji removes"
         );

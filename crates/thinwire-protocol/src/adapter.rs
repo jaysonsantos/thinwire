@@ -352,6 +352,7 @@ impl Reaction {
                 emoji: emoji.to_owned(),
                 count: 1,
                 mine: true,
+                names: Vec::new(),
             }),
             None => {}
         }
@@ -360,12 +361,52 @@ impl Reaction {
 }
 
 /// One emoji on a message, with the number of people who chose it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Reaction {
     pub emoji: String,
     pub count: u32,
     /// This account chose it.
     pub mine: bool,
+    /// The names of other people who chose it, as far as the protocol
+    /// tells. This account is never in the list: `mine` says it. The list
+    /// can have fewer names than `count` (Telegram sends 3 at most, and
+    /// Discord sends none).
+    pub names: Vec<String>,
+}
+
+impl Reaction {
+    /// The names of the people who chose it, for a tooltip: "You" first,
+    /// then the other names, then "N more" for the people with no name.
+    /// `None` when there is no name to show: the chip shows the count.
+    #[must_use]
+    pub fn people(&self) -> Option<String> {
+        let mut people: Vec<String> = Vec::new();
+        if self.mine {
+            people.push("You".to_owned());
+        }
+        people.extend(self.names.iter().cloned());
+        if people.is_empty() {
+            return None;
+        }
+        let named = u32::try_from(people.len()).unwrap_or(u32::MAX);
+        let more = self.count.saturating_sub(named);
+        let mut line = people.join(", ");
+        if more > 0 {
+            line.push_str(&format!(" and {more} more"));
+        }
+        Some(line)
+    }
+}
+
+impl std::fmt::Debug for Reaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reaction")
+            .field("emoji", &self.emoji)
+            .field("count", &self.count)
+            .field("mine", &self.mine)
+            .field("names", &self.names.len())
+            .finish()
+    }
 }
 
 /// Link state of the account of one protocol.
@@ -2339,6 +2380,7 @@ mod inbox_protocol_tests {
             emoji: "👍".into(),
             count: 2,
             mine: false,
+            names: Vec::new(),
         }];
         Reaction::toggle(&mut reactions, "👍", true, true);
         assert_eq!(reactions[0].count, 3);
@@ -2352,12 +2394,14 @@ mod inbox_protocol_tests {
                 Reaction {
                     emoji: "👍".into(),
                     count: 2,
-                    mine: false
+                    mine: false,
+                    names: Vec::new(),
                 },
                 Reaction {
                     emoji: "❤️".into(),
                     count: 1,
-                    mine: true
+                    mine: true,
+                    names: Vec::new(),
                 },
             ]
         );
@@ -2369,6 +2413,29 @@ mod inbox_protocol_tests {
             reactions.iter().all(|reaction| reaction.mine),
             "many reactions"
         );
+    }
+
+    /// The tooltip line: "You" first, then the names, then the people with
+    /// no name. No name and not mine gives no line. `Debug` has no name.
+    #[test]
+    fn a_reaction_names_its_people() {
+        let reaction = |count, mine, names: &[&str]| Reaction {
+            emoji: "👍".into(),
+            count,
+            mine,
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        assert_eq!(
+            reaction(5, true, &["Ada", "Milo"]).people().as_deref(),
+            Some("You, Ada, Milo and 2 more")
+        );
+        assert_eq!(
+            reaction(2, false, &["Ada", "Milo"]).people().as_deref(),
+            Some("Ada, Milo")
+        );
+        assert_eq!(reaction(1, true, &[]).people().as_deref(), Some("You"));
+        assert_eq!(reaction(4, false, &[]).people(), None);
+        assert!(!format!("{:?}", reaction(1, false, &["Ada"])).contains("Ada"));
     }
 
     #[test]

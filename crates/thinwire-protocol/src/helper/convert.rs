@@ -757,6 +757,7 @@ fn reactions_to_wire(reactions: &[crate::Reaction]) -> Vec<thinwire_ipc::WireRea
             emoji: reaction.emoji.clone(),
             count: reaction.count,
             mine: reaction.mine,
+            names: reaction.names.clone(),
         })
         .collect()
 }
@@ -770,6 +771,7 @@ fn reactions_from_wire(reactions: Vec<thinwire_ipc::WireReaction>) -> Vec<crate:
             emoji: reaction.emoji,
             count: reaction.count,
             mine: reaction.mine,
+            names: reaction.names,
         })
         .collect()
 }

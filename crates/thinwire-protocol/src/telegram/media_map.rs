@@ -280,9 +280,12 @@ fn map_dice(dice: &tdlib_rs::types::MessageDice) -> Mapped {
 }
 
 /// The emoji reactions of a message. A custom emoji or a paid reaction is
-/// not shown: the app draws plain emoji only.
+/// not shown: the app draws plain emoji only. `name` names each recent
+/// person who chose a reaction (TDLib sends 3 at most), and gives `None` for
+/// this account, which `mine` shows.
 pub(super) fn reactions_of(
     info: Option<&tdlib_rs::types::MessageInteractionInfo>,
+    name: impl Fn(&tdlib_rs::enums::MessageSender) -> Option<String>,
 ) -> Vec<crate::Reaction> {
     let Some(reactions) = info.and_then(|info| info.reactions.as_ref()) else {
         return Vec::new();
@@ -295,6 +298,12 @@ pub(super) fn reactions_of(
                 emoji: emoji.emoji.clone(),
                 count: u32::try_from(reaction.total_count).unwrap_or(0),
                 mine: reaction.is_chosen,
+                names: reaction
+                    .recent_sender_ids
+                    .iter()
+                    .filter(|sender| reaction.used_sender_id.as_ref() != Some(*sender))
+                    .filter_map(&name)
+                    .collect(),
             }),
             _ => None,
         })

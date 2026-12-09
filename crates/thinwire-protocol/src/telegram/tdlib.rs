@@ -2245,7 +2245,10 @@ async fn apply_chat_update(
                 protocol: ProtocolId::Telegram,
                 conversation_id: inbox::conversation_id(update.chat_id),
                 message_id: inbox::message_id(update.chat_id, update.message_id),
-                reactions: super::media_map::reactions_of(update.interaction_info.as_ref()),
+                reactions: super::media_map::reactions_of(
+                    update.interaction_info.as_ref(),
+                    |sender| reactor_name(live, sender),
+                ),
             });
         }
         tdlib_rs::enums::Update::DeleteMessages(update) => {
@@ -2401,6 +2404,22 @@ async fn apply_chat_update(
             }
         }
         _ => {}
+    }
+}
+
+/// The name of a person who chose a reaction. `None` for this account: the
+/// reaction shows it as its own.
+fn reactor_name(live: &LiveInbox, sender: &tdlib_rs::enums::MessageSender) -> Option<String> {
+    match sender {
+        tdlib_rs::enums::MessageSender::User(user) => {
+            (live.presence.me() != Some(user.user_id)).then(|| live.names.user_label(user.user_id))
+        }
+        tdlib_rs::enums::MessageSender::Chat(chat) => Some(
+            live.directory
+                .title(chat.chat_id)
+                .unwrap_or("Telegram chat")
+                .to_owned(),
+        ),
     }
 }
 
@@ -3015,7 +3034,10 @@ fn emit_mapped_message_as(
     mapped.audio = media.audio;
     mapped.video = media.video;
     mapped.file = media.file;
-    mapped.reactions = super::media_map::reactions_of(message.interaction_info.as_ref());
+    mapped.reactions =
+        super::media_map::reactions_of(message.interaction_info.as_ref(), |sender| {
+            reactor_name(live, sender)
+        });
     mapped.reply_to = super::media_map::reply_of(message);
     mapped.edited = message.edit_date != 0;
     mapped.keyboard = super::media_map::inline_keyboard(message.reply_markup.as_ref());

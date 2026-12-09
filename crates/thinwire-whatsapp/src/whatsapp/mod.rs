@@ -1560,6 +1560,7 @@ mod tests {
                 emoji: "👍".into(),
                 count,
                 mine,
+                names: Vec::new(),
             }]
         };
         adapter
@@ -1588,9 +1589,14 @@ mod tests {
             1,
             &tx,
         );
+        // The other person has a name: here the phone label, not the JID.
         assert!(drain(&mut rx).iter().any(|event| matches!(
             event,
-            AdapterEvent::MessageReactions { reactions, .. } if *reactions == thumbs(2, true)
+            AdapterEvent::MessageReactions { reactions, .. }
+                if reactions.len() == 1
+                    && (reactions[0].count, reactions[0].mine) == (2, true)
+                    && reactions[0].names.len() == 1
+                    && !reactions[0].names[0].contains('@')
         )));
 
         adapter
