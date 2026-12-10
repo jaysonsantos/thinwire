@@ -8124,7 +8124,11 @@ impl Snapshot {
         self.sender_avatars.insert(key, avatar);
     }
 
-    /// The picture of a sender of a group chat, if the protocol sent one.
+    /// The picture of a sender of a group chat. The picture that the
+    /// protocol sent goes first. Else it is the loaded photo of the
+    /// one-to-one chat of the same account with the sender name as its
+    /// title, when only one such chat has that title. WhatsApp and Signal
+    /// send no sender picture, but they send the picture of each chat.
     #[must_use]
     pub fn sender_avatar(
         &self,
@@ -8132,8 +8136,25 @@ impl Snapshot {
         conversation_id: &str,
         sender: &str,
     ) -> Option<&thinwire_protocol::ChatAvatar> {
-        self.sender_avatars
-            .get(&(protocol, conversation_id.to_owned(), sender.to_owned()))
+        if let Some(avatar) =
+            self.sender_avatars
+                .get(&(protocol, conversation_id.to_owned(), sender.to_owned()))
+        {
+            return Some(avatar);
+        }
+        if sender.is_empty() {
+            return None;
+        }
+        let mut direct = self
+            .conversations
+            .get(&protocol)?
+            .iter()
+            .filter(|row| !row.is_group && !row.placeholder && row.title == sender);
+        let row = direct.next()?;
+        if direct.next().is_some() || !row.avatar.ready() {
+            return None;
+        }
+        Some(&row.avatar)
     }
 
     /// Download the photo of one sender. One request for each file.
@@ -13344,6 +13365,37 @@ mod tests {
 
     /// A sender picture of a group is kept by chat and name. The thread asks
     /// for its download one time, and the file fills it (2026-12-10).
+    #[test]
+    fn a_group_sender_uses_the_photo_of_the_one_to_one_chat() {
+        use thinwire_protocol::{ChatAvatar, ImageBytes};
+
+        let store = SecretStore::memory();
+        let mut snapshot = ready_with_chats(&store);
+        let photo = ChatAvatar {
+            bytes: Some(ImageBytes::new(vec![1, 2, 3])),
+            ..ChatAvatar::default()
+        };
+        let mut bibi = telegram_chat(40, "Bibi Paulino", 40);
+        bibi.avatar = photo.clone();
+        snapshot.apply(AdapterEvent::ConversationUpsert { conversation: bibi });
+        let shown = snapshot.sender_avatar(ProtocolId::Telegram, "telegram:-5", "Bibi Paulino");
+        assert!(shown.is_some_and(ChatAvatar::ready), "the chat photo shows");
+        assert!(
+            snapshot
+                .sender_avatar(ProtocolId::Telegram, "telegram:-5", "Other")
+                .is_none()
+        );
+        // Two chats with that name: the app cannot tell which person it is.
+        let mut twin = telegram_chat(41, "Bibi Paulino", 41);
+        twin.avatar = photo;
+        snapshot.apply(AdapterEvent::ConversationUpsert { conversation: twin });
+        assert!(
+            snapshot
+                .sender_avatar(ProtocolId::Telegram, "telegram:-5", "Bibi Paulino")
+                .is_none()
+        );
+    }
+
     #[test]
     fn a_sender_picture_downloads_once_and_fills_from_the_file() {
         use thinwire_protocol::ChatAvatar;
