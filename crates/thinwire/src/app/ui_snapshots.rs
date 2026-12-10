@@ -522,6 +522,7 @@ mod bot_buttons {
                 video: None,
                 file: None,
                 reactions: Vec::new(),
+                reply_quote: None,
                 reply_to: None,
                 edited: false,
                 keyboard: Some(MessageKeyboard {

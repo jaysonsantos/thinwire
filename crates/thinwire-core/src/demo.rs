@@ -819,6 +819,7 @@ fn message(chat: &str, index: usize, sender: &str, body: &str, sent_at: i64) -> 
         video: None,
         file: None,
         reactions: Vec::new(),
+        reply_quote: None,
         reply_to: None,
         edited: false,
         keyboard: None,

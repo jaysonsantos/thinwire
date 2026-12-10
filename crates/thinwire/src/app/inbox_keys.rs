@@ -1248,6 +1248,7 @@ fn chat_message(id: &str, body: &str, sent_at: i64) -> ChatMessage {
         video: None,
         file: None,
         reactions: Vec::new(),
+        reply_quote: None,
         reply_to: None,
         edited: false,
         keyboard: None,
@@ -1333,6 +1334,32 @@ fn messages_from_a_blur_wait_under_an_unread_line_until_the_user_scrolls() {
 
 /// A click on the quote of a reply asks the thread to scroll to the
 /// message it answers. The next frame uses that request.
+#[test]
+fn a_reply_to_a_message_that_is_not_loaded_shows_the_quote_it_carries() {
+    let mut state = InboxUi::ready();
+    let mut answer = chat_message("telegram:1:9", "Obrigada", 1_790_300_000);
+    answer.reply_to = Some("telegram:1:1".into());
+    answer.reply_quote = Some(thinwire_protocol::ReplyQuote {
+        sender: "Bibi".into(),
+        text: "Pergunta no chat".into(),
+    });
+    let mut bare = chat_message("telegram:1:10", "Sem citação", 1_790_300_100);
+    bare.reply_to = Some("telegram:1:2".into());
+    for message in [answer, bare] {
+        state
+            .snapshot
+            .apply(AdapterEvent::MessageReceived { message });
+    }
+    let mut harness = harness(state);
+    harness.run();
+    assert!(harness.query_by_label("Pergunta no chat").is_some());
+    assert_eq!(
+        harness.query_all_by_label("An older message").count(),
+        1,
+        "only the reply with no quote"
+    );
+}
+
 #[test]
 fn a_click_on_a_reply_quote_scrolls_to_the_replied_message() {
     let mut state = InboxUi::ready();

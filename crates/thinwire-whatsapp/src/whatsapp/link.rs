@@ -1040,6 +1040,7 @@ pub(super) mod tests {
                         body: "saved".into(),
                         timestamp: 9,
                         reactions: Vec::new(),
+                        quote: None,
                         reply_to: None,
                         mentions: Vec::new(),
                         sticker: None,

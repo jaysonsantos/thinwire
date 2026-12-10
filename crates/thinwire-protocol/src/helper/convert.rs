@@ -7,8 +7,8 @@
 use thinwire_ipc::{
     SecretText, WireAccountState, WireArrival, WireAudio, WireCommand, WireConversation,
     WireDelivery, WireDocument, WireEvent, WireFile, WireHistoryCursor, WireHistorySkip,
-    WireMediaKind, WireMention, WireMessage, WirePhoto, WireProtocol, WireStatus, WireStoreAccess,
-    WireVideo,
+    WireMediaKind, WireMention, WireMessage, WirePhoto, WireProtocol, WireQuote, WireStatus,
+    WireStoreAccess, WireVideo,
 };
 
 use crate::media::{
@@ -948,6 +948,10 @@ fn message_to_wire(message: ChatMessage) -> Box<WireMessage> {
         file: message.file.as_ref().map(file_to_wire),
         reactions: reactions_to_wire(&message.reactions),
         reply_to: message.reply_to.clone(),
+        reply_quote: message.reply_quote.map(|quote| WireQuote {
+            sender: quote.sender,
+            text: quote.text,
+        }),
         mentions: mentions_to_wire(&message.links),
     })
 }
@@ -1110,6 +1114,10 @@ fn message_from_wire(protocol: ProtocolId, message: Box<WireMessage>) -> ChatMes
         file: message.file.map(file_from_wire),
         reactions: reactions_from_wire(message.reactions),
         reply_to: message.reply_to,
+        reply_quote: message.reply_quote.map(|quote| crate::ReplyQuote {
+            sender: quote.sender,
+            text: quote.text,
+        }),
         edited: false,
         keyboard: None,
     }
@@ -1211,6 +1219,7 @@ mod tests {
             video: None,
             file: None,
             reactions: Vec::new(),
+            reply_quote: None,
             reply_to: None,
             edited: false,
             keyboard: None,

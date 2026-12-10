@@ -943,6 +943,7 @@ mod tests {
             video: None,
             file: None,
             reactions: Vec::new(),
+            reply_quote: None,
             reply_to: None,
             edited: false,
             keyboard: None,

@@ -22,7 +22,7 @@ use whatsapp_rust::{Client, ClientError, Jid, RunCompletionReason};
 
 use super::inbox::TargetRef;
 use super::inbox::{
-    Document, HistoryChat, ME, MEDIA_MAX_BYTES, MediaClass, MediaRef, Mute, PHOTO_LABEL,
+    Document, HistoryChat, ME, MEDIA_MAX_BYTES, MediaClass, MediaRef, Mute, PHOTO_LABEL, Quote,
     STICKER_DOWNLOAD_MAX, Sticker, THUMBNAIL_MAX_BYTES, Video, Voice, WaContact, WaMessage,
     WaReaction,
 };
@@ -343,6 +343,7 @@ fn map_event(event: &Event) -> Option<LinkEvent> {
                         document: document_of(&inbound.message),
                         reactions: Vec::new(),
                         reply_to: reply_of(&inbound.message),
+                        quote: quote_of(&inbound.message),
                         mentions: mentions_of(&inbound.message),
                     })
                 })
@@ -472,6 +473,7 @@ fn map_history_message(chat_jid: &str, info: &wa::WebMessageInfo) -> Option<WaMe
         document: info.message.as_option().and_then(document_of),
         reactions: history_reactions(chat_jid, info),
         reply_to: info.message.as_option().and_then(reply_of),
+        quote: info.message.as_option().and_then(quote_of),
         mentions: info
             .message
             .as_option()
@@ -486,6 +488,26 @@ fn reply_of(message: &wa::Message) -> Option<String> {
         .context_info()
         .and_then(|context| context.stanza_id.clone())
         .filter(|id| !id.is_empty())
+}
+
+/// The message that `message` replies to, as the reply carries it: the
+/// JID of its sender and its text, or the label of its media. A reply to a
+/// message that the cache does not have shows this.
+fn quote_of(message: &wa::Message) -> Option<Quote> {
+    let context = message.context_info()?;
+    context.stanza_id.as_deref().filter(|id| !id.is_empty())?;
+    let quoted = context.quoted_message.as_option()?;
+    Some(Quote {
+        sender_jid: context
+            .participant
+            .as_deref()
+            .and_then(non_empty)
+            .map(|jid| {
+                jid.parse::<Jid>()
+                    .map_or(jid, |parsed| parsed.to_non_ad().to_string())
+            }),
+        text: body_of(quoted)?,
+    })
 }
 
 /// The JIDs that `message` mentions. An empty or repeated JID is left out.
@@ -1295,6 +1317,43 @@ fn download_params(media: &MediaRef) -> Result<DownloadParams, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reply carries the message that it answers: the app shows it when
+    /// that message is older than the cache, as for a forwarded message.
+    #[test]
+    fn a_reply_keeps_the_sender_and_the_text_of_its_quote() {
+        use whatsapp_rust::waproto::buffa::MessageField;
+
+        let mut quoted = wa::Message::default();
+        quoted.conversation = Some("Pergunta no chat".into());
+        let mut context = wa::ContextInfo::default();
+        context.stanza_id = Some("3EB0OLD".into());
+        context.participant = Some("5511999990000:7@s.whatsapp.net".into());
+        context.quoted_message = MessageField::some(quoted);
+        let reply_with = |context: wa::ContextInfo| {
+            let mut text = wa::message::ExtendedTextMessage::default();
+            text.text = Some("Obrigada".into());
+            text.context_info = MessageField::some(context);
+            let mut reply = wa::Message::default();
+            reply.extended_text_message = MessageField::some(text);
+            reply
+        };
+        let reply = reply_with(context.clone());
+        assert_eq!(reply_of(&reply).as_deref(), Some("3EB0OLD"));
+        let quote = quote_of(&reply).expect("quote");
+        assert_eq!(quote.text, "Pergunta no chat");
+        assert_eq!(
+            quote.sender_jid.as_deref(),
+            Some("5511999990000@s.whatsapp.net"),
+            "the device part goes"
+        );
+        assert!(!format!("{quote:?}").contains("Pergunta"));
+
+        // A context with no quoted message has no quote.
+        context.quoted_message = MessageField::none();
+        let bare = reply_with(context);
+        assert!(quote_of(&bare).is_none());
+    }
 
     #[test]
     fn shutdown_classes_drop_the_report_text() {

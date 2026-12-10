@@ -165,6 +165,22 @@ mod base64_bytes {
     }
 }
 
+/// The message that a reply answers, as the reply carries it: the JID of
+/// its sender and its text. The app shows it when that message is not in
+/// the open thread, for example a message older than the cache.
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(super) struct Quote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_jid: Option<String>,
+    pub text: String,
+}
+
+impl std::fmt::Debug for Quote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Quote(<redacted>)")
+    }
+}
+
 /// A sticker on a message. The image downloads after the row shows. Until
 /// then, and when the download fails, the row shows "[sticker]".
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -396,6 +412,8 @@ pub(super) struct WaMessage {
     pub document: Option<Document>,
     /// The id of the message that this one replies to.
     pub reply_to: Option<String>,
+    /// The sender and the text of that message, from the reply.
+    pub quote: Option<Quote>,
     /// The reactions: who reacted ([`ME`] or a JID) and the emoji. Sorted by
     /// who, one entry for each person.
     pub reactions: Vec<(String, String)>,
@@ -767,6 +785,8 @@ pub(super) struct SavedMessage {
     pub timestamp: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<Quote>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -894,6 +914,7 @@ fn saved_message(message: &WaMessage) -> SavedMessage {
         body: message.body.clone(),
         timestamp: message.timestamp,
         reply_to: message.reply_to.clone(),
+        quote: message.quote.clone(),
         reactions: message.reactions.clone(),
         mentions: message.mentions.clone(),
         sticker: message.sticker.clone(),
@@ -1028,6 +1049,7 @@ impl Inbox {
                         video: message.video,
                         document: message.document,
                         reply_to: message.reply_to,
+                        quote: message.quote,
                         reactions: message.reactions,
                         mentions: message.mentions,
                     })
@@ -1642,6 +1664,7 @@ impl Inbox {
             video: None,
             document: None,
             reactions: Vec::new(),
+            quote: None,
             reply_to: None,
             mentions: Vec::new(),
         };
@@ -2000,6 +2023,19 @@ impl Inbox {
 
     /// The label of a person with no name: the phone number. A LID shows
     /// its phone number when the inbox knows it.
+    /// The quote of a reply for the app: the name of its sender, as for a
+    /// sender of a row, and its text.
+    fn reply_quote(&self, quote: &Quote) -> thinwire_protocol::ReplyQuote {
+        let sender = quote.sender_jid.as_deref().map_or_else(String::new, |jid| {
+            self.person_name(jid)
+                .unwrap_or_else(|| self.fallback_label(jid))
+        });
+        thinwire_protocol::ReplyQuote {
+            sender,
+            text: quote.text.clone(),
+        }
+    }
+
     fn fallback_label(&self, jid: &str) -> String {
         match self.phones.get(jid) {
             Some(phone) if is_lid(jid) => fallback_label(phone),
@@ -2314,6 +2350,7 @@ impl Inbox {
                 .as_ref()
                 .map(|document| document.file(voice_file_id(&message.chat_jid, &message.id))),
             reactions: self.reaction_counts(&message.reactions),
+            reply_quote: message.quote.as_ref().map(|quote| self.reply_quote(quote)),
             reply_to: message.reply_to.clone(),
             edited: false,
             keyboard: None,
@@ -2694,6 +2731,7 @@ pub(super) mod tests {
             video: None,
             document: None,
             reactions: Vec::new(),
+            quote: None,
             reply_to: None,
             mentions: Vec::new(),
         }

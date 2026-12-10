@@ -31,8 +31,9 @@ use crate::SecretText;
 /// [`WireEvent::FileReady`], and [`WireEvent::FileFailed`]. Version 11 adds
 /// [`WireCommand::MarkRead`]. Version 12 adds
 /// [`WireCommand::SetAutoDownload`]. Version 13 adds
-/// [`WireReaction::names`]. An older peer cannot read those lines.
-pub const PROTOCOL_VERSION: u32 = 13;
+/// [`WireReaction::names`]. Version 14 adds [`WireMessage::reply_quote`].
+/// An older peer cannot read those lines.
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// One unreadable stretch on a history page.
 ///
@@ -400,6 +401,10 @@ pub struct WireMessage {
     /// The id of the message that this one replies to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    /// The sender and the text of the message that this one replies to,
+    /// as the reply carries them (version 14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_quote: Option<WireQuote>,
     /// The mentions of people in [`Self::body`], in body order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<WireMention>,
@@ -423,6 +428,22 @@ pub struct WireMention {
 impl fmt::Debug for WireMention {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "WireMention({}..{})", self.start, self.end)
+    }
+}
+
+/// The message that a reply answers, as the reply carries it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireQuote {
+    /// The sender name. Empty when the helper knows no sender.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sender: String,
+    pub text: String,
+}
+
+impl fmt::Debug for WireQuote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WireQuote(<redacted>)")
     }
 }
 
@@ -763,6 +784,7 @@ mod tests {
             video: None,
             file: None,
             reactions: Vec::new(),
+            reply_quote: None,
             reply_to: None,
             mentions: Vec::new(),
         }

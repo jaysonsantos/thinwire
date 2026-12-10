@@ -360,6 +360,21 @@ impl Reaction {
     }
 }
 
+/// The message that a reply answers, as the reply carries it. `Debug`
+/// shows no name and no text.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct ReplyQuote {
+    /// The sender name. Empty when the protocol gave no sender.
+    pub sender: String,
+    pub text: String,
+}
+
+impl std::fmt::Debug for ReplyQuote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplyQuote(<redacted>)")
+    }
+}
+
 /// One emoji on a message, with the number of people who chose it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Reaction {
@@ -2033,6 +2048,10 @@ pub struct ChatMessage {
     /// The id of the message that this one replies to. The shell finds its
     /// sender and text in the open thread.
     pub reply_to: Option<String>,
+    /// The sender and the text of the message that this one replies to,
+    /// as the protocol sent them with the reply. The shell shows it when
+    /// that message is not in the open thread.
+    pub reply_quote: Option<ReplyQuote>,
     /// The sender changed the text after the send.
     pub edited: bool,
     /// The buttons that a bot put under the message.
@@ -2656,6 +2675,7 @@ mod account_tests {
             video: None,
             file: None,
             reactions: Vec::new(),
+            reply_quote: None,
             reply_to: None,
             edited: false,
             keyboard: None,

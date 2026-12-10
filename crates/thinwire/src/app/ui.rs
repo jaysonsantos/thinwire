@@ -3021,6 +3021,7 @@ fn thread(
             file: message.file.as_ref(),
             reactions: &message.reactions,
             reply: message.reply_to.as_deref().map(replied),
+            reply_quote: message.reply_quote.as_ref(),
             reply_id: message.reply_to.as_deref(),
             jump_here: jump_target.as_deref() == Some(message.id.as_str()),
             actions,
@@ -3606,6 +3607,9 @@ struct Bubble<'a> {
     reactions: &'a [thinwire_protocol::Reaction],
     /// A reply: the message it answers, when that message is in the thread.
     reply: Option<Option<&'a thinwire_protocol::ChatMessage>>,
+    /// The quote that the reply carries, for a replied message that is not
+    /// in the thread.
+    reply_quote: Option<&'a thinwire_protocol::ReplyQuote>,
     /// The id of the message that this one replies to. A click on the quote
     /// scrolls to it.
     reply_id: Option<&'a str>,
@@ -4174,7 +4178,12 @@ fn bubble(
                         hide_from_accesskit(ui, response.id);
                     }
                     if let Some(replied) = message.reply {
-                        quote = Some(super::message_menu::quote(ui, replied, message.outbound));
+                        quote = Some(super::message_menu::quote(
+                            ui,
+                            replied,
+                            message.reply_quote,
+                            message.outbound,
+                        ));
                     }
                     // A tap on the thumbnail of a video plays the video, not
                     // the still picture.

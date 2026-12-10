@@ -233,17 +233,24 @@ pub(crate) fn reactions(
 
 /// The message that a reply answers, at the top of its bubble. The bubble
 /// paints its fill ([`Quote::paint`]) when its width is known, and makes the
-/// block a click target.
-pub(crate) fn quote(ui: &mut egui::Ui, replied: Option<&ChatMessage>, outbound: bool) -> Quote {
+/// block a click target. A message that is not in the thread shows the
+/// quote that the reply carries (`carried`), else "An older message".
+pub(crate) fn quote(
+    ui: &mut egui::Ui,
+    replied: Option<&ChatMessage>,
+    carried: Option<&thinwire_protocol::ReplyQuote>,
+    outbound: bool,
+) -> Quote {
     let palette = theme::palette(ui);
     let (bar, name, text) = if outbound {
         (palette.on_out, palette.on_out, palette.out_meta)
     } else {
         (palette.accent, palette.accent, palette.text2)
     };
-    let (sender, snippet) = match replied {
-        Some(message) => (message.sender.as_str(), snippet(&message.body)),
-        None => ("", "An older message".to_owned()),
+    let (sender, snippet) = match (replied, carried) {
+        (Some(message), _) => (message.sender.as_str(), snippet(&message.body)),
+        (None, Some(quote)) => (quote.sender.as_str(), snippet(&quote.text)),
+        (None, None) => ("", "An older message".to_owned()),
     };
     // The fill goes under the quote: its shape is added first and set when
     // the width of the bubble is known (`Quote::paint`).

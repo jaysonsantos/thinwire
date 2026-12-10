@@ -286,6 +286,7 @@ pub(crate) fn chat_message(
         }),
         file: None,
         reactions: message.reactions.clone(),
+        reply_quote: None,
         reply_to: message
             .reply_to
             .map(|id| format!("{CONVERSATION_PREFIX}{id}")),
