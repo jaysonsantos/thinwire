@@ -144,11 +144,10 @@ impl NativeMenu {
         let go_menu = Submenu::with_items(
             "Go",
             true,
-            &[&item(
-                MenuCommand::SearchChats,
-                "Search Chats",
-                cmd(Code::KeyF),
-            )],
+            &[
+                &item(MenuCommand::SearchChats, "Search Chats", cmd(Code::KeyF)),
+                &item(MenuCommand::SwitchChat, "Switch to Chat…", cmd(Code::KeyK)),
+            ],
         )?;
         go_menu.append(&PredefinedMenuItem::separator())?;
         for (index, kind) in ProtocolKind::ALL.iter().enumerate() {

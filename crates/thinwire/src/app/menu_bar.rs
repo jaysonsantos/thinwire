@@ -31,6 +31,7 @@ pub(crate) enum MenuCommand {
     ToggleSidebar,
     Theme(ThemeMode),
     SearchChats,
+    SwitchChat,
     /// The first account of the protocol at this place in `ProtocolKind::ALL`.
     Protocol(usize),
     ProjectPage,
@@ -44,6 +45,7 @@ pub(crate) enum MenuEffect {
     CheckForUpdates,
     OpenSettings,
     FocusSearch,
+    OpenSwitcher,
     OpenUrl(&'static str),
     Quit,
 }
@@ -56,6 +58,7 @@ const THEME_SYSTEM: &str = "thinwire.theme.system";
 const THEME_LIGHT: &str = "thinwire.theme.light";
 const THEME_DARK: &str = "thinwire.theme.dark";
 const SEARCH_CHATS: &str = "thinwire.search-chats";
+const SWITCH_CHAT: &str = "thinwire.switch-chat";
 const PROTOCOL_PREFIX: &str = "thinwire.protocol.";
 const PROJECT: &str = "thinwire.project-page";
 const REPORT_ISSUE: &str = "thinwire.report-issue";
@@ -72,6 +75,7 @@ impl MenuCommand {
             Self::Theme(ThemeMode::Light) => THEME_LIGHT.to_string(),
             Self::Theme(ThemeMode::Dark) => THEME_DARK.to_string(),
             Self::SearchChats => SEARCH_CHATS.to_string(),
+            Self::SwitchChat => SWITCH_CHAT.to_string(),
             Self::Protocol(index) => format!("{PROTOCOL_PREFIX}{index}"),
             Self::ProjectPage => PROJECT.to_string(),
             Self::ReportIssue => REPORT_ISSUE.to_string(),
@@ -89,6 +93,7 @@ impl MenuCommand {
             THEME_LIGHT => Self::Theme(ThemeMode::Light),
             THEME_DARK => Self::Theme(ThemeMode::Dark),
             SEARCH_CHATS => Self::SearchChats,
+            SWITCH_CHAT => Self::SwitchChat,
             PROJECT => Self::ProjectPage,
             REPORT_ISSUE => Self::ReportIssue,
             other => {
@@ -110,6 +115,7 @@ impl MenuCommand {
             Self::ToggleSidebar => MenuEffect::Intent(Intent::SetRailCollapsed(!rail_collapsed)),
             Self::Theme(mode) => MenuEffect::Intent(Intent::SetTheme(mode)),
             Self::SearchChats => MenuEffect::FocusSearch,
+            Self::SwitchChat => MenuEffect::OpenSwitcher,
             Self::Protocol(index) => MenuEffect::Intent(Intent::SelectProtocol(
                 ProtocolId::primary(ProtocolKind::ALL[index]),
             )),
@@ -379,6 +385,7 @@ mod tests {
             MenuCommand::Theme(ThemeMode::Light),
             MenuCommand::Theme(ThemeMode::Dark),
             MenuCommand::SearchChats,
+            MenuCommand::SwitchChat,
             MenuCommand::ProjectPage,
             MenuCommand::ReportIssue,
         ];
@@ -432,6 +439,10 @@ mod tests {
         assert_eq!(
             MenuCommand::SearchChats.effect(false),
             MenuEffect::FocusSearch
+        );
+        assert_eq!(
+            MenuCommand::SwitchChat.effect(false),
+            MenuEffect::OpenSwitcher
         );
         assert_eq!(MenuCommand::Quit.effect(false), MenuEffect::Quit);
         assert_eq!(

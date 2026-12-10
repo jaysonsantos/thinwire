@@ -221,6 +221,8 @@ pub(crate) fn draw(
         super::signal_gate::draw(ui, snapshot, out);
         return;
     }
+    super::switcher::shortcut(ui.ctx());
+    super::switcher::note_open_chat(ui.ctx(), snapshot);
     status_strip(ui, snapshot, out);
     account_rail(ui, snapshot, out);
     super::split::remember(ui.ctx(), snapshot.split().is_some());
@@ -248,6 +250,7 @@ pub(crate) fn draw(
     super::unlink::dialog(ui.ctx(), out);
     super::chat_details::dialog(ui.ctx(), snapshot, out);
     super::forward::picker(ui.ctx(), snapshot, out);
+    super::switcher::dialog(ui.ctx(), snapshot, out);
 }
 
 /// Draw the pane of the split view that does not have the focus. Call it
@@ -2743,7 +2746,8 @@ fn center_panel(
             )
         });
         if escape {
-            let closed = super::message_menu::take_escape(ui.ctx())
+            let closed = super::switcher::take_escape(ui.ctx())
+                || super::message_menu::take_escape(ui.ctx())
                 || super::emoji_picker::take_escape(ui.ctx())
                 || super::unlink::take_escape(ui.ctx())
                 || super::chat_details::take_escape(ui.ctx())
@@ -2763,7 +2767,10 @@ fn center_panel(
             if !closed {
                 out.push(Intent::Key(AuthKey::Escape));
             }
-        } else if enter && !super::links::take_enter(ui.ctx()) {
+        } else if enter
+            && !super::switcher::is_open(ui.ctx())
+            && !super::links::take_enter(ui.ctx())
+        {
             out.push(Intent::Key(AuthKey::Enter));
         }
         if !hints.passive {

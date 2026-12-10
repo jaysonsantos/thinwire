@@ -3082,6 +3082,23 @@ impl Snapshot {
         }
     }
 
+    /// Open a chat of any account, from the chat switcher. A chat that is
+    /// not a row of the switcher does nothing: a late pick after a session
+    /// end must not open that id in another account.
+    pub fn jump_to_chat(&mut self, protocol: ProtocolId, id: String) {
+        let listed = self
+            .all_conversations()
+            .iter()
+            .any(|row| row.protocol == protocol && row.id == id);
+        if !listed {
+            return;
+        }
+        if self.pane.signal_retained.is_some() {
+            self.enter_account(protocol);
+        }
+        self.open_chat(protocol, id);
+    }
+
     /// Open a chat of `protocol`. In the list of one account, `protocol`
     /// is the account of the pane.
     fn open_chat(&mut self, protocol: ProtocolId, id: String) {
@@ -4472,6 +4489,14 @@ impl Snapshot {
         // A stable sort: equal times keep their order.
         rows.sort_by_key(|row| std::cmp::Reverse(row.last_at));
         rows
+    }
+
+    /// The chats of the chat switcher (Cmd-K): the chats of every account
+    /// that the sidebar shows and that has a session, newest first. No
+    /// placeholder row and no chat of a previous Signal number.
+    #[must_use]
+    pub fn switcher_chats(&self) -> Vec<&Conversation> {
+        self.all_conversations()
     }
 
     /// The chats that the control endpoint lists (ADR 0016): the list of
@@ -9329,6 +9354,37 @@ mod tests {
             conversation: signal_ada_chat(),
         });
         snapshot.take_commands();
+    }
+
+    /// The chat switcher (Cmd-K) opens a chat of another account, also in
+    /// the list of one account. A chat that is not a row does nothing.
+    #[test]
+    fn the_switcher_opens_a_chat_of_another_account() {
+        let store = SecretStore::memory();
+        let mut snapshot = ready_with_chats(&store);
+        show_protocol(&mut snapshot, ProtocolId::Signal);
+        link_signal(&mut snapshot);
+        assert!(
+            snapshot
+                .switcher_chats()
+                .iter()
+                .any(|row| row.protocol == ProtocolId::Signal && row.id == "signal:ada"),
+            "the switcher lists every account"
+        );
+        let before = snapshot.pane.protocol;
+        snapshot.jump_to_chat(ProtocolId::Signal, "signal:nobody".into());
+        assert_eq!(
+            snapshot.pane.protocol, before,
+            "an unknown chat opens nothing"
+        );
+        snapshot.jump_to_chat(ProtocolId::Signal, "signal:ada".into());
+        assert_eq!(snapshot.pane.protocol, ProtocolId::Signal);
+        assert_eq!(snapshot.pane.conversation.as_deref(), Some("signal:ada"));
+        assert!(!snapshot.pane.all, "the list of one account stays");
+        assert!(snapshot.take_commands().iter().any(|command| matches!(
+            command,
+            AdapterCommand::OpenChat { conversation_id, .. } if conversation_id == "signal:ada"
+        )));
     }
 
     /// A saved account hears the retry sentence. A first link hears

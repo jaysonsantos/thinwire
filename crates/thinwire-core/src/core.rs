@@ -994,6 +994,10 @@ impl Core {
                 self.settings.set_inbox_all(self.state.pane.all);
             }
             Intent::SelectConversation { id } => self.state.select_conversation(id),
+            Intent::JumpToChat {
+                protocol,
+                conversation_id,
+            } => self.state.jump_to_chat(protocol, conversation_id),
             Intent::SelectTopic {
                 conversation_id,
                 topic,

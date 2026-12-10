@@ -1566,3 +1566,36 @@ mod notify_badge {
         Slack => slack,
     }
 }
+
+/// The chat switcher (Cmd-K) over the chats of every account, with no text:
+/// the newest chats, each with its account.
+mod chat_switcher {
+    use super::*;
+
+    fn shoot(theme: ThemeMode) {
+        let name = format!("chat_switcher-{}-1100x720", theme_slug(theme));
+        let (runtime, built) = scene(Scenario::AllChats, theme);
+        let mut harness = Harness::builder()
+            .with_size([1100.0, 720.0])
+            .wgpu()
+            .build_ui_state(draw, built);
+        harness.run();
+        super::super::switcher::open(&harness.ctx);
+        harness.run();
+        settle_images(&mut harness);
+        harness.get_by_label(super::super::switcher::FIELD_NAME);
+        harness.snapshot(&name);
+        drop(harness);
+        drop(runtime);
+    }
+
+    #[test]
+    fn light_1100x720() {
+        shoot(ThemeMode::Light);
+    }
+
+    #[test]
+    fn dark_1100x720() {
+        shoot(ThemeMode::Dark);
+    }
+}

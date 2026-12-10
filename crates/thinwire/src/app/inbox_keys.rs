@@ -155,6 +155,10 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
                 .snapshot
                 .toggle_selection(protocol, &conversation_id, &message_id),
             Intent::ClearSelection => state.snapshot.clear_selection(),
+            Intent::JumpToChat {
+                protocol,
+                conversation_id,
+            } => state.snapshot.jump_to_chat(protocol, conversation_id),
             Intent::JumpToMessage { message_id, .. } => {
                 state.snapshot.jump_to_message(&message_id);
             }
@@ -3699,4 +3703,44 @@ fn a_reply_keyboard_sends_the_label_of_its_button() {
     assert_eq!(sent, ["Yes please"]);
     assert_eq!(harness.state().snapshot.pane.compose, "my draft");
     assert!(harness.query_by_label("Yes please").is_none(), "one use");
+}
+
+/// Cmd-K opens the chat switcher. The text finds a chat, Enter opens it,
+/// and the switcher closes. Esc closes it with no change.
+#[test]
+fn the_switcher_finds_a_chat_and_enter_opens_it() {
+    let mut harness = harness(InboxUi::ready());
+    harness.run();
+    assert_eq!(
+        harness.state().snapshot.pane.conversation.as_deref(),
+        Some("telegram:1")
+    );
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    harness.run();
+    assert!(super::switcher::is_open(&harness.ctx));
+    harness.get_by_label("Open Bob, Telegram").hover();
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(!super::switcher::is_open(&harness.ctx));
+
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    harness.run();
+    harness
+        .get_by_label(super::switcher::FIELD_NAME)
+        .type_text("bo");
+    harness.run();
+    assert!(harness.query_by_label("Open Ada, Telegram").is_none());
+    harness.key_press(egui::Key::Enter);
+    // Bob has no page yet, so the thread shows a spinner and never settles.
+    harness.run_steps(3);
+    assert!(!super::switcher::is_open(&harness.ctx));
+    assert_eq!(
+        harness.state().snapshot.pane.conversation.as_deref(),
+        Some("telegram:2")
+    );
+    assert_eq!(
+        harness.state().sends,
+        0,
+        "Enter in the switcher sends nothing"
+    );
 }

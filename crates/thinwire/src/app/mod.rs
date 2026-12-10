@@ -32,6 +32,7 @@ mod reduce_motion;
 mod signal_gate;
 mod split;
 pub mod startup;
+mod switcher;
 mod theme;
 mod theme_mode;
 mod thread_layout;
@@ -602,6 +603,7 @@ impl ThinwireApp {
                 }
                 menu_bar::MenuEffect::OpenSettings => menu_bar::request_open_settings(ctx),
                 menu_bar::MenuEffect::FocusSearch => menu_bar::request_focus_search(ctx),
+                menu_bar::MenuEffect::OpenSwitcher => switcher::open(ctx),
                 menu_bar::MenuEffect::OpenUrl(url) => links::open_url(url),
                 menu_bar::MenuEffect::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             }

@@ -45,6 +45,13 @@ pub enum Intent {
     /// one account. In the list of every account, the key also names the
     /// account, and the pane changes to that account.
     SelectConversation { id: String },
+    /// Open a chat of any account, from the chat switcher (Cmd-K). The
+    /// pane changes to that account. The list of every account stays
+    /// when it shows, and the search of the chat list stays.
+    JumpToChat {
+        protocol: ProtocolId,
+        conversation_id: String,
+    },
     /// Open one topic of a chat. The chat id is named so a click in the
     /// same frame cannot apply to another chat.
     SelectTopic {
