@@ -3025,7 +3025,11 @@ fn thread(
     // An unreadable history row has no composer and no Send control.
     let hide_compose = snapshot.hides_composer();
     let row_height = ui.text_style_height(&egui::TextStyle::Body);
-    let compose_rows = compose_line_count(&snapshot.pane.compose);
+    let compose_rows = compose_rows(
+        ui,
+        &snapshot.pane.compose,
+        compose_field_width(ui.available_width() - THREAD_INSET * 2.0),
+    );
     let compose_height = compose_row_height(row_height, COMPOSE_MAX_ROWS);
     let reserve = if hide_compose {
         0.0
@@ -4648,6 +4652,29 @@ fn compose_line_count(text: &str) -> usize {
     text.split('\n').count()
 }
 
+/// Width of the compose field in a bar of `available` width: the Send
+/// button and its gap take the rest.
+fn compose_field_width(available: f32) -> f32 {
+    (available - SEND_MIN_HEIGHT - space::S).max(0.0)
+}
+
+/// Rows the compose field shows for `text` in a field of `field_width`: the
+/// typed lines and the lines that wrap. The wrap width is the one of the
+/// text edit (the width less the padding and the focused ring), so a long
+/// line gets the height of its rows and the frame is not cut.
+fn compose_rows(ui: &egui::Ui, text: &str, field_width: f32) -> usize {
+    let typed = compose_line_count(text);
+    if text.is_empty() {
+        return typed;
+    }
+    let wrap = (field_width - space::L * 2.0 - FIELD_STROKE_MAX * 2.0).max(1.0);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout(text.to_owned(), font, egui::Color32::PLACEHOLDER, wrap);
+    typed.max(galley.rows.len())
+}
+
 /// Height of the field row: text, field padding, focus ring, at least the
 /// round Send button.
 ///
@@ -4782,10 +4809,10 @@ fn compose(
                 super::attach::tray(ui, snapshot, thread, out);
             }
             ui.horizontal(|ui| {
-                let width = (ui.available_width() - SEND_MIN_HEIGHT - space::S).max(0.0);
+                let width = compose_field_width(ui.available_width());
                 let visible = compose_row_height(
                     ui.text_style_height(&egui::TextStyle::Body),
-                    compose_line_count(&snapshot.pane.compose),
+                    compose_rows(ui, &snapshot.pane.compose, width),
                 )
                 .min(max_height);
                 egui::ScrollArea::vertical()
@@ -5225,10 +5252,10 @@ mod tests {
         let compose = &compose[..compose.find("\nfn ").expect("next")];
         assert!(compose.contains("min_scrolled_height("));
         assert!(compose.contains("compose_row_height("));
-        assert!(compose.contains("compose_line_count("));
+        assert!(compose.contains("compose_rows("));
         assert!(compose.contains("FIELD_STROKE_MAX"));
-        assert!(compose.contains("SEND_MIN_HEIGHT"));
-        assert!(thread.contains("compose_line_count("));
+        assert!(compose.contains("compose_field_width("));
+        assert!(thread.contains("compose_rows("));
         assert!(!thread.contains(".lines().count()"));
         assert!(!compose.contains(".lines().count()"));
     }
@@ -5243,6 +5270,31 @@ mod tests {
         assert_eq!("hi\n".lines().count(), 1);
         assert_eq!(compose_line_count("hi\n"), 2);
         assert_eq!(compose_line_count("a\nb\n"), 3);
+    }
+
+    /// A long line with no line break wraps. The field gets the height of
+    /// each wrapped row, so its frame is not cut at the top and bottom.
+    #[test]
+    fn compose_rows_count_the_lines_that_wrap() {
+        use super::{compose_field_width, compose_rows};
+        use crate::app::theme;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let long = "putz, isso aconteceu com a gente na republica tcheca pq o waze tava \
+                    desatualizado e a gente entrou na contra mao";
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let width = compose_field_width(480.0);
+                assert_eq!(compose_rows(ui, "", width), 1);
+                assert_eq!(compose_rows(ui, "hi", width), 1);
+                assert_eq!(compose_rows(ui, "a\nb", width), 2);
+                let wrapped = compose_rows(ui, long, width);
+                assert!(wrapped >= 2, "{wrapped} rows for a long line");
+                assert_eq!(compose_rows(ui, long, compose_field_width(4_000.0)), 1);
+            });
+        });
+        output.textures_delta.clear();
     }
 
     fn compose_body(rows: usize) -> String {
