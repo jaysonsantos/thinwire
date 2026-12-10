@@ -106,8 +106,9 @@ impl View<'_> {
         ChatMute::of(protocol_muted, muted_here)
     }
 
-    /// Unread messages of every chat that is not muted, in every protocol
-    /// with a session. For the window title and a taskbar badge (#32).
+    /// The chats with unread messages that are not muted, in every
+    /// protocol with a session. A forum is one chat. For the window title,
+    /// "All chats", and a taskbar badge (#32).
     #[must_use]
     pub fn unread_total(&self) -> u32 {
         self.state.unread_total(self.settings.chat_mutes())
@@ -144,8 +145,8 @@ impl View<'_> {
         self.state.display_unread(row, self.settings.chat_mutes())
     }
 
-    /// Unread on an account chip. A normal chat contributes its own count.
-    /// A forum contributes the sum of unmuted topics.
+    /// Unread chats on an account chip: the chats that are not muted and
+    /// have unread messages. A forum counts when an unmuted topic is unread.
     #[must_use]
     pub fn account_unread(&self, protocol: ProtocolId) -> u32 {
         self.state

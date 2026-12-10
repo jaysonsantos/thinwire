@@ -222,10 +222,10 @@ pub fn text(reply: &Reply, file: Option<&std::path::Path>) -> Result<String, Str
         Reply::Status {
             accounts, unread, ..
         } => {
-            let mut out = format!("Unread: {unread}");
+            let mut out = format!("Unread chats: {unread}");
             for row in accounts {
                 out.push_str(&format!(
-                    "\n{}\t{}\t{}\tunread {}",
+                    "\n{}\t{}\t{}\tunread chats {}",
                     row.account, row.name, row.state, row.unread
                 ));
             }

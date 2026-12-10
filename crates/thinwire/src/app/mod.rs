@@ -517,8 +517,8 @@ impl ThinwireApp {
         self.intents.extend(opens);
     }
 
-    /// "thinwire (3)" while unread messages wait in chats that are not
-    /// muted (#32). Sent only when the count changes.
+    /// "thinwire (3)" while 3 chats that are not muted have unread
+    /// messages (#32). Sent only when the count changes.
     fn update_title(&mut self, ctx: &egui::Context) {
         let unread = self.core.view().unread_total();
         if self.last_unread != Some(unread) {
@@ -527,8 +527,8 @@ impl ThinwireApp {
         }
     }
 
-    /// The unread count on the Dock icon or the launcher entry (#513), for
-    /// the chats that are not muted. `BadgeCount` sends only a new count.
+    /// The count of unread chats on the Dock icon or the launcher entry
+    /// (#513), for the chats that are not muted. `BadgeCount` sends only a new count.
     /// A close removes the badge: the process can live for some seconds
     /// after its window is gone. `logic()` calls it, on the main thread,
     /// also while the window is hidden.

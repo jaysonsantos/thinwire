@@ -4518,8 +4518,10 @@ impl Snapshot {
             .unwrap_or(0)
     }
 
-    /// Unread on an account chip. A forum contributes unmuted topic counts,
-    /// or its own unread until those topics are loaded.
+    /// Unread on an account chip: the chats of the account that have unread
+    /// messages and are not muted, as Telegram counts them (2026-12-10). A
+    /// forum is one chat: it counts when one of its unmuted topics has
+    /// unread messages, or its own unread until those topics are loaded.
     #[must_use]
     pub(crate) fn account_display_unread(&self, protocol: ProtocolId, mutes: &ChatMutes) -> u32 {
         if !self.has_session(protocol) {
@@ -4527,16 +4529,31 @@ impl Snapshot {
         }
         self.conversations
             .get(&protocol)
-            .map(|rows| {
-                rows.iter()
-                    .map(|row| self.display_unread(row, mutes))
-                    .fold(0, u32::saturating_add)
-            })
+            .map(|rows| self.unread_chats(rows.iter(), mutes))
             .unwrap_or(0)
     }
 
-    /// Unread on one account chip. A previous Signal number counts only its
-    /// own chats. The live row does not count those chats.
+    /// `true` when `row` counts in a badge: it is not muted (in the
+    /// protocol or in thinwire, #153) and it has unread messages. A
+    /// placeholder row never counts.
+    fn counts_as_unread(&self, row: &Conversation, mutes: &ChatMutes) -> bool {
+        !row.placeholder
+            && !ChatMute::of(row.muted, mutes.contains(row.protocol, &row.id)).is_muted()
+            && self.display_unread(row, mutes) > 0
+    }
+
+    /// The count of `rows` that [`Self::counts_as_unread`].
+    fn unread_chats<'a>(
+        &self,
+        rows: impl Iterator<Item = &'a Conversation>,
+        mutes: &ChatMutes,
+    ) -> u32 {
+        let count = rows.filter(|row| self.counts_as_unread(row, mutes)).count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// Unread chats on one account chip ([`Self::account_display_unread`]).
+    /// A previous Signal number counts only its own chats. The live row does not count those chats.
     #[must_use]
     pub(crate) fn account_display_unread_for(
         &self,
@@ -4549,14 +4566,12 @@ impl Snapshot {
         self.conversations
             .get(&account.caps.id)
             .map(|rows| {
-                rows.iter()
-                    .filter(|row| {
-                        !account.caps.id.is(ProtocolKind::Signal)
-                            || thinwire_protocol::signal_retained_slot(&row.id)
-                                == account.signal_retained
-                    })
-                    .map(|row| self.display_unread(row, mutes))
-                    .fold(0, u32::saturating_add)
+                let rows = rows.iter().filter(|row| {
+                    !account.caps.id.is(ProtocolKind::Signal)
+                        || thinwire_protocol::signal_retained_slot(&row.id)
+                            == account.signal_retained
+                });
+                self.unread_chats(rows, mutes)
             })
             .unwrap_or(0)
     }
@@ -6492,21 +6507,19 @@ impl Snapshot {
             .find(|row| row.id == id)
     }
 
-    /// Unread messages of every chat that is not muted (in the protocol or
-    /// in thinwire, #153), in every protocol with a session. For the window
-    /// title and a taskbar badge (#32). A frontend calls
-    /// [`crate::View::unread_total`].
+    /// The chats with unread messages that are not muted (in the protocol
+    /// or in thinwire, #153), in every protocol with a session. Telegram
+    /// counts the same way, so a forum is one chat (2026-12-10). For the
+    /// window title, "All chats", and a taskbar badge (#32). A frontend
+    /// calls [`crate::View::unread_total`].
     #[must_use]
     pub(crate) fn unread_total(&self, mutes: &ChatMutes) -> u32 {
-        self.conversations
+        let rows = self
+            .conversations
             .iter()
             .filter(|(protocol, _)| self.has_session(**protocol))
-            .flat_map(|(_, rows)| rows.iter())
-            .filter(|row| {
-                !ChatMute::of(row.muted, mutes.contains(row.protocol, &row.id)).is_muted()
-            })
-            .map(|row| self.display_unread(row, mutes))
-            .fold(0, u32::saturating_add)
+            .flat_map(|(_, rows)| rows.iter());
+        self.unread_chats(rows, mutes)
     }
 
     /// The chat that shows in the thread now, if any.
@@ -13154,15 +13167,16 @@ mod tests {
         camp.has_topics = true;
         camp.unread = 6;
         snapshot.apply(AdapterEvent::ConversationUpsert { conversation: camp });
-        let mutes = ChatMutes::in_memory();
+        let mut mutes = ChatMutes::in_memory();
         let row = snapshot
             .conversation(ProtocolId::Telegram, "telegram:9")
             .expect("camp")
             .clone();
         assert_eq!(snapshot.display_unread(&row, &mutes), 6);
+        // The chip counts unread chats: the forum is one.
         assert_eq!(
             snapshot.account_display_unread(ProtocolId::Telegram, &mutes),
-            6
+            1
         );
         snapshot.apply(AdapterEvent::TopicUpsert {
             topic: forum_row("telegram:9", MessageTopic::Forum(2), "Trail", 2, 10),
@@ -13177,7 +13191,17 @@ mod tests {
         assert_eq!(snapshot.display_unread(&row, &mutes), 2);
         assert_eq!(
             snapshot.account_display_unread(ProtocolId::Telegram, &mutes),
-            2
+            1
+        );
+        // With every unread topic muted, the forum is not an unread chat.
+        mutes.set(
+            ProtocolId::Telegram,
+            &topic_mute_id("telegram:9", MessageTopic::Forum(2)),
+            true,
+        );
+        assert_eq!(
+            snapshot.account_display_unread(ProtocolId::Telegram, &mutes),
+            0
         );
     }
 
@@ -13677,8 +13701,8 @@ mod tests {
         let mut mutes = ChatMutes::in_memory();
         assert_eq!(
             snapshot.unread_total(&mutes),
-            8,
-            "the muted chat does not count"
+            2,
+            "the muted chat does not count, and each chat counts once"
         );
         assert!(
             snapshot
@@ -13688,7 +13712,7 @@ mod tests {
         mutes.set(ProtocolId::Telegram, "telegram:3", true);
         assert_eq!(
             snapshot.unread_total(&mutes),
-            3,
+            1,
             "a chat muted in thinwire does not count"
         );
         snapshot.apply(AdapterEvent::Account {

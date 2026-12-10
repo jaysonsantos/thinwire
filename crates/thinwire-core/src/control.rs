@@ -154,7 +154,8 @@ pub struct AccountInfo {
     pub name: String,
     /// "linked", "linking", or "unlinked".
     pub state: String,
-    /// The unread count of the chats that are not muted.
+    /// The count of the chats of this account that have unread messages
+    /// and are not muted. A forum is one chat.
     pub unread: u32,
 }
 
@@ -203,7 +204,8 @@ pub enum Reply {
         /// [`CONTROL_VERSION`] of the app.
         version: u32,
         accounts: Vec<AccountInfo>,
-        /// The unread count of every chat that is not muted.
+        /// The count of the chats of every account that have unread
+        /// messages and are not muted. A forum is one chat.
         unread: u32,
     },
     Chats {

@@ -1086,9 +1086,17 @@ fn the_chat_list_sits_beside_the_account_rail() {
             .map(|node| node.rect())
             .find(|rect| rect.intersects(tile))
             .expect("account row");
-        let badge = harness
-            .query_all(By::new().role(Role::Label).label("unread 2"))
-            .map(|node| node.rect())
+        // The account badge counts unread chats, so its number is not the
+        // one of a chat row.
+        let labels: Vec<String> = (1..=9).map(|count| format!("unread {count}")).collect();
+        let badge = labels
+            .iter()
+            .flat_map(|label| {
+                harness
+                    .query_all(By::new().role(Role::Label).label(label.as_str()))
+                    .map(|node| node.rect())
+                    .collect::<Vec<_>>()
+            })
             .find(|rect| account.intersects(*rect))
             .expect("account badge");
         let gap_x = account.right() - badge.right();

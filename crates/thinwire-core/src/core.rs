@@ -4107,14 +4107,15 @@ mod tests {
             )
         };
         // General 1 + Trail 2 + Food 4. Archive is muted in Telegram.
-        // The chat's own unread is not the badge.
-        assert_eq!(badges(&core), (7, 7));
+        // The chat's own unread is not the badge. The account chip counts
+        // the forum as one unread chat.
+        assert_eq!(badges(&core), (7, 1));
         core.dispatch(Intent::SetChatMute {
             protocol: ProtocolId::Telegram,
             conversation_id: topic_mute_id("telegram:9", MessageTopic::Forum(3)),
             muted: true,
         });
-        assert_eq!(badges(&core), (3, 3), "Food leaves the badge");
+        assert_eq!(badges(&core), (3, 1), "Food leaves the badge");
         {
             let view = core.view();
             let food = view
@@ -4135,7 +4136,7 @@ mod tests {
             conversation_id: topic_mute_id("telegram:9", MessageTopic::Forum(3)),
             muted: false,
         });
-        assert_eq!(badges(&core), (7, 7), "unmuting Food puts it back");
+        assert_eq!(badges(&core), (7, 1), "unmuting Food puts it back");
     }
 
     /// Escape leaves the open topic and shows its topic list. The draft
@@ -4798,19 +4799,20 @@ mod tests {
                 .apply(AdapterEvent::ConversationUpsert { conversation: chat });
         }
         assert!(core.view().unread_badge(), "the default is on");
-        assert_eq!(core.view().badge_count(), 7, "a protocol mute is out");
+        // Two unread chats: the badge counts chats, not messages.
+        assert_eq!(core.view().badge_count(), 2, "a protocol mute is out");
         core.dispatch(Intent::SetChatMute {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:3".into(),
             muted: true,
         });
-        assert_eq!(core.view().badge_count(), 3, "a thinwire mute is out");
+        assert_eq!(core.view().badge_count(), 1, "a thinwire mute is out");
         core.dispatch(Intent::SetUnreadBadge(false));
         assert!(!core.view().unread_badge());
         assert_eq!(core.view().badge_count(), 0, "off shows no badge");
-        assert_eq!(core.view().unread_total(), 3, "the title keeps its count");
+        assert_eq!(core.view().unread_total(), 1, "the title keeps its count");
         core.dispatch(Intent::SetUnreadBadge(true));
-        assert_eq!(core.view().badge_count(), 3);
+        assert_eq!(core.view().badge_count(), 1);
     }
 
     /// The typing switch (#510): on, a draft of the open chat sends
