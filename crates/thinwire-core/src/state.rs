@@ -643,6 +643,20 @@ pub struct Pane {
     editing: Option<EditTarget>,
     /// The search of message text for the chat list of this pane (#514).
     message_search: MessageSearch,
+    /// The first live message that came into the open thread while the
+    /// user did not look at it (2026-12-10). While it is set, the thread is
+    /// not viewed, so no adapter marks it read. The user must scroll to the
+    /// newest message first ([`Snapshot::see_newest`]).
+    unseen: Option<UnseenMark>,
+}
+
+/// The thread of [`Pane::unseen`] and the id of its first unseen message.
+#[derive(Clone, PartialEq, Eq)]
+struct UnseenMark {
+    protocol: ProtocolId,
+    conversation_id: String,
+    topic: Option<MessageTopic>,
+    first: String,
 }
 
 impl Pane {
@@ -658,6 +672,7 @@ impl Pane {
             focused_row: None,
             editing: None,
             message_search: MessageSearch::default(),
+            unseen: None,
         }
     }
 }
@@ -1711,6 +1726,7 @@ impl Snapshot {
                 self.note_delivery(before, &message);
                 self.observe_telegram_message(&message, None);
                 self.note_live_topic(&message);
+                self.note_unseen(&message);
                 self.auto_fetch(&message);
                 self.upsert_message(message);
             }
@@ -6401,7 +6417,11 @@ impl Snapshot {
     /// sends the open chat again. The core calls it after every dispatch and
     /// pump, so every path (a click, an auto-select, a removed chat, a
     /// session end, a login form over the thread, a focus change) is covered.
-    pub(crate) fn sync_viewed(&mut self) {
+    pub fn sync_viewed(&mut self) {
+        // A mark of another thread is stale: the user opened another chat.
+        if self.pane.unseen.is_some() && self.unseen_in_open_thread().is_none() {
+            self.pane.unseen = None;
+        }
         let now = self.viewed_chat();
         if now == self.viewed {
             return;
@@ -6440,7 +6460,7 @@ impl Snapshot {
     /// The window gained or lost focus. Focus clears the open chat's badge.
     /// Blur changes [`Self::viewed_chat`], and the following [`Self::sync_viewed`]
     /// tells adapters the chat is not viewed. Focus sends that chat again.
-    pub(crate) fn set_window_focus(&mut self, focused: bool) {
+    pub fn set_window_focus(&mut self, focused: bool) {
         self.window_focused = focused;
         if focused {
             self.clear_viewed_unread();
@@ -6539,11 +6559,86 @@ impl Snapshot {
         if !listed {
             return None;
         }
-        if row.has_topics {
-            let topic = self.pane.topic?;
-            return Some((protocol, id, Some(topic)));
+        let topic = if row.has_topics {
+            Some(self.pane.topic?)
+        } else {
+            None
+        };
+        if self.unseen_in_open_thread().is_some() {
+            return None;
         }
-        Some((protocol, id, None))
+        Some((protocol, id, topic))
+    }
+
+    /// The open thread of the pane: account, chat, and the topic for a chat
+    /// with topics.
+    fn open_thread(&self) -> Option<(ProtocolId, &str, Option<MessageTopic>)> {
+        let id = self.pane.conversation.as_deref()?;
+        let row = self.conversation(self.pane.protocol, id)?;
+        let topic = if row.has_topics {
+            Some(self.pane.topic?)
+        } else {
+            None
+        };
+        Some((self.pane.protocol, id, topic))
+    }
+
+    /// The id of the first message of the open thread that came while the
+    /// user did not look at it. The thread shows an "Unread messages" line
+    /// over it, and it does not follow new messages to the bottom.
+    #[must_use]
+    pub fn unseen_in_open_thread(&self) -> Option<&str> {
+        let mark = self.pane.unseen.as_ref()?;
+        let (protocol, id, topic) = self.open_thread()?;
+        (mark.protocol == protocol && mark.conversation_id == id && mark.topic == topic)
+            .then_some(mark.first.as_str())
+    }
+
+    /// A live message from another person came into the open thread while
+    /// that thread was not viewed (the window had no focus, or an earlier
+    /// mark waits): keep the first such message.
+    fn note_unseen(&mut self, message: &ChatMessage) {
+        if message.arrival != thinwire_protocol::Arrival::Live || message.outbound {
+            return;
+        }
+        if self.unseen_in_open_thread().is_some() {
+            return;
+        }
+        let Some((protocol, id, topic)) = self.open_thread() else {
+            return;
+        };
+        if message.protocol != protocol || message.conversation_id != id || message.topic != topic {
+            return;
+        }
+        if self
+            .viewed
+            .as_ref()
+            .is_some_and(|(owner, chat, open)| *owner == protocol && chat == id && *open == topic)
+        {
+            return;
+        }
+        if self.center_view() != CenterView::Thread {
+            return;
+        }
+        self.pane.unseen = Some(UnseenMark {
+            protocol,
+            conversation_id: id.to_owned(),
+            topic,
+            first: message.id.clone(),
+        });
+    }
+
+    /// The user reached the newest message of the open thread, or sent a
+    /// message there, in a window with focus. The thread is viewed again,
+    /// and the adapter marks it read. A window with no focus changes
+    /// nothing.
+    pub fn see_newest(&mut self) {
+        if !self.window_focused || self.pane.unseen.is_none() {
+            return;
+        }
+        self.pane.unseen = None;
+        self.sync_viewed();
+        self.clear_viewed_unread();
     }
 
     /// New link state of one protocol (`AdapterEvent::Account`).

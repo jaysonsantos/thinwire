@@ -3066,10 +3066,13 @@ fn thread(
         )),
         motion::FADE,
     );
+    // Messages that came while the user was away do not pull the thread
+    // down: the user scrolls to them, and only then are they read.
+    let unseen = snapshot.unseen_in_open_thread();
     let mut area = egui::ScrollArea::vertical()
         .id_salt(("thread", salt))
         .auto_shrink([false, true])
-        .stick_to_bottom(true)
+        .stick_to_bottom(unseen.is_none())
         .max_height(ui.available_height() - reserve);
     if let Some(offset) = memo.restore {
         area = area.vertical_scroll_offset(offset);
@@ -3130,6 +3133,9 @@ fn thread(
                     }) {
                         unreadable_run_label(ui, run.skipped);
                     }
+                    if unseen == Some(message.id) {
+                        unread_line(ui);
+                    }
                     bubble(ui, message, &mut retry, gap_before, player, out);
                     gap_before = Some(message.layout.run_end);
                 }
@@ -3155,10 +3161,16 @@ fn thread(
         output.state.clamped_offset().y,
         below,
     );
+    // The newest message is in view: the messages from the time away are
+    // seen. The core ignores this in a window with no focus.
+    if unseen.is_some() && !hints.passive && state == ThreadState::Rows && below <= SEEN_SLACK {
+        out.push(Intent::SeenNewest);
+    }
     let jump = jump_to_latest(
         ui,
         output.inner_rect,
-        state == ThreadState::Rows && below > JUMP_AFTER,
+        state == ThreadState::Rows
+            && (below > JUMP_AFTER || (unseen.is_some() && below > SEEN_SLACK)),
     );
     if jump {
         ui.ctx().request_repaint();
@@ -3285,6 +3297,36 @@ struct ThreadScroll {
 
 /// Points above the newest message from which the thread offers a jump back.
 const JUMP_AFTER: f32 = 200.0;
+/// Points under the view that still count as "the newest message is in
+/// view" for [`Intent::SeenNewest`].
+const SEEN_SLACK: f32 = 4.0;
+
+/// The line over the first message that came while the user was away.
+fn unread_line(ui: &mut egui::Ui) {
+    const TEXT: &str = "Unread messages";
+    let palette = theme::palette(ui);
+    ui.add_space(space::S);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::hover());
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let size = ui
+        .painter()
+        .layout_no_wrap(TEXT.to_owned(), font, palette.accent)
+        .size();
+    let text = egui::Align2::CENTER_CENTER.anchor_size(rect.center(), size);
+    let stroke = egui::Stroke::new(1.0, palette.accent);
+    let y = rect.center().y;
+    ui.painter()
+        .hline(rect.left()..=text.left() - space::S, y, stroke);
+    ui.painter()
+        .hline(text.right() + space::S..=rect.right(), y, stroke);
+    let label = ui.put(
+        text.expand(1.0),
+        egui::Label::new(RichText::new(TEXT).small().color(palette.accent)).selectable(false),
+    );
+    super::a11y::name_label(ui.ctx(), label.id, TEXT);
+    ui.add_space(space::XS);
+}
 /// Diameter of the jump button.
 const JUMP_SIZE: f32 = 36.0;
 

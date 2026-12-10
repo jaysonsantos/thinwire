@@ -1050,6 +1050,8 @@ impl Core {
                     .state
                     .is_selected_thread(protocol, &conversation_id, topic)
                 {
+                    // A send shows that the user looks at the thread.
+                    self.state.see_newest();
                     self.state.send_compose();
                 } else {
                     tracing::warn!("send dropped: its chat is no longer selected");
@@ -1075,6 +1077,7 @@ impl Core {
                 self.notify.set_focus(focused);
                 self.state.set_window_focus(focused);
             }
+            Intent::SeenNewest => self.state.see_newest(),
             Intent::OpenFromNotification(key) => {
                 self.state
                     .open_notified(key.protocol, &key.conversation_id, key.topic);
@@ -4700,6 +4703,78 @@ mod tests {
             "the badge stays until focus"
         );
         core.dispatch(Intent::WindowFocus(true));
+        assert_eq!(core.view().unread_for(ProtocolId::Telegram), 0);
+    }
+
+    /// Messages that came while the window had no focus stay unread after
+    /// focus, until the thread shows the newest message (2026-12-10).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn messages_from_a_blur_stay_unread_until_the_user_scrolls_to_them() {
+        use crate::state::test_support::{ready_with_chats, telegram_chat};
+        use thinwire_protocol::Delivery;
+
+        let mut core = memory_core();
+        core.state = ready_with_chats(&core.secrets);
+        let (probe, mut sent) = unbounded_channel();
+        core.commands = HostSender::for_test(probe);
+        core.dispatch(Intent::SelectConversation {
+            id: "telegram:1".into(),
+        });
+        core.dispatch(Intent::WindowFocus(false));
+        let live = |id: u32| ChatMessage {
+            protocol: ProtocolId::Telegram,
+            conversation_id: "telegram:1".into(),
+            id: format!("telegram:1:{id}"),
+            sender: "Ada".into(),
+            body: "while away".into(),
+            outbound: false,
+            delivery: Delivery::Sent,
+            sent_at: unix_now(),
+            arrival: Arrival::Live,
+            topic: None,
+            links: Vec::new(),
+            photo: None,
+            audio: None,
+            video: None,
+            file: None,
+            reactions: Vec::new(),
+            reply_to: None,
+            edited: false,
+            keyboard: None,
+        };
+        for id in [90, 91] {
+            core.apply_event(AdapterEvent::MessageReceived { message: live(id) });
+        }
+        let mut row = telegram_chat(1, "Ada", 10);
+        row.unread = 2;
+        core.apply_event(AdapterEvent::ConversationUpsert { conversation: row });
+        assert_eq!(core.view().unseen_in_open_thread(), Some("telegram:1:90"));
+        core.dispatch(Intent::SeenNewest);
+        assert!(
+            core.view().unseen_in_open_thread().is_some(),
+            "a window with no focus sees nothing"
+        );
+        while sent.try_recv().is_ok() {}
+
+        core.dispatch(Intent::WindowFocus(true));
+        let views = |sent: &mut tokio::sync::mpsc::UnboundedReceiver<_>| {
+            let mut views = Vec::new();
+            while let Ok(command) = sent.try_recv() {
+                if let AdapterCommand::ViewChat {
+                    conversation_id, ..
+                } = command
+                {
+                    views.push(conversation_id);
+                }
+            }
+            views
+        };
+        assert!(views(&mut sent).is_empty(), "focus does not view the chat");
+        assert_eq!(core.view().unread_for(ProtocolId::Telegram), 2);
+
+        core.dispatch(Intent::SeenNewest);
+        assert_eq!(views(&mut sent), vec![Some("telegram:1".to_owned())]);
+        assert_eq!(core.view().unseen_in_open_thread(), None);
         assert_eq!(core.view().unread_for(ProtocolId::Telegram), 0);
     }
 

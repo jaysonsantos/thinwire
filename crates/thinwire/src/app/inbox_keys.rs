@@ -256,6 +256,7 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
                 .snapshot
                 .send_keyboard_text(protocol, &conversation_id, &text),
             Intent::CloseButtonNotice => state.snapshot.close_button_notice(),
+            Intent::SeenNewest => state.snapshot.see_newest(),
             Intent::SetChatMute {
                 protocol,
                 conversation_id,
@@ -1250,6 +1251,83 @@ fn chat_message(id: &str, body: &str, sent_at: i64) -> ChatMessage {
         edited: false,
         keyboard: None,
     }
+}
+
+/// Messages that come while the window has no focus do not pull the
+/// thread down, and an "Unread messages" line shows over the first one.
+/// Focus does not read them: the user scrolls to them first (2026-12-10).
+#[test]
+fn messages_from_a_blur_wait_under_an_unread_line_until_the_user_scrolls() {
+    let mut state = InboxUi::ready();
+    state.apply_hints = true;
+    for index in 0..30 {
+        state.snapshot.apply(AdapterEvent::MessageReceived {
+            message: chat_message(
+                &format!("telegram:1:{index}"),
+                &format!("older line {index}"),
+                1_790_000_000 + index,
+            ),
+        });
+    }
+    state.snapshot.apply(AdapterEvent::HistoryLoaded {
+        protocol: ProtocolId::Telegram,
+        conversation_id: "telegram:1".into(),
+        store_cursor: None,
+    });
+    let mut harness = harness(state);
+    for _ in 0..4 {
+        harness.step();
+    }
+    assert!(harness.query_all_by_label("older line 29").next().is_some());
+    harness.state_mut().snapshot.set_window_focus(false);
+    harness.state_mut().snapshot.sync_viewed();
+    for (index, body) in [(30, "away one"), (31, "away two")] {
+        let mut message = chat_message(&format!("telegram:1:{index}"), body, 1_790_000_000 + index);
+        message.arrival = thinwire_protocol::Arrival::Live;
+        harness
+            .state_mut()
+            .snapshot
+            .apply(AdapterEvent::MessageReceived { message });
+    }
+    for _ in 0..4 {
+        harness.step();
+    }
+    assert_eq!(
+        harness.state().snapshot.unseen_in_open_thread(),
+        Some("telegram:1:30")
+    );
+    let view = harness.get_by_label("Jump to latest message").rect();
+    let line = harness.get_by_label("Unread messages").rect();
+    assert!(
+        line.top() >= view.top() - 400.0,
+        "the unread line is near the old bottom"
+    );
+    // The thread is right of the chat list, where a preview can show it too.
+    let away = harness
+        .get_all_by_label("away two")
+        .map(|node| node.rect())
+        .max_by(|left, right| left.left().total_cmp(&right.left()))
+        .expect("bubble");
+    let compose = harness.get_by_label("Message").rect();
+    assert!(
+        away.top() >= compose.top(),
+        "the new message waits under the view: {away:?} compose {compose:?}"
+    );
+
+    harness.state_mut().snapshot.set_window_focus(true);
+    for _ in 0..4 {
+        harness.step();
+    }
+    assert!(
+        harness.state().snapshot.unseen_in_open_thread().is_some(),
+        "focus alone does not read the new messages"
+    );
+
+    harness.get_by_label("Jump to latest message").click();
+    for _ in 0..8 {
+        harness.step();
+    }
+    assert_eq!(harness.state().snapshot.unseen_in_open_thread(), None);
 }
 
 /// A click on the quote of a reply asks the thread to scroll to the

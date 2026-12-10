@@ -120,6 +120,10 @@ pub enum Intent {
     /// The app window gained or lost focus. A chat that is open in a window
     /// without focus still notifies (#32).
     WindowFocus(bool),
+    /// The thread shows its newest message in a window with focus. A thread
+    /// that got messages while the user was away is then read
+    /// (`Snapshot::unseen_in_open_thread`).
+    SeenNewest,
     /// The user clicked a notification: open that chat (#32).
     OpenFromNotification(NotifyKey),
     /// Settings: desktop notifications on or off (#32).
