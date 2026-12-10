@@ -879,6 +879,9 @@ pub struct Snapshot {
     api_source: TelegramApiSource,
     /// Telegram photo downloads in flight, keyed by protocol and file id.
     photo_downloads: HashSet<(ProtocolId, i32)>,
+    /// The picture of each sender of a group chat, by account, chat, and
+    /// sender name (`AdapterEvent::SenderAvatar`, 2026-12-10).
+    sender_avatars: HashMap<(ProtocolId, String, String), thinwire_protocol::ChatAvatar>,
     file_downloads: HashSet<(ProtocolId, i32)>,
     /// Video downloads in flight, keyed by protocol and file id: a Play and
     /// an automatic download ask one time.
@@ -1314,6 +1317,7 @@ impl Snapshot {
             whatsapp_link_account: ProtocolId::WhatsApp,
             signal_link_account: ProtocolId::Signal,
             photo_downloads: HashSet::new(),
+            sender_avatars: HashMap::new(),
             file_downloads: HashSet::new(),
             video_downloads: HashSet::new(),
             background_media: HashSet::new(),
@@ -1928,6 +1932,11 @@ impl Snapshot {
                 self.auth_rejection = Some(error);
             }
             AdapterEvent::TelegramSessionEnded => self.end_telegram_session(),
+            AdapterEvent::SenderAvatar {
+                protocol,
+                conversation_id,
+                picture,
+            } => self.note_sender_avatar(protocol, conversation_id, picture),
             AdapterEvent::AccountEnded { protocol } => {
                 self.ended_accounts.push(protocol);
                 if protocol == ProtocolId::Signal {
@@ -8092,6 +8101,70 @@ impl Snapshot {
     }
 
     /// Store a finished download. `file` has a path or bytes.
+    /// A new sender picture. The same file keeps its download state.
+    fn note_sender_avatar(
+        &mut self,
+        protocol: ProtocolId,
+        conversation_id: String,
+        picture: thinwire_protocol::SenderPicture,
+    ) {
+        let key = (protocol, conversation_id, picture.sender);
+        let mut avatar = picture.avatar;
+        if let Some(known) = self.sender_avatars.get(&key)
+            && known.file_id == avatar.file_id
+        {
+            if known.accent == avatar.accent {
+                return;
+            }
+            avatar.path.clone_from(&known.path);
+            avatar.bytes.clone_from(&known.bytes);
+            avatar.requested = known.requested;
+            avatar.failed = known.failed;
+        }
+        self.sender_avatars.insert(key, avatar);
+    }
+
+    /// The picture of a sender of a group chat, if the protocol sent one.
+    #[must_use]
+    pub fn sender_avatar(
+        &self,
+        protocol: ProtocolId,
+        conversation_id: &str,
+        sender: &str,
+    ) -> Option<&thinwire_protocol::ChatAvatar> {
+        self.sender_avatars
+            .get(&(protocol, conversation_id.to_owned(), sender.to_owned()))
+    }
+
+    /// Download the photo of one sender. One request for each file.
+    pub(crate) fn load_sender_avatar(
+        &mut self,
+        protocol: ProtocolId,
+        conversation_id: &str,
+        sender: &str,
+        file_id: i32,
+    ) {
+        if !protocol.downloads_avatar() {
+            return;
+        }
+        let key = (protocol, conversation_id.to_owned(), sender.to_owned());
+        let Some(avatar) = self.sender_avatars.get_mut(&key) else {
+            return;
+        };
+        if avatar.file_id != Some(file_id) || avatar.ready() || avatar.failed {
+            return;
+        }
+        avatar.requested = true;
+        if !self.photo_downloads.insert((protocol, file_id)) {
+            return;
+        }
+        self.queue(AdapterCommand::DownloadFile {
+            protocol,
+            file_id,
+            secret: false,
+        });
+    }
+
     fn photo_ready(
         &mut self,
         protocol: ProtocolId,
@@ -8106,6 +8179,18 @@ impl Snapshot {
         );
         self.background_media.remove(&(protocol, file_id));
         self.photo_downloads.remove(&(protocol, file_id));
+        for ((owner, _, _), avatar) in &mut self.sender_avatars {
+            if *owner != protocol || avatar.file_id != Some(file_id) {
+                continue;
+            }
+            avatar.failed = false;
+            if bytes.is_some() {
+                avatar.bytes.clone_from(&bytes);
+            }
+            if path.is_some() {
+                avatar.path.clone_from(&path);
+            }
+        }
         for list in self.messages.values_mut() {
             for message in list.iter_mut() {
                 if message.protocol != protocol {
@@ -8176,6 +8261,11 @@ impl Snapshot {
 
     fn photo_failed(&mut self, protocol: ProtocolId, file_id: i32) {
         self.photo_downloads.remove(&(protocol, file_id));
+        for ((owner, _, _), avatar) in &mut self.sender_avatars {
+            if *owner == protocol && avatar.file_id == Some(file_id) {
+                avatar.failed = true;
+            }
+        }
         if self.background_media.remove(&(protocol, file_id)) {
             // The user did not ask for it: the row asks again when it shows.
             return;
@@ -13250,6 +13340,75 @@ mod tests {
             .collect();
         assert_eq!(names, ["General", "Trail", "Food", "Archive"]);
         let _ = store;
+    }
+
+    /// A sender picture of a group is kept by chat and name. The thread asks
+    /// for its download one time, and the file fills it (2026-12-10).
+    #[test]
+    fn a_sender_picture_downloads_once_and_fills_from_the_file() {
+        use thinwire_protocol::ChatAvatar;
+
+        let store = SecretStore::memory();
+        let mut snapshot = ready_with_chats(&store);
+        snapshot.take_commands();
+        let picture = |file_id| thinwire_protocol::SenderPicture {
+            sender: "Ada".into(),
+            avatar: ChatAvatar {
+                file_id: Some(file_id),
+                accent: 3,
+                ..ChatAvatar::default()
+            },
+        };
+        snapshot.apply(AdapterEvent::SenderAvatar {
+            protocol: ProtocolId::Telegram,
+            conversation_id: "telegram:-5".into(),
+            picture: picture(70),
+        });
+        let avatar = snapshot
+            .sender_avatar(ProtocolId::Telegram, "telegram:-5", "Ada")
+            .expect("picture");
+        assert_eq!(avatar.file_id, Some(70));
+        assert!(
+            snapshot
+                .sender_avatar(ProtocolId::Telegram, "telegram:-6", "Ada")
+                .is_none()
+        );
+        for _ in 0..2 {
+            snapshot.load_sender_avatar(ProtocolId::Telegram, "telegram:-5", "Ada", 70);
+        }
+        let downloads = snapshot
+            .take_commands()
+            .into_iter()
+            .filter(|command| matches!(command, AdapterCommand::DownloadFile { file_id: 70, .. }))
+            .count();
+        assert_eq!(downloads, 1, "one download for each file");
+        snapshot.apply(AdapterEvent::PhotoReady {
+            protocol: ProtocolId::Telegram,
+            file_id: 70,
+            file: thinwire_protocol::PhotoFile::from_path(thinwire_protocol::ImagePath::new(
+                "/tmp/ada-small.jpg",
+            )),
+        });
+        assert!(
+            snapshot
+                .sender_avatar(ProtocolId::Telegram, "telegram:-5", "Ada")
+                .is_some_and(ChatAvatar::ready)
+        );
+        // The same picture again keeps the file.
+        snapshot.apply(AdapterEvent::SenderAvatar {
+            protocol: ProtocolId::Telegram,
+            conversation_id: "telegram:-5".into(),
+            picture: picture(70),
+        });
+        assert!(
+            snapshot
+                .sender_avatar(ProtocolId::Telegram, "telegram:-5", "Ada")
+                .is_some_and(ChatAvatar::ready)
+        );
+        assert!(
+            !format!("{:?}", picture(70)).contains("Ada"),
+            "Debug shows no name"
+        );
     }
 
     /// A forum with no topic rows yet still shows its own unread, on the row

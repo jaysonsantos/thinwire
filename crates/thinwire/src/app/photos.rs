@@ -257,6 +257,61 @@ pub(crate) fn paint_avatar(
     }
 }
 
+/// The picture of a sender beside the messages of a group (2026-12-10):
+/// the photo that the protocol sent, else the initials of the name in the
+/// color of that name. No protocol mark.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_person(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    protocol: ProtocolId,
+    conversation_id: &str,
+    sender: &str,
+    avatar: Option<&ChatAvatar>,
+    out: &mut Vec<Intent>,
+) {
+    prune_loads(ui.ctx());
+    let accent = avatar.map_or_else(
+        || super::theme::sender_index(sender) as u8,
+        |avatar| avatar.accent,
+    );
+    let ink = super::theme::avatar_ink(accent, ui.visuals().dark_mode);
+    ui.painter()
+        .circle_filled(rect.center(), rect.width() * 0.5, ink.fill);
+    // The texture key has a hash of the name, not the name.
+    let key = format!("{conversation_id}/sender/{:016x}", name_hash(sender));
+    let shown = avatar.and_then(|avatar| avatar_image(ui, protocol, &key, avatar));
+    if let Some(shown) = &shown {
+        paint_circle(ui, &avatar_base(protocol, &key), shown, rect);
+    } else {
+        paint_initials(ui, rect, sender, ink.text);
+    }
+    if let Some(avatar) = avatar
+        && protocol.downloads_avatar()
+        && shown.is_none()
+        && !avatar.ready()
+        && !avatar.failed
+        && !avatar.requested
+        && ui.is_rect_visible(rect)
+        && let Some(file_id) = avatar.file_id
+    {
+        out.push(Intent::LoadSenderAvatar {
+            protocol,
+            conversation_id: conversation_id.to_owned(),
+            sender: sender.to_owned(),
+            file_id,
+        });
+    }
+}
+
+/// A stable hash of a name, for a texture key with no name in it.
+fn name_hash(name: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Small protocol mark on the lower-right of a chat avatar.
 fn paint_protocol_badge(ui: &egui::Ui, avatar: egui::Rect, protocol: ProtocolId, ring: Color32) {
     let side = (avatar.width() * 0.30).clamp(11.0, 13.0);

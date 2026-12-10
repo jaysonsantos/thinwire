@@ -309,7 +309,7 @@ const DARK_PERSON: [Color32; 7] = [
 /// Palette index of a sender. The same name always gives the same index, in
 /// each chat and after a restart. The hash is FNV-1a: it spreads short names
 /// better than a sum, so fewer people of one chat share a color.
-fn sender_index(sender: &str) -> usize {
+pub(crate) fn sender_index(sender: &str) -> usize {
     let hash = sender.bytes().fold(0x811C_9DC5_u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
     });

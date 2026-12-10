@@ -450,13 +450,33 @@ impl ChatDirectory {
 #[derive(Debug, Default)]
 pub(super) struct NameBook {
     users: HashMap<i64, String>,
+    /// The small profile photo (file id) and the accent of each user, for
+    /// the picture beside the messages of a group (2026-12-10).
+    pictures: HashMap<i64, (Option<i32>, u8)>,
 }
 
 impl NameBook {
     pub(super) fn new() -> Self {
         Self {
             users: HashMap::new(),
+            pictures: HashMap::new(),
         }
+    }
+
+    /// The profile photo and the accent color of a user (`updateUser`).
+    pub(super) fn remember_picture(&mut self, user_id: i64, file_id: Option<i32>, accent: u8) {
+        self.pictures.insert(user_id, (file_id, accent));
+    }
+
+    /// The picture of a user as a chat avatar, with no download state.
+    /// `None` for a user that `updateUser` did not describe.
+    pub(super) fn picture(&self, user_id: i64) -> Option<crate::media::ChatAvatar> {
+        let (file_id, accent) = *self.pictures.get(&user_id)?;
+        Some(crate::media::ChatAvatar {
+            file_id,
+            accent,
+            ..crate::media::ChatAvatar::default()
+        })
     }
 
     pub(super) fn remember_user(&mut self, user_id: i64, first_name: &str, last_name: &str) {

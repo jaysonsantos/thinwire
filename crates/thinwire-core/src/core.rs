@@ -1171,6 +1171,14 @@ impl Core {
                 conversation_id,
                 file_id,
             } => self.state.load_avatar(protocol, &conversation_id, file_id),
+            Intent::LoadSenderAvatar {
+                protocol,
+                conversation_id,
+                sender,
+                file_id,
+            } => self
+                .state
+                .load_sender_avatar(protocol, &conversation_id, &sender, file_id),
             Intent::PlayAudio {
                 protocol,
                 conversation_id,

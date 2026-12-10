@@ -1668,6 +1668,15 @@ async fn apply_update(
                 &update.user.first_name,
                 &update.user.last_name,
             );
+            live.names.remember_picture(
+                update.user.id,
+                update
+                    .user
+                    .profile_photo
+                    .as_ref()
+                    .map(|photo| photo.small.id),
+                crate::media::ChatAvatar::accent_index(update.user.accent_color_id),
+            );
             let changes = live.presence.user(update.user.id, user_line(&update.user));
             live.publish_status(events, changes);
             if let tdlib_rs::enums::UserType::Bot(bot) = &update.user.r#type {
@@ -3052,6 +3061,22 @@ fn emit_mapped_message_as(
             mapped.id.clone(),
             media.text,
         );
+    }
+    // A group (a negative chat id) shows the picture of each sender beside
+    // the messages. The core keeps the newest one for each name.
+    if let MessageParty::User(user_id) = party
+        && message.chat_id < 0
+        && !message.is_outgoing
+        && let Some(avatar) = live.names.picture(user_id)
+    {
+        let _ = events.send(AdapterEvent::SenderAvatar {
+            protocol: ProtocolId::Telegram,
+            conversation_id: mapped.conversation_id.clone(),
+            picture: crate::adapter::SenderPicture {
+                sender: mapped.sender.clone(),
+                avatar,
+            },
+        });
     }
     if let Some(old_id) = replace_old.filter(|old_id| *old_id != mapped.id) {
         emit_message_replaced(events, old_id, mapped);

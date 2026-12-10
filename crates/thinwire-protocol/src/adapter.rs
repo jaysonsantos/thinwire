@@ -1211,6 +1211,14 @@ pub enum AdapterEvent {
         message_id: String,
         reactions: Vec<Reaction>,
     },
+    /// The picture of a person who sends in a group chat (2026-12-10). The
+    /// thread shows it beside the messages of that person. The sender is
+    /// the name that the messages of that person have.
+    SenderAvatar {
+        protocol: ProtocolId,
+        conversation_id: String,
+        picture: SenderPicture,
+    },
     /// The small picture of a chat, as image bytes: a contact or a group
     /// picture. It changes only the picture of that row.
     ChatAvatar {
@@ -1463,6 +1471,7 @@ impl AdapterEvent {
             | Self::Typing { protocol, .. }
             | Self::ChatStatus { protocol, .. }
             | Self::ChatMembers { protocol, .. }
+            | Self::SenderAvatar { protocol, .. }
             | Self::MessagesFound { protocol, .. }
             | Self::OlderHistoryLoaded { protocol, .. }
             | Self::HistoryLoaded { protocol, .. }
@@ -1547,6 +1556,7 @@ impl AdapterEvent {
             | Self::Typing { protocol, .. }
             | Self::ChatStatus { protocol, .. }
             | Self::ChatMembers { protocol, .. }
+            | Self::SenderAvatar { protocol, .. }
             | Self::MessagesFound { protocol, .. }
             | Self::HistoryLoaded { protocol, .. }
             | Self::OlderHistoryLoaded { protocol, .. } => Some(*protocol),
@@ -1695,6 +1705,24 @@ impl ChatMember {
     #[must_use]
     pub fn mention(&self) -> String {
         format!("@{}", self.handle.as_deref().unwrap_or(&self.name))
+    }
+}
+
+/// The picture of one sender of a group chat: the name on the messages of
+/// that person, and the picture. `Debug` does not show the name.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SenderPicture {
+    /// The sender name, as on [`ChatMessage::sender`].
+    pub sender: String,
+    pub avatar: crate::media::ChatAvatar,
+}
+
+impl std::fmt::Debug for SenderPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SenderPicture")
+            .field("file_id", &self.avatar.file_id)
+            .field("accent", &self.avatar.accent)
+            .finish_non_exhaustive()
     }
 }
 

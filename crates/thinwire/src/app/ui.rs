@@ -89,6 +89,11 @@ const FIELD_STROKE_MAX: f32 = 2.0;
 const BUBBLE_WIDTH: f32 = 0.78;
 /// Cap so a wide window does not make a line too long to read.
 const BUBBLE_MAX: f32 = 540.0;
+/// Side of the picture of a sender beside the messages of a group.
+const SENDER_PIC: f32 = 30.0;
+/// Width at the left of a message of another person in a group: the
+/// picture and its gap.
+const SENDER_GUTTER: f32 = SENDER_PIC + space::S;
 /// Gap between bubbles in one sender run.
 const SAME_RUN_GAP: f32 = 3.0;
 /// Font size of a message that is only emoji. It has no bubble.
@@ -3016,6 +3021,11 @@ fn thread(
             selected: selection.contains(&message.id),
             delivery: message.delivery,
             group: is_group,
+            picture: if is_group && !message.outbound {
+                snapshot.sender_avatar(message.protocol, &message.conversation_id, &message.sender)
+            } else {
+                None
+            },
             layout,
         })
         .collect();
@@ -3605,6 +3615,8 @@ struct Bubble<'a> {
     delivery: Delivery,
     /// Group chat. The AccessKit name keeps the sender on every row.
     group: bool,
+    /// The picture of the sender in a group, when the protocol sent one.
+    picture: Option<&'a thinwire_protocol::ChatAvatar>,
     layout: RowLayout,
 }
 
@@ -4087,7 +4099,14 @@ fn bubble(
     } else if let Some(ended) = previous_run_ended {
         ui.add_space(if ended { NEXT_RUN_GAP } else { SAME_RUN_GAP });
     }
-    let max_width = bubble_cap(laid_out_width(ui, "thread-width"));
+    // A message of another person in a group has the picture of the sender
+    // at its left.
+    let gutter = if message.group && !message.outbound {
+        SENDER_GUTTER
+    } else {
+        0.0
+    };
+    let max_width = bubble_cap(laid_out_width(ui, "thread-width") - gutter);
     let emoji = is_emoji_only(message);
     let align = if message.outbound {
         egui::Align::Max
@@ -4106,10 +4125,15 @@ fn bubble(
     // on it opens the menu, and a double click starts a reply. egui puts the
     // sense of this `Ui` under its widgets, so the text, the links, the
     // quote, and the media keep their own clicks.
-    let line = egui::UiBuilder::new()
+    let mut line = egui::UiBuilder::new()
         .id_salt(("message-line", message.id))
         .layout(egui::Layout::top_down(align))
         .sense(egui::Sense::CLICK);
+    if gutter > 0.0 {
+        let room = ui.available_rect_before_wrap();
+        line = line.max_rect(room.with_min_x(room.left() + gutter));
+    }
+    let mut bubble_rect = None;
     ui.scope_builder(line, |ui| {
         ui.set_min_width(ui.available_width());
         let line = ui.response();
@@ -4283,6 +4307,7 @@ fn bubble(
                 }
             })
             .response;
+        bubble_rect = Some(frame.rect);
         if message.photo.is_some() {
             ui.ctx().data_mut(|data| {
                 data.insert_temp(
@@ -4371,6 +4396,27 @@ fn bubble(
             );
         }
     });
+    // The picture sits at the bottom of the last message of a run, as the
+    // tail of the bubble does.
+    if gutter > 0.0
+        && message.layout.run_end
+        && let Some(rect) = bubble_rect
+    {
+        let left = rect.left() - gutter;
+        let pic = egui::Rect::from_min_size(
+            egui::pos2(left, rect.bottom() - SENDER_PIC),
+            egui::vec2(SENDER_PIC, SENDER_PIC),
+        );
+        super::photos::paint_person(
+            ui,
+            pic,
+            message.protocol,
+            message.conversation_id,
+            message.sender,
+            message.picture,
+            out,
+        );
+    }
 }
 
 /// How long a bubble glows after a click on a reply quote scrolls to it.
