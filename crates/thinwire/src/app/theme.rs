@@ -485,6 +485,14 @@ pub(crate) mod space {
     pub(crate) const XL: f32 = 24.0;
 }
 
+/// A box over the window (a question, a picker, the update prompt): the
+/// popup frame of egui, with the padding of a card. The popup frame alone
+/// has the small margin of a menu, so the text touched the edge.
+pub(crate) fn dialog(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
+    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(space::XL);
+    egui::Modal::new(id).frame(frame)
+}
+
 /// Max width of the login and first-run card.
 pub(crate) const LOGIN_CARD_WIDTH: f32 = 400.0;
 
@@ -789,7 +797,7 @@ fn style(palette: &Palette, theme: Theme) -> egui::Style {
     spacing.item_spacing = Vec2::new(space::S, 6.0);
     spacing.button_padding = Vec2::new(space::M + 2.0, 7.0);
     spacing.interact_size.y = MIN_TARGET;
-    spacing.window_margin = Margin::same(space::M as i8);
+    spacing.window_margin = Margin::same(space::XL as i8);
     spacing.menu_margin = Margin::same(space::S as i8);
     style
 }

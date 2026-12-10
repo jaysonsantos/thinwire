@@ -440,7 +440,7 @@ pub(crate) fn delete_dialog(ctx: &egui::Context, out: &mut Vec<Intent>) {
         return;
     };
     let mut answer = None;
-    let modal = egui::Modal::new(ask_id().with("modal")).show(ctx, |ui| {
+    let modal = super::theme::dialog(ctx, ask_id().with("modal")).show(ctx, |ui| {
         ui.set_width(300.0);
         ui.label(RichText::new("Delete this message?").strong());
         ui.add_space(space::S);

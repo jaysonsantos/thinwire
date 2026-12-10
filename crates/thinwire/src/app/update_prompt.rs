@@ -23,13 +23,15 @@ pub(crate) fn up_to_date_text(build: &str) -> String {
 /// A manual check runs. Hide keeps it running: only a newer build shows.
 fn checking(ui: &mut egui::Ui, updates: &Updates) {
     let mut hide = false;
-    let modal =
-        egui::Modal::new(egui::Id::unique("thinwire-update-checking")).show(ui.ctx(), |ui| {
+    let modal = super::theme::dialog(ui.ctx(), egui::Id::unique("thinwire-update-checking")).show(
+        ui.ctx(),
+        |ui| {
             ui.set_width(360.0);
             ui.label("Checking for updates…");
             ui.add_space(space::M);
             hide = ui.button("Hide").clicked();
-        });
+        },
+    );
     if hide || modal.should_close() {
         updates.act(Action::Dismiss);
     }
@@ -37,13 +39,15 @@ fn checking(ui: &mut egui::Ui, updates: &Updates) {
 
 fn up_to_date(ui: &mut egui::Ui, updates: &Updates, build: &str) {
     let mut close = false;
-    let modal =
-        egui::Modal::new(egui::Id::unique("thinwire-update-current")).show(ui.ctx(), |ui| {
+    let modal = super::theme::dialog(ui.ctx(), egui::Id::unique("thinwire-update-current")).show(
+        ui.ctx(),
+        |ui| {
             ui.set_width(360.0);
             ui.label(up_to_date_text(build));
             ui.add_space(space::M);
             close = ui.button("OK").clicked();
-        });
+        },
+    );
     if close || modal.should_close() {
         updates.act(Action::Dismiss);
     }
@@ -53,8 +57,9 @@ fn up_to_date(ui: &mut egui::Ui, updates: &Updates, build: &str) {
 /// app does not download it.
 fn available(ui: &mut egui::Ui, updates: &Updates, version: &str, notes: &str) {
     let mut action = None;
-    let modal =
-        egui::Modal::new(egui::Id::unique("thinwire-update-available")).show(ui.ctx(), |ui| {
+    let modal = super::theme::dialog(ui.ctx(), egui::Id::unique("thinwire-update-available")).show(
+        ui.ctx(),
+        |ui| {
             ui.set_width(360.0);
             ui.label(RichText::new(version).strong());
             ui.add_space(space::S);
@@ -69,7 +74,8 @@ fn available(ui: &mut egui::Ui, updates: &Updates, version: &str, notes: &str) {
                     action = Some(Action::Later);
                 }
             });
-        });
+        },
+    );
     if action.is_none() && modal.should_close() {
         action = Some(Action::Later);
     }
@@ -79,29 +85,35 @@ fn available(ui: &mut egui::Ui, updates: &Updates, version: &str, notes: &str) {
 }
 
 fn installing(ui: &mut egui::Ui) {
-    egui::Modal::new(egui::Id::unique("thinwire-update-installing")).show(ui.ctx(), |ui| {
-        ui.set_width(360.0);
-        ui.label("Installing the update. Thinwire will reopen.");
-    });
+    super::theme::dialog(ui.ctx(), egui::Id::unique("thinwire-update-installing")).show(
+        ui.ctx(),
+        |ui| {
+            ui.set_width(360.0);
+            ui.label("Installing the update. Thinwire will reopen.");
+        },
+    );
 }
 
 fn offer_modal(ui: &mut egui::Ui, updates: &Updates, version: &str, notes: &str) {
     let mut action = None;
-    let modal = egui::Modal::new(egui::Id::unique("thinwire-update-offer")).show(ui.ctx(), |ui| {
-        ui.set_width(360.0);
-        ui.label(RichText::new(version).strong());
-        ui.add_space(space::S);
-        ui.label(notes);
-        ui.add_space(space::M);
-        ui.horizontal(|ui| {
-            if ui.button("Install").clicked() {
-                action = Some(Action::Install);
-            }
-            if ui.button("Later").clicked() {
-                action = Some(Action::Later);
-            }
-        });
-    });
+    let modal = super::theme::dialog(ui.ctx(), egui::Id::unique("thinwire-update-offer")).show(
+        ui.ctx(),
+        |ui| {
+            ui.set_width(360.0);
+            ui.label(RichText::new(version).strong());
+            ui.add_space(space::S);
+            ui.label(notes);
+            ui.add_space(space::M);
+            ui.horizontal(|ui| {
+                if ui.button("Install").clicked() {
+                    action = Some(Action::Install);
+                }
+                if ui.button("Later").clicked() {
+                    action = Some(Action::Later);
+                }
+            });
+        },
+    );
     if action.is_none() && modal.should_close() {
         action = Some(Action::Later);
     }
@@ -112,19 +124,22 @@ fn offer_modal(ui: &mut egui::Ui, updates: &Updates, version: &str, notes: &str)
 
 fn failed(ui: &mut egui::Ui, updates: &Updates, error: PlainError) {
     let mut action = None;
-    let modal = egui::Modal::new(egui::Id::unique("thinwire-update-failed")).show(ui.ctx(), |ui| {
-        ui.set_width(360.0);
-        ui.label(error.text);
-        ui.add_space(space::M);
-        let label = if error.retry { "Try again" } else { "Dismiss" };
-        if ui.button(label).clicked() {
-            action = Some(if error.retry {
-                Action::Retry
-            } else {
-                Action::Dismiss
-            });
-        }
-    });
+    let modal = super::theme::dialog(ui.ctx(), egui::Id::unique("thinwire-update-failed")).show(
+        ui.ctx(),
+        |ui| {
+            ui.set_width(360.0);
+            ui.label(error.text);
+            ui.add_space(space::M);
+            let label = if error.retry { "Try again" } else { "Dismiss" };
+            if ui.button(label).clicked() {
+                action = Some(if error.retry {
+                    Action::Retry
+                } else {
+                    Action::Dismiss
+                });
+            }
+        },
+    );
     if action.is_none() && modal.should_close() {
         action = Some(Action::Dismiss);
     }

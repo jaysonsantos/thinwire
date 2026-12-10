@@ -266,7 +266,7 @@ pub(crate) fn dialog(ctx: &egui::Context, snapshot: &View<'_>, out: &mut Vec<Int
         seen.len()
     };
     let mut query_changed = false;
-    let modal = egui::Modal::new(state_id().with("modal")).show(ctx, |ui| {
+    let modal = super::theme::dialog(ctx, state_id().with("modal")).show(ctx, |ui| {
         ui.set_width(WIDTH);
         let palette = theme::palette(ui);
         let field = ui.add(

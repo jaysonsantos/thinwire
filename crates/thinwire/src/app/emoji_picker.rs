@@ -154,7 +154,7 @@ pub(crate) fn dialog(ctx: &egui::Context, snapshot: &View<'_>, out: &mut Vec<Int
     };
     let mut picked = None;
     let mut cancel = false;
-    let modal = egui::Modal::new(open_id().with("modal")).show(ctx, |ui| {
+    let modal = super::theme::dialog(ctx, open_id().with("modal")).show(ctx, |ui| {
         let palette = theme::palette(ui);
         ui.set_width(CELL * COLUMNS as f32 + ui.spacing().scroll.bar_width + space::S);
         ui.label(RichText::new("React with an emoji").strong());

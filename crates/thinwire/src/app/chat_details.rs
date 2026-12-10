@@ -82,7 +82,7 @@ pub(crate) fn dialog(ctx: &egui::Context, snapshot: &View<'_>, out: &mut Vec<Int
     };
     let mute = snapshot.chat_mute(conversation.protocol, &conversation.id);
     let mut done = false;
-    let modal = egui::Modal::new(open_id().with("modal")).show(ctx, |ui| {
+    let modal = super::theme::dialog(ctx, open_id().with("modal")).show(ctx, |ui| {
         let palette = theme::palette(ui);
         ui.set_width(WIDTH);
         ui.vertical_centered(|ui| {

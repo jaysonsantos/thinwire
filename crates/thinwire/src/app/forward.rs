@@ -103,7 +103,7 @@ pub(crate) fn picker(ctx: &egui::Context, snapshot: &View<'_>, out: &mut Vec<Int
         return;
     };
     let mut cancel = false;
-    let modal = egui::Modal::new(picker_id()).show(ctx, |ui| {
+    let modal = super::theme::dialog(ctx, picker_id()).show(ctx, |ui| {
         ui.set_width(PICKER_WIDTH);
         ui.label(RichText::new(picker_title(picker.count)).strong());
         ui.add_space(space::S);
