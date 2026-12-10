@@ -1,5 +1,6 @@
 //! The control endpoint in the window (ADR 0016): answer the requests of
-//! the command line and the MCP server.
+//! the command line and the MCP server. A window request goes to
+//! [`super::ui_control`] (ADR 0017).
 //!
 //! The listener thread of [`thinwire_core::control`] only queues a request
 //! and wakes this thread. The answer of a read request comes from the core
@@ -22,8 +23,9 @@ use thinwire_core::control::{self, Command, ErrorCode, Replier, Reply};
 
 use super::startup;
 
-/// How long a picture request waits for a frame of the window.
-const FRAME_LIMIT: Duration = Duration::from_secs(3);
+/// How long a picture request or a window request waits for a frame of
+/// the window.
+pub(super) const FRAME_LIMIT: Duration = Duration::from_secs(3);
 
 /// The text for a picture request that got no frame.
 const NO_FRAME: &str =
@@ -31,12 +33,12 @@ const NO_FRAME: &str =
 
 /// The replier of one picture request. The frame callback or the time
 /// limit takes it, whichever comes first.
-type Slot = Arc<Mutex<Option<Replier>>>;
+pub(super) type Slot = Arc<Mutex<Option<Replier>>>;
 
 /// The picture requests that wait for a frame, each with its time limit.
 static WAITING: Mutex<Vec<(Instant, Slot)>> = Mutex::new(Vec::new());
 
-fn take(slot: &Slot) -> Option<Replier> {
+pub(super) fn take(slot: &Slot) -> Option<Replier> {
     slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
@@ -74,6 +76,10 @@ pub(crate) fn serve(core: &Core, ctx: &egui::Context, closing: bool) {
         let view = core.view();
         if pending.command == Command::Screenshot && view.local_control() {
             screenshot(ctx, pending.replier);
+        } else if pending.command.is_window() && view.local_control_ui() {
+            let slot = wait_for_frame(pending.replier);
+            super::ui_control::queue(ctx, pending.command, slot);
+            ctx.request_repaint_after(FRAME_LIMIT);
         } else {
             pending
                 .replier
@@ -82,15 +88,22 @@ pub(crate) fn serve(core: &Core, ctx: &egui::Context, closing: bool) {
     }
 }
 
-/// Ask egui for the pixels of the next frame. With no frame in
-/// [`FRAME_LIMIT`], [`expire`] answers the request.
-fn screenshot(ctx: &egui::Context, replier: Replier) {
-    let pixels_per_point = ctx.pixels_per_point();
+/// The slot of a request that waits for a frame. With no answer in
+/// [`FRAME_LIMIT`], [`expire`] answers it.
+fn wait_for_frame(replier: Replier) -> Slot {
     let slot: Slot = Arc::new(Mutex::new(Some(replier)));
     WAITING
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push((Instant::now() + FRAME_LIMIT, Arc::clone(&slot)));
+    slot
+}
+
+/// Ask egui for the pixels of the next frame. With no frame in
+/// [`FRAME_LIMIT`], [`expire`] answers the request.
+fn screenshot(ctx: &egui::Context, replier: Replier) {
+    let pixels_per_point = ctx.pixels_per_point();
+    let slot = wait_for_frame(replier);
     let callback = egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
         let Some(replier) = take(&slot) else {
             return;

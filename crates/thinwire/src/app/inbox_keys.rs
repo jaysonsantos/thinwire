@@ -191,6 +191,7 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
             Intent::SetSendTyping(on) => state.settings.set_send_typing(on),
             Intent::SetUnreadBadge(on) => state.settings.set_unread_badge(on),
             Intent::SetLocalControl(on) => state.settings.set_local_control(on),
+            Intent::SetLocalControlUi(on) => state.settings.set_local_control_ui(on),
             Intent::SetPersonColors(on) => state.settings.set_person_colors(on),
             Intent::SetMediaDownload(value) => state.settings.set_media_download(value),
             Intent::UseEmoji(emoji) => state.settings.use_emoji(&emoji),
@@ -1422,6 +1423,85 @@ fn a_right_click_opens_the_message_menu_and_delete_asks() {
         harness.query_by_label("Also delete for everyone").is_none(),
         "the question closed"
     );
+}
+
+/// ADR 0017: a window request of the CLI or the MCP server acts on the
+/// real thread UI: the tree names the compose field, typed text goes into
+/// it, and a secondary click on a bubble opens the message menu.
+#[test]
+fn window_requests_type_into_the_compose_field_and_open_the_message_menu() {
+    use thinwire_core::control::{Command, Replier, Reply, Target};
+
+    fn ask(harness: &mut Harness<'static, InboxUi>, command: Command) -> Reply {
+        let (replier, reply) = Replier::channel();
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(replier)));
+        super::ui_control::queue(&harness.ctx, command, slot);
+        for _ in 0..10 {
+            harness.step();
+            if let Ok(reply) = reply.try_recv() {
+                return reply;
+            }
+        }
+        panic!("no reply");
+    }
+    fn named(name: &str) -> Target {
+        Target {
+            name: Some(name.into()),
+            ..Target::default()
+        }
+    }
+
+    let mut state = InboxUi::ready();
+    let mut own = chat_message("telegram:1:9", "My own line", 1_790_300_000);
+    own.outbound = true;
+    own.sender = "you".into();
+    state
+        .snapshot
+        .apply(AdapterEvent::MessageReceived { message: own });
+    let mut harness = harness(state);
+    harness.run();
+
+    let Reply::UiTree { widgets } = ask(&mut harness, Command::UiTree) else {
+        panic!("not a tree");
+    };
+    assert!(
+        widgets
+            .iter()
+            .any(|w| w.name == "Message" && w.actions.contains(&"set_value".to_owned())),
+        "the compose field is in the tree"
+    );
+    assert!(matches!(
+        ask(
+            &mut harness,
+            Command::UiType {
+                text: "typed by a program".into(),
+                target: named("Message"),
+            }
+        ),
+        Reply::Done
+    ));
+    harness.run();
+    let Reply::UiTree { widgets } = ask(&mut harness, Command::UiTree) else {
+        panic!("not a tree");
+    };
+    assert!(
+        widgets
+            .iter()
+            .any(|w| w.name == "Message" && w.value.as_deref() == Some("typed by a program")),
+        "the text is in the compose field"
+    );
+    assert!(matches!(
+        ask(
+            &mut harness,
+            Command::UiClick {
+                target: named("My own line (sent)"),
+                button: Some("secondary".into()),
+            }
+        ),
+        Reply::Done
+    ));
+    harness.run();
+    harness.get_by_label("Copy text");
 }
 
 /// #515: "More reactions" in the message menu opens the emoji picker. The

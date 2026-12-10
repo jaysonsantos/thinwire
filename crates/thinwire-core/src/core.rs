@@ -1112,6 +1112,7 @@ impl Core {
             }
             Intent::SetUnreadBadge(on) => self.settings.set_unread_badge(on),
             Intent::SetLocalControl(on) => self.settings.set_local_control(on),
+            Intent::SetLocalControlUi(on) => self.settings.set_local_control_ui(on),
             Intent::SetPersonColors(on) => self.settings.set_person_colors(on),
             Intent::SetMediaDownload(value) => {
                 self.settings.set_media_download(value);

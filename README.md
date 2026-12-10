@@ -318,14 +318,18 @@ thinwire chats --limit 20                     # the chats, newest first
 thinwire chats --json                         # the same reply as one JSON line
 thinwire messages --account telegram --chat <id>
 thinwire screenshot window.png                # a PNG of the window
+thinwire ui tree                              # the widgets of the window (needs the second switch)
+thinwire ui type "hello" --into Message       # type into the compose field
+thinwire ui key Enter                         # press a key
 thinwire mcp                                  # an MCP server on stdin and stdout
 ```
 
-- The commands read. No command sends a message, opens a chat, or marks a chat as read.
+- The commands other than `thinwire ui` read. They send no message, open no chat, and mark no chat as read.
+- The `thinwire ui` commands use the window as you do (ADR `0017-window-control`): `tree`, `click`, `type`, `key`, and `scroll`. They need a second switch: Settings > Local control > "Let the CLI and MCP use the window". It is off by default. With it on, each program that runs as you can open chats, mark them as read, and send messages as you.
 - `thinwire messages` shows the messages that the app has loaded. For a chat that is not loaded, open the chat in the window first.
 - `thinwire screenshot` gives a tool a picture of the window with no accessibility permission of the OS. The picture has everything in the window, also a pairing QR code. The window must be on the screen: a minimized window can give no picture, and the command then says so.
 - With the switch on, each program that runs as you on this computer can read your chats through these commands. The endpoint is a local socket of your user. It has no network port.
-- An MCP client starts the server with the command `thinwire` and the argument `mcp`. The tools are `thinwire_status`, `thinwire_chats`, `thinwire_messages`, and `thinwire_screenshot`.
+- An MCP client starts the server with the command `thinwire` and the argument `mcp`. The tools are `thinwire_status`, `thinwire_chats`, `thinwire_messages`, `thinwire_screenshot`, and the window tools `thinwire_ui_tree`, `thinwire_ui_click`, `thinwire_ui_type`, `thinwire_ui_key`, and `thinwire_ui_scroll`.
 
 ## Design rules
 

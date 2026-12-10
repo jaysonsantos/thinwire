@@ -527,10 +527,25 @@ fn local_control(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) 
     {
         out.push(Intent::SetLocalControl(on));
     }
+    // The second switch (ADR 0017): a program can then act as the user.
+    let mut window = snapshot.local_control_ui_switch();
+    if ui
+        .add_enabled(
+            snapshot.local_control(),
+            egui::Checkbox::new(&mut window, "Let the CLI and MCP use the window"),
+        )
+        .on_hover_text(LOCAL_CONTROL_UI_HINT)
+        .changed()
+    {
+        out.push(Intent::SetLocalControlUi(window));
+    }
 }
 
 /// What the switch of [`local_control`] permits.
 const LOCAL_CONTROL_HINT: &str = "Programs that run as you on this computer can then read your chats and take a picture of this window, with the thinwire command line or its MCP server. They cannot send a message.";
+
+/// What the window switch of [`local_control`] permits.
+const LOCAL_CONTROL_UI_HINT: &str = "Programs that run as you on this computer can then click, type, and press keys in this window. They can open chats, mark them as read, and send messages as you.";
 
 /// About Thinwire and Check for Updates. On Linux and Windows this is the
 /// only place for them. On macOS the menu bar has them too.

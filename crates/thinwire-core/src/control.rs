@@ -1,6 +1,7 @@
 //! The control endpoint: other programs of this user ask the running
 //! thinwire for its chats, its messages, and a picture of its window
-//! (ADR 0016).
+//! (ADR 0016). With a second switch, they also use the window: they read
+//! its widgets, click, type, press keys, and scroll (ADR 0017).
 //!
 //! Only one process can own the sessions ([`crate::instance`]). So the
 //! command line and the MCP server do not link the protocols: they ask the
@@ -16,11 +17,17 @@
 //! version gets [`ErrorCode::Version`], because the installed app and a
 //! newer command line can talk to each other.
 //!
-//! A request reads. No request changes the state of the core: an answer
-//! comes from a [`View`], which cannot change it. So a request opens no
-//! chat, marks nothing as read, and sends no message. The endpoint is off
-//! until the user turns it on (`local_control` in `settings.toml`), and no
-//! request can turn it on.
+//! A read request does not change the state of the core: its answer
+//! comes from a [`View`], which cannot change it. So a read request opens
+//! no chat, marks nothing as read, and sends no message. The endpoint is
+//! off until the user turns it on (`local_control` in `settings.toml`),
+//! and no request can turn it on.
+//!
+//! A window request ([`Command::is_window`]) acts as the user at the
+//! window: a click can open a chat, and Enter can send a message. The
+//! frontend answers it. It needs a second switch (`local_control_ui`),
+//! also off until the user turns it on. Its answer for a frontend with
+//! no window is [`ErrorCode::Unsupported`].
 //!
 //! The lines carry message text. `Debug` of a request or a reply shows no
 //! user data, and no log line has a body.
@@ -44,6 +51,8 @@ pub const CONTROL_FILE_NAME: &str = "instance.control";
 
 /// The version of the request and reply lines. Raise it for a change that
 /// an older peer cannot read. A new optional field needs no new version.
+/// A new command needs none too: an older app answers it with
+/// [`ErrorCode::BadRequest`], and an older client never sends it.
 pub const CONTROL_VERSION: u32 = 1;
 
 /// The longest request line, in bytes.
@@ -93,6 +102,65 @@ pub enum Command {
     },
     /// A picture of the window, as it is now.
     Screenshot,
+    /// The widgets of the window, from its accessibility tree.
+    UiTree,
+    /// Click a widget.
+    UiClick {
+        #[serde(flatten)]
+        target: Target,
+        /// "primary" (the default), "secondary" (the context menu), or
+        /// "double".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+    },
+    /// Type text. With a target, the widget gets the focus first.
+    UiType {
+        text: String,
+        #[serde(flatten)]
+        target: Target,
+    },
+    /// Press and release one key, for example "Enter" or "Escape", with
+    /// modifiers ("ctrl", "shift", "alt", "command").
+    UiKey {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<String>,
+    },
+    /// Scroll with the mouse wheel over a widget, or over the middle of
+    /// the window. A positive `dy` moves the content down: it shows the
+    /// older part of a thread.
+    UiScroll {
+        #[serde(flatten)]
+        target: Target,
+        /// Points.
+        #[serde(default)]
+        dx: i32,
+        /// Points.
+        #[serde(default)]
+        dy: i32,
+    },
+}
+
+/// The widget of a window request. A widget [`id`](WidgetInfo::id) wins.
+/// Else the name finds the widgets with exactly that name, and `index`
+/// picks one of them (0, the first, when absent). With neither, the
+/// request has no target.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Target {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
+}
+
+impl Target {
+    /// `true` when the request names no widget.
+    #[must_use]
+    pub const fn is_none(&self) -> bool {
+        self.id.is_none() && self.name.is_none()
+    }
 }
 
 impl Command {
@@ -104,7 +172,26 @@ impl Command {
             Self::Chats { .. } => "chats",
             Self::Messages { .. } => "messages",
             Self::Screenshot => "screenshot",
+            Self::UiTree => "ui_tree",
+            Self::UiClick { .. } => "ui_click",
+            Self::UiType { .. } => "ui_type",
+            Self::UiKey { .. } => "ui_key",
+            Self::UiScroll { .. } => "ui_scroll",
         }
+    }
+
+    /// `true` for a request that uses the window (ADR 0017). The frontend
+    /// answers it, and it needs the second switch.
+    #[must_use]
+    pub const fn is_window(&self) -> bool {
+        matches!(
+            self,
+            Self::UiTree
+                | Self::UiClick { .. }
+                | Self::UiType { .. }
+                | Self::UiKey { .. }
+                | Self::UiScroll { .. }
+        )
     }
 }
 
@@ -143,6 +230,8 @@ pub enum ErrorCode {
     Timeout,
     /// This frontend cannot do it.
     Unsupported,
+    /// The window switch is off: Settings > Local control.
+    WindowOff,
 }
 
 /// One account of the sidebar.
@@ -196,6 +285,29 @@ pub struct MessageInfo {
     pub media: Option<String>,
 }
 
+/// One widget of the window. The place is in points of the UI, from the
+/// top left corner of the window.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct WidgetInfo {
+    /// The id for [`Target::id`]. It is valid while the widget shows.
+    pub id: u64,
+    /// The AccessKit role: "Button", "TextInput", "Label", and so on.
+    pub role: String,
+    /// The name that a screen reader reads. Empty with no name.
+    pub name: String,
+    /// The text of a text field, or the value of a control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub focused: bool,
+    pub disabled: bool,
+    /// What the widget takes: "click", "focus", "set_value".
+    pub actions: Vec<String>,
+}
+
 /// One reply line.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "snake_case")]
@@ -226,6 +338,13 @@ pub enum Reply {
         /// The PNG file, in standard base64.
         png_base64: String,
     },
+    /// The widgets of the window that have a name or take an action.
+    UiTree {
+        widgets: Vec<WidgetInfo>,
+    },
+    /// The window took the input. The window draws the result in the next
+    /// frame: a [`Command::UiTree`] or a picture after this shows it.
+    Done,
     Error {
         code: ErrorCode,
         message: String,
@@ -240,6 +359,15 @@ impl Reply {
             code,
             message: message.into(),
         }
+    }
+
+    /// The reply while the window switch is off.
+    #[must_use]
+    pub fn window_off() -> Self {
+        Self::error(
+            ErrorCode::WindowOff,
+            "Window control is off. Turn it on in thinwire: Settings > Local control > Let the CLI and MCP use the window.",
+        )
     }
 
     /// The reply while the endpoint is off.
@@ -273,6 +401,11 @@ impl std::fmt::Debug for Reply {
                 .field("width", width)
                 .field("height", height)
                 .finish_non_exhaustive(),
+            Self::UiTree { widgets } => f
+                .debug_struct("UiTree")
+                .field("widgets", &widgets.len())
+                .finish(),
+            Self::Done => f.write_str("Done"),
             // The message of an error is fixed text of this module or of
             // the frontend. It has no user data.
             Self::Error { code, .. } => f
@@ -303,6 +436,14 @@ pub fn answer(view: &View<'_>, command: &Command) -> Reply {
             limit,
         } => messages(view, account, chat, *limit),
         Command::Screenshot => Reply::error(ErrorCode::Unsupported, "This frontend has no window."),
+        _ if !view.local_control_ui() => Reply::window_off(),
+        Command::UiTree
+        | Command::UiClick { .. }
+        | Command::UiType { .. }
+        | Command::UiKey { .. }
+        | Command::UiScroll { .. } => {
+            Reply::error(ErrorCode::Unsupported, "This frontend has no window.")
+        }
     }
 }
 
@@ -765,10 +906,101 @@ mod tests {
                 limit: None,
             },
             Command::Screenshot,
+            Command::UiTree,
+            Command::UiKey {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+            },
         ] {
             let reply = answer(&core.view(), &command);
             assert_eq!(code_of(&reply), Some(ErrorCode::Off), "{command:?}");
         }
+    }
+
+    /// ADR 0017: a window request needs both switches. The window switch
+    /// alone does nothing, and the core has no window to act on.
+    #[test]
+    fn a_window_request_needs_the_second_switch() {
+        let runtime = runtime();
+        let mut core = Scenario::LongChat.build(runtime.handle());
+        let click = Command::UiClick {
+            target: Target {
+                name: Some("Send".into()),
+                ..Target::default()
+            },
+            button: None,
+        };
+        assert!(click.is_window() && !Command::Screenshot.is_window());
+        core.dispatch(Intent::SetLocalControlUi(true));
+        assert_eq!(
+            code_of(&answer(&core.view(), &click)),
+            Some(ErrorCode::Off),
+            "the window switch alone opens nothing"
+        );
+        core.dispatch(Intent::SetLocalControl(true));
+        core.dispatch(Intent::SetLocalControlUi(false));
+        assert_eq!(
+            code_of(&answer(&core.view(), &click)),
+            Some(ErrorCode::WindowOff)
+        );
+        assert!(
+            matches!(answer(&core.view(), &Command::Status), Reply::Status { .. }),
+            "reads still work"
+        );
+        core.dispatch(Intent::SetLocalControlUi(true));
+        assert_eq!(
+            code_of(&answer(&core.view(), &click)),
+            Some(ErrorCode::Unsupported),
+            "the window answers it, not the core"
+        );
+    }
+
+    #[test]
+    fn a_window_request_line_parses_and_its_debug_has_no_text() {
+        let line = br#"{"version":1,"command":"ui_type","text":"secret words","name":"Message","index":1}"#;
+        let command = parse_request(line).expect("parsed");
+        assert_eq!(
+            command,
+            Command::UiType {
+                text: "secret words".into(),
+                target: Target {
+                    id: None,
+                    name: Some("Message".into()),
+                    index: Some(1),
+                },
+            }
+        );
+        let shown = format!("{command:?}");
+        assert!(
+            !shown.contains("secret") && !shown.contains("Message"),
+            "{shown}"
+        );
+        let scroll =
+            parse_request(br#"{"version":1,"command":"ui_scroll","dy":-300}"#).expect("parsed");
+        assert_eq!(
+            scroll,
+            Command::UiScroll {
+                target: Target::default(),
+                dx: 0,
+                dy: -300,
+            }
+        );
+        let tree = Reply::UiTree {
+            widgets: vec![WidgetInfo {
+                id: 7,
+                role: "Button".into(),
+                name: "Ada Park".into(),
+                value: None,
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                focused: false,
+                disabled: false,
+                actions: vec!["click".into()],
+            }],
+        };
+        assert!(!format!("{tree:?}").contains("Ada"));
     }
 
     #[test]

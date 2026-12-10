@@ -37,6 +37,7 @@ mod theme_mode;
 mod thread_layout;
 mod typing;
 mod ui;
+mod ui_control;
 #[cfg(all(test, feature = "ui-snapshots"))]
 mod ui_snapshots;
 #[cfg(test)]

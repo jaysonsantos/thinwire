@@ -36,7 +36,7 @@ egui 0.37 has `egui_inspection` and `egui_mcp`. They give a tool the widget tree
 
 ## Not decided
 
-- A request that sends a message, and a request that clicks or types in the window. Each is automation of a personal account, and that changes the ToS risk of WhatsApp, Signal, and Telegram. The owner decides. The request list is additive, so a later request needs no new endpoint.
+- A request that sends a message, and a request that clicks or types in the window. (The owner decided the window requests on 2026-12-10: ADR [0017](0017-window-control.md).) Each is automation of a personal account, and that changes the ToS risk of WhatsApp, Signal, and Telegram. The owner decides. The request list is additive, so a later request needs no new endpoint.
 - `thinwire --headless`: the core and the endpoint with no window. It must give the instance lock to a window that starts later.
 
 ## Consequences

@@ -127,6 +127,20 @@ impl View<'_> {
         self.settings.local_control()
     }
 
+    /// Settings switch, stored: programs can use the window (ADR 0017).
+    /// It shows in Settings also while the endpoint is off.
+    #[must_use]
+    pub fn local_control_ui_switch(&self) -> bool {
+        self.settings.local_control_ui()
+    }
+
+    /// Window requests are allowed: the endpoint and the window switch
+    /// are both on (ADR 0017).
+    #[must_use]
+    pub fn local_control_ui(&self) -> bool {
+        self.settings.local_control() && self.settings.local_control_ui()
+    }
+
     /// The count for the Dock or the launcher (#513):
     /// [`Self::unread_total`], or 0 when the switch is off. 0 shows no
     /// badge.

@@ -111,6 +111,10 @@ pub struct Settings {
     unread_badge: bool,
     /// Programs of this user can read chats and the window (ADR 0016).
     local_control: bool,
+    /// Programs of this user can also use the window: click, type, and
+    /// press keys (ADR 0017). Default off. It acts only with
+    /// `local_control` on.
+    local_control_ui: bool,
     /// Each other person of a chat has a bubble color (#581). Default off:
     /// one color for the user and one for the other people.
     person_colors: bool,
@@ -175,6 +179,7 @@ const SEND_TYPING_KEY: &str = "send_typing";
 /// Settings key of the unread count on the Dock or the launcher.
 const UNREAD_BADGE_KEY: &str = "unread_badge";
 const LOCAL_CONTROL_KEY: &str = "local_control";
+const LOCAL_CONTROL_UI_KEY: &str = "local_control_ui";
 
 /// Settings key of the bubble color for each person.
 const PERSON_COLORS_KEY: &str = "person_colors";
@@ -226,6 +231,7 @@ impl Settings {
             send_typing: read_bool(&path, SEND_TYPING_KEY).unwrap_or(true),
             unread_badge: read_bool(&path, UNREAD_BADGE_KEY).unwrap_or(true),
             local_control: read_bool(&path, LOCAL_CONTROL_KEY).unwrap_or(false),
+            local_control_ui: read_bool(&path, LOCAL_CONTROL_UI_KEY).unwrap_or(false),
             person_colors: read_bool(&path, PERSON_COLORS_KEY).unwrap_or(false),
             media_download: read_word(&path, MEDIA_DOWNLOAD_KEY)
                 .and_then(|word| crate::MediaDownload::parse(&word))
@@ -260,6 +266,7 @@ impl Settings {
             send_typing: true,
             unread_badge: true,
             local_control: false,
+            local_control_ui: false,
             person_colors: false,
             media_download: crate::MediaDownload::default(),
             path: PathBuf::new(),
@@ -471,6 +478,21 @@ impl Settings {
         }
     }
 
+    /// Programs of this user can use the window (ADR 0017). This is the
+    /// stored switch: it acts only with [`Self::local_control`] on.
+    #[must_use]
+    pub const fn local_control_ui(&self) -> bool {
+        self.local_control_ui
+    }
+
+    /// Turn window control on or off. Disk persist is queued.
+    pub fn set_local_control_ui(&mut self, on: bool) {
+        if self.local_control_ui != on {
+            self.local_control_ui = on;
+            self.persist_pending = true;
+        }
+    }
+
     /// Each other person of a chat has a bubble color.
     #[must_use]
     pub const fn person_colors(&self) -> bool {
@@ -609,6 +631,9 @@ impl Settings {
         }
         if self.local_control {
             text.push_str(&format!("{LOCAL_CONTROL_KEY} = true\n"));
+        }
+        if self.local_control_ui {
+            text.push_str(&format!("{LOCAL_CONTROL_UI_KEY} = true\n"));
         }
         if self.person_colors {
             text.push_str(&format!("{PERSON_COLORS_KEY} = true\n"));
@@ -1121,6 +1146,24 @@ mod tests {
         );
         assert!(!Settings::load_from(path).person_colors());
         assert!(!Settings::in_memory().person_colors());
+    }
+
+    #[test]
+    fn window_control_persists_and_defaults_off() {
+        let path = temp_settings_path();
+        let mut settings = Settings::load_from(path.clone());
+        assert!(!settings.local_control_ui());
+        assert!(!Settings::in_memory().local_control_ui());
+        settings.set_local_control_ui(true);
+        settings.persist_now().expect("save");
+        assert!(Settings::load_from(path.clone()).local_control_ui());
+        settings.set_local_control_ui(false);
+        settings.persist_now().expect("save");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(
+            !text.contains(LOCAL_CONTROL_UI_KEY),
+            "the default writes no key"
+        );
     }
 
     #[test]

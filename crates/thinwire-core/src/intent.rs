@@ -154,6 +154,9 @@ pub enum Intent {
     /// (ADR 0016). Only the user sends it: no request of that endpoint
     /// does. Disk I/O runs off the caller thread.
     SetLocalControl(bool),
+    /// Settings switch: programs of this user can use the window: click,
+    /// type, and press keys (ADR 0017).
+    SetLocalControlUi(bool),
     /// Settings: one bubble color for each other person of a chat (#581),
     /// or one color for all of them. Disk I/O runs off the caller thread.
     SetPersonColors(bool),
