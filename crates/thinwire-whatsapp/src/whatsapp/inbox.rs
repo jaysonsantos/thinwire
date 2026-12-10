@@ -1940,6 +1940,12 @@ impl Inbox {
             .unwrap_or_else(|| self.fallback_label(jid))
     }
 
+    /// The other JID of a one-to-one chat, for a picture lookup that the
+    /// first JID did not answer.
+    pub(super) fn other_jid(&self, jid: &str) -> Option<String> {
+        self.alt_jid(jid).map(str::to_owned)
+    }
+
     /// The other JID of a person: the phone JID of a LID, or the LID of a
     /// phone JID, when the inbox knows the pair.
     fn alt_jid(&self, jid: &str) -> Option<&str> {
@@ -2203,7 +2209,10 @@ impl Inbox {
             .chain(
                 self.chats
                     .keys()
-                    .filter(|jid| is_lid(jid) && self.person_name(jid).is_none())
+                    // A push name is not the address-book name: a LID chat
+                    // with only a push name asks too, so the contact name
+                    // of its phone JID can name it.
+                    .filter(|jid| is_lid(jid) && self.contact_name(jid).is_none())
                     .cloned(),
             )
             .collect();
@@ -3364,6 +3373,30 @@ pub(super) mod tests {
             sender_alt: alt.map(str::to_owned),
             ..message(chat, id, "hi", 10)
         }
+    }
+
+    /// A LID chat with only a push name asks the device store for its
+    /// phone JID. The address-book name of that phone JID then names the
+    /// chat in the place of the push name.
+    #[test]
+    fn a_lid_chat_with_a_push_name_takes_the_contact_name_of_its_phone() {
+        let mut inbox = Inbox::default();
+        let _ = inbox.apply_contacts(vec![WaContact {
+            jid: ANA_PHONE.into(),
+            name: Some("Ana Contact".into()),
+            lid: None,
+            phone: None,
+        }]);
+        let _ = inbox.apply_messages(vec![live_from(ANA_LID, "m1", Some("Push Ana"), None)]);
+        let title = |inbox: &Inbox| match inbox.upsert_event(ANA_LID) {
+            Some(AdapterEvent::ConversationUpsert { conversation }) => conversation.title,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(title(&inbox), "Push Ana");
+        assert_eq!(inbox.take_phone_asks(10), vec![ANA_LID.to_string()]);
+        let _ = inbox.apply_phones(vec![(ANA_LID.into(), ANA_PHONE.into())]);
+        assert_eq!(title(&inbox), "Ana Contact");
+        assert_eq!(inbox.other_jid(ANA_LID).as_deref(), Some(ANA_PHONE));
     }
 
     /// A new chat goes to the shell before its first message, with the push

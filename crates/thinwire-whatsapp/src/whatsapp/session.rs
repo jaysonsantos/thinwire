@@ -318,8 +318,11 @@ struct State {
     video_downloads: HashSet<i32>,
     /// The document handles with a download that runs.
     document_downloads: HashSet<i32>,
-    /// This link fetched its chat pictures. A reconnect does not again.
-    avatars_asked: bool,
+    /// The chats whose picture this link asked for. A reconnect does not
+    /// ask again. A chat that later becomes one of the newest asks then.
+    avatars_asked: HashSet<String>,
+    /// The chats whose picture this link found.
+    avatars_found: HashSet<String>,
     subjects_listed: bool,
     /// Groups this link already asked for a subject. A query that fails
     /// or returns no name stays here until `begin` or `reset`. A socket
@@ -445,7 +448,8 @@ impl Session {
         state.sender = None;
         state.stopped = None;
         state.generation = NO_LINK;
-        state.avatars_asked = false;
+        state.avatars_asked.clear();
+        state.avatars_found.clear();
         state.subjects_listed = false;
         state.subjects_asked.clear();
         Self::clear_older_waits(state);
@@ -776,14 +780,20 @@ impl Session {
             return;
         };
         let generation = state.generation;
-        let avatars = if state.avatars_asked || !state.connected {
-            Vec::new()
+        let avatars: Vec<(String, Option<String>)> = if state.connected {
+            state
+                .inbox
+                .recent_chats(AVATAR_CHATS)
+                .into_iter()
+                .filter(|jid| state.avatars_asked.insert(jid.clone()))
+                .map(|jid| {
+                    let other = state.inbox.other_jid(&jid);
+                    (jid, other)
+                })
+                .collect()
         } else {
-            state.inbox.recent_chats(AVATAR_CHATS)
+            Vec::new()
         };
-        if !avatars.is_empty() {
-            state.avatars_asked = true;
-        }
         if !names && avatars.is_empty() {
             return;
         }
@@ -801,12 +811,16 @@ impl Session {
             }
             let gate = Arc::new(tokio::sync::Semaphore::new(AVATAR_LOOKUPS));
             let mut lookups = tokio::task::JoinSet::new();
-            for jid in avatars {
+            for (jid, other) in avatars {
                 let sender = sender.clone();
                 let gate = gate.clone();
                 lookups.spawn(async move {
                     let _permit = gate.acquire_owned().await.ok();
-                    let bytes = sender.profile_picture(&jid).await.ok()?;
+                    // A LID chat can have its picture on the phone JID only.
+                    let bytes = match sender.profile_picture(&jid).await {
+                        Ok(bytes) => bytes,
+                        Err(()) => sender.profile_picture(other.as_deref()?).await.ok()?,
+                    };
                     let small = tokio::task::spawn_blocking(move || {
                         thinwire_protocol::photo_resize::avatar_from_bytes(&bytes)
                     })
@@ -935,12 +949,20 @@ impl Session {
         if state.closed || state.generation != generation {
             return;
         }
+        let learned: Vec<String> = found.iter().map(|(lid, _)| lid.clone()).collect();
         let rows = state.inbox.apply_phones(found);
         if state.announced {
             for row in rows {
                 let _ = events.send(row);
             }
         }
+        // A LID chat with no picture tries again with its phone JID.
+        for lid in learned {
+            if !state.avatars_found.contains(&lid) {
+                state.avatars_asked.remove(&lid);
+            }
+        }
+        self.spawn_chat_details(&mut state, false, events);
     }
 
     fn spawn_missing_subjects(&self, state: &mut State, events: &EventTx) {
@@ -1033,10 +1055,11 @@ impl Session {
     }
 
     fn finish_avatar(&self, generation: u64, jid: &str, bytes: Vec<u8>, events: &EventTx) {
-        let state = self.lock();
+        let mut state = self.lock();
         if state.closed || state.generation != generation || bytes.is_empty() {
             return;
         }
+        state.avatars_found.insert(jid.to_owned());
         let _ = events.send(AdapterEvent::ChatAvatar {
             protocol: ProtocolId::WhatsApp,
             conversation_id: inbox::conversation_id(jid),
@@ -1247,7 +1270,9 @@ impl Session {
         if !older_media.is_empty() {
             self.spawn_media(&mut state, &older_media, true, events);
         }
-        if connected_now || history_now {
+        if connected_now || history_now || messages_now {
+            // A live message can make a chat one of the newest: it gets
+            // its picture now, one time for each link.
             self.spawn_chat_details(&mut state, connected_now, events);
         }
         if history_now || messages_now {
@@ -2070,6 +2095,45 @@ mod tests {
         }
         assert!(named, "the group got its subject");
         assert_eq!(pictures, 1, "one picture for the one chat, one time");
+    }
+
+    /// A chat that a live message makes one of the newest gets its picture
+    /// after the connection, one time for each link.
+    #[tokio::test]
+    async fn a_new_chat_after_the_connection_gets_its_picture() {
+        const NEW: &str = "5511988887777@s.whatsapp.net";
+        let (session, tx, mut rx) = linked();
+        let sender = Arc::new(fake::FakeSender {
+            picture: Some(crate::whatsapp::inbox::tests::PIXEL_PNG.to_vec()),
+            ..Default::default()
+        });
+        assert!(session.attach_sender(1, sender.clone()));
+        session.apply(LinkEvent::Connected, 1, &tx);
+        session.apply(
+            LinkEvent::Messages(vec![message(NEW, "n1", "oi", 5)]),
+            1,
+            &tx,
+        );
+        session.apply(
+            LinkEvent::Messages(vec![message(NEW, "n2", "oi", 6)]),
+            1,
+            &tx,
+        );
+        let mut pictures = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+                Ok(Some(AdapterEvent::ChatAvatar {
+                    conversation_id, ..
+                })) => {
+                    assert_eq!(conversation_id, inbox::conversation_id(NEW));
+                    pictures += 1;
+                }
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => break,
+            }
+        }
+        assert_eq!(pictures, 1, "one picture for the new chat, one time");
     }
 
     /// A mentioned LID asks the device store for its phone JID. The open
