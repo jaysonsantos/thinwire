@@ -227,7 +227,7 @@ static EDITS: Mutex<Vec<EditCommand>> = Mutex::new(Vec::new());
 /// once, so an idle window runs the command with no wait.
 pub(crate) fn wake_on_event(ctx: &eframe::egui::Context) {
     let ctx = ctx.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         let id = event.id().as_ref();
         if let Some(command) = EditCommand::from_id(id) {
             EDITS
@@ -241,7 +241,7 @@ pub(crate) fn wake_on_event(ctx: &eframe::egui::Context) {
                 .push(command);
         }
         ctx.request_repaint();
-    }));
+    })));
 }
 
 /// The commands that the user chose in the menu bar since the last frame.
