@@ -15,6 +15,8 @@ mod forward;
 mod icons;
 #[cfg(test)]
 mod inbox_keys;
+mod link_card;
+mod link_preview;
 mod links;
 #[cfg(target_os = "macos")]
 mod macos_menu;
@@ -455,6 +457,7 @@ impl ThinwireApp {
             wake.request_repaint();
         });
         let updates = thinwire::update::Updates::start(ctx.clone());
+        link_preview::install(ctx);
         let wake = ctx.clone();
         let network = NetworkWatch::start(move || wake.request_repaint());
         #[cfg(target_os = "macos")]

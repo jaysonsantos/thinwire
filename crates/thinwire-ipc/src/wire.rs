@@ -32,8 +32,9 @@ use crate::SecretText;
 /// [`WireCommand::MarkRead`]. Version 12 adds
 /// [`WireCommand::SetAutoDownload`]. Version 13 adds
 /// [`WireReaction::names`]. Version 14 adds [`WireMessage::reply_quote`].
-/// An older peer cannot read those lines.
-pub const PROTOCOL_VERSION: u32 = 14;
+/// Version 15 adds [`WireMessage::link_preview`]. An older peer cannot read
+/// those lines.
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// One unreadable stretch on a history page.
 ///
@@ -408,6 +409,46 @@ pub struct WireMessage {
     /// The mentions of people in [`Self::body`], in body order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<WireMention>,
+    /// The preview card of a web link in [`Self::body`], as the sender made
+    /// it (version 15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_preview: Option<WireLinkPreview>,
+}
+
+/// The preview card of a web link: the title, the text, the site, and a
+/// small picture. `Debug` shows no address and no text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireLinkPreview {
+    /// The address that a click on the card opens.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub site_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The picture, at most [`Self::MAX_PHOTO_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo: Option<WirePhoto>,
+    /// The page is a video: the card draws a play mark.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_video: bool,
+}
+
+impl WireLinkPreview {
+    /// The largest picture of a card. A message can also have a photo, and
+    /// both must fit in one line.
+    pub const MAX_PHOTO_BYTES: usize = 256 * 1024;
+}
+
+impl fmt::Debug for WireLinkPreview {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireLinkPreview")
+            .field("photo", &self.photo)
+            .field("is_video", &self.is_video)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A mention of a person in a message body. The label is "@" and a name.
@@ -787,7 +828,51 @@ mod tests {
             reply_quote: None,
             reply_to: None,
             mentions: Vec::new(),
+            link_preview: None,
         }
+    }
+
+    /// The line of wire version 15: a link card crosses with its picture.
+    /// A message with no card has no key for it. `Debug` shows no address
+    /// and no text.
+    #[test]
+    fn a_link_card_survives_the_wire() {
+        let mut with_card = message();
+        with_card.link_preview = Some(WireLinkPreview {
+            url: "https://example.com/reel/1".into(),
+            site_name: "Example".into(),
+            title: "card-title-fixture".into(),
+            description: String::new(),
+            photo: Some(WirePhoto {
+                width: 4,
+                height: 3,
+                bytes: vec![0xff, 0xd8, 0xff],
+            }),
+            is_video: true,
+        });
+        let line = HelperLine::Event {
+            protocol: WireProtocol::WhatsApp,
+            event: WireEvent::MessageReceived {
+                message: Box::new(with_card),
+            },
+        };
+        let text = encode(&line).expect("encode");
+        assert!(text.contains("\"link_preview\""), "{text}");
+        assert!(!text.contains("\"description\""), "{text}");
+        assert_eq!(decode::<HelperLine>(text.trim_end()).expect("decode"), line);
+        let plain = encode(&HelperLine::Event {
+            protocol: WireProtocol::WhatsApp,
+            event: WireEvent::MessageReceived {
+                message: Box::new(message()),
+            },
+        })
+        .expect("encode");
+        assert!(!plain.contains("link_preview"), "{plain}");
+        let shown = format!("{line:?}");
+        assert!(
+            !shown.contains("example.com") && !shown.contains("card-title"),
+            "{shown}"
+        );
     }
 
     /// The lines of wire version 9. A video crosses as a handle with its

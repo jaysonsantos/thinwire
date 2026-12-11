@@ -207,6 +207,7 @@ shots! {
     photo_failed => PhotoFailed,
     showcase => Showcase,
     all_chats => AllChats,
+    link_preview => LinkPreview,
 }
 
 /// A loaded photo and a failed photo of the same size keep the same box
@@ -525,6 +526,7 @@ mod bot_buttons {
                 reply_quote: None,
                 reply_to: None,
                 edited: false,
+                link_preview: None,
                 keyboard: Some(MessageKeyboard {
                     rows: vec![
                         vec![callback("German"), callback("English")],
@@ -1273,6 +1275,7 @@ mod signal_removed {
                 reply_quote: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         core.dispatch(Intent::SelectConversation {

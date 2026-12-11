@@ -622,6 +622,12 @@ fn notification_control(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<In
     }
 }
 
+/// The help text of the "Link previews" switch: the fetch shows the IP
+/// address of the user to the site of the link.
+const LINK_PREVIEWS_HELP: &str = "Thinwire reads the page of a link that has no preview from the \
+chat service, and shows a card. The site of the link then sees your IP address. A sender can \
+use this to learn that you read the message.";
+
 /// Settings switch for the outgoing typing state (#510).
 fn typing_control(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
     menu_caption(ui, "Chats");
@@ -637,6 +643,14 @@ fn typing_control(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>)
     ui.radio_value(&mut each, true, "One color for each person");
     if each != before {
         out.push(Intent::SetPersonColors(each));
+    }
+    let mut previews = snapshot.link_previews();
+    if ui
+        .checkbox(&mut previews, "Link previews")
+        .on_hover_text(LINK_PREVIEWS_HELP)
+        .changed()
+    {
+        out.push(Intent::SetLinkPreviews(previews));
     }
     media_download_control(ui, snapshot, out);
 }
@@ -3000,6 +3014,7 @@ fn thread(
     };
     // A one-to-one chat has one other person, so it keeps the one color.
     let person_colors = is_group && snapshot.person_colors();
+    let fetch_previews = snapshot.link_previews();
     let actions = snapshot.message_actions(snapshot.pane.protocol);
     let selection = snapshot.selected_for_forward();
     let selecting = !selection.is_empty();
@@ -3036,6 +3051,10 @@ fn thread(
             forwardable: actions.forward && thinwire_core::state::can_forward(message),
             edited: message.edited,
             keyboard: message.keyboard.as_ref(),
+            link_preview: message.link_preview.as_ref(),
+            fetch_link: fetch_previews
+                .then(|| super::link_card::fetch_link(message))
+                .flatten(),
             pressed: snapshot
                 .pressed_button()
                 .filter(|(id, _)| *id == message.id)
@@ -3632,6 +3651,11 @@ struct Bubble<'a> {
     edited: bool,
     /// The buttons that a bot put under the message.
     keyboard: Option<&'a thinwire_protocol::MessageKeyboard>,
+    /// The card of a web link, as the protocol sent it.
+    link_preview: Option<&'a thinwire_protocol::LinkPreview>,
+    /// The web link whose card the app makes itself, when the protocol
+    /// sent none and Settings allows it.
+    fetch_link: Option<&'a str>,
     /// The data of the button of this message that waits for its bot.
     pressed: Option<&'a str>,
     /// The thread is in selection mode: a click selects the message.
@@ -4329,6 +4353,7 @@ fn bubble(
                             );
                         }
                     });
+                    link_card(ui, message, out);
                 });
                 // The fill of the quote spans the bubble content, so it is
                 // painted when the widest part of the bubble is known.
@@ -4448,6 +4473,31 @@ fn bubble(
             out,
         );
     }
+}
+
+/// The card of the web link of a message: the card of the protocol, else
+/// the card that the app made, when it has one.
+fn link_card(ui: &mut egui::Ui, message: &Bubble<'_>, out: &mut Vec<Intent>) {
+    let fetched;
+    let preview = match (message.link_preview, message.fetch_link) {
+        (Some(preview), _) => preview,
+        (None, Some(url)) => {
+            fetched = super::link_preview::lookup(ui.ctx(), url);
+            let Some(preview) = fetched.as_deref() else {
+                return;
+            };
+            preview
+        }
+        (None, None) => return,
+    };
+    let owner = super::link_card::Owner {
+        protocol: message.protocol,
+        conversation_id: message.conversation_id,
+        message_id: message.id,
+        outbound: message.outbound,
+        selecting: message.selecting,
+    };
+    super::link_card::show(ui, preview, &owner, out);
 }
 
 /// How long a bubble glows after a click on a reply quote scrolls to it.

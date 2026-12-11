@@ -7,8 +7,8 @@
 use thinwire_ipc::{
     SecretText, WireAccountState, WireArrival, WireAudio, WireCommand, WireConversation,
     WireDelivery, WireDocument, WireEvent, WireFile, WireHistoryCursor, WireHistorySkip,
-    WireMediaKind, WireMention, WireMessage, WirePhoto, WireProtocol, WireQuote, WireStatus,
-    WireStoreAccess, WireVideo,
+    WireLinkPreview, WireMediaKind, WireMention, WireMessage, WirePhoto, WireProtocol, WireQuote,
+    WireStatus, WireStoreAccess, WireVideo,
 };
 
 use crate::media::{
@@ -953,7 +953,39 @@ fn message_to_wire(message: ChatMessage) -> Box<WireMessage> {
             text: quote.text,
         }),
         mentions: mentions_to_wire(&message.links),
+        link_preview: message.link_preview.map(link_preview_to_wire),
     })
+}
+
+/// A link card crosses with its picture when that picture is small enough.
+fn link_preview_to_wire(preview: crate::LinkPreview) -> WireLinkPreview {
+    WireLinkPreview {
+        photo: preview
+            .photo
+            .as_ref()
+            .and_then(photo_to_wire)
+            .filter(|photo| photo.bytes.len() <= WireLinkPreview::MAX_PHOTO_BYTES),
+        url: preview.url,
+        site_name: preview.site_name,
+        title: preview.title,
+        description: preview.description,
+        is_video: preview.is_video,
+    }
+}
+
+/// A link card from a helper. A card with no web address, or with nothing
+/// to show, is dropped.
+fn link_preview_from_wire(preview: WireLinkPreview) -> Option<crate::LinkPreview> {
+    let card = crate::LinkPreview {
+        url: crate::media::openable_url(&preview.url)?,
+        site_name: preview.site_name,
+        title: preview.title,
+        description: preview.description,
+        photo: preview.photo.and_then(photo_from_wire),
+        is_video: preview.is_video,
+    }
+    .trimmed();
+    (!card.is_empty()).then_some(card)
 }
 
 /// The mentions of a message. A web link does not cross: the app finds
@@ -1120,6 +1152,7 @@ fn message_from_wire(protocol: ProtocolId, message: Box<WireMessage>) -> ChatMes
         }),
         edited: false,
         keyboard: None,
+        link_preview: message.link_preview.and_then(link_preview_from_wire),
     }
 }
 
@@ -1196,6 +1229,55 @@ mod tests {
         );
     }
 
+    /// A link card crosses the pipe with its picture. A picture over the
+    /// limit of a card stays out, and a card with no web address is dropped.
+    #[test]
+    fn a_link_card_crosses_the_pipe() {
+        let photo = |bytes: usize| MessagePhoto {
+            width: 4,
+            height: 3,
+            mini: None,
+            sizes: vec![PhotoSize {
+                width: 4,
+                height: 3,
+                file_id: None,
+                path: None,
+                bytes: Some(ImageBytes::new(vec![1; bytes])),
+            }],
+            has_spoiler: false,
+            is_secret: false,
+            failed: false,
+        };
+        let mut sent = message(ProtocolId::WhatsApp);
+        sent.body = "see https://example.com/reel/1".into();
+        sent.link_preview = Some(crate::LinkPreview {
+            url: "https://example.com/reel/1".into(),
+            site_name: "Example".into(),
+            title: "A reel".into(),
+            description: "Text".into(),
+            photo: Some(photo(16)),
+            is_video: true,
+        });
+        let back = message_from_wire(ProtocolId::WhatsApp, message_to_wire(sent.clone()));
+        assert_eq!(back.link_preview, sent.link_preview);
+
+        let mut large = sent.clone();
+        if let Some(card) = large.link_preview.as_mut() {
+            card.photo = Some(photo(WireLinkPreview::MAX_PHOTO_BYTES + 1));
+        }
+        let back = message_from_wire(ProtocolId::WhatsApp, message_to_wire(large));
+        let card = back.link_preview.expect("card");
+        assert!(card.photo.is_none());
+        assert_eq!(card.title, "A reel");
+
+        let mut script = sent;
+        if let Some(card) = script.link_preview.as_mut() {
+            card.url = "javascript:alert(1)".into();
+        }
+        let back = message_from_wire(ProtocolId::WhatsApp, message_to_wire(script));
+        assert!(back.link_preview.is_none());
+    }
+
     #[test]
     fn a_read_receipt_crosses_the_pipe_as_sent() {
         assert_eq!(delivery_to_wire(Delivery::Read), WireDelivery::Sent);
@@ -1223,6 +1305,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         }
     }
 

@@ -10,6 +10,7 @@ mod fake;
 pub mod helper;
 mod host;
 pub mod keyboard;
+pub mod link_preview;
 mod log_id;
 mod media;
 #[cfg(any(test, feature = "photo-resize"))]
@@ -46,6 +47,7 @@ pub use fake::FakeAdapter;
 pub use helper::{HelperAdapter, HelperLauncher, HelperSpec, ProcessLauncher};
 pub use host::{AccountAdapter, AccountFactory, AdapterHost, HostSender};
 pub use keyboard::{ButtonAction, KeyboardButton, MessageKeyboard, ReplyKeyboard};
+pub use link_preview::LinkPreview;
 pub use log_id::LogChatId;
 pub use media::{
     AudioPath, ChatAvatar, FILES_PER_MESSAGE, ImageBytes, ImagePath, LinkTarget,

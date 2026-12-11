@@ -1162,6 +1162,8 @@ pub enum AdapterEvent {
         audio: Option<crate::media::MessageAudio>,
         video: Option<crate::media::MessageVideo>,
         file: Option<crate::media::MessageFile>,
+        /// The preview card of a web link in the new text.
+        link_preview: Option<crate::link_preview::LinkPreview>,
     },
     /// The bot changed the buttons under a message, or removed them
     /// (`None`).
@@ -2056,6 +2058,8 @@ pub struct ChatMessage {
     pub edited: bool,
     /// The buttons that a bot put under the message.
     pub keyboard: Option<crate::keyboard::MessageKeyboard>,
+    /// The preview card of a web link, as the protocol sent it.
+    pub link_preview: Option<crate::link_preview::LinkPreview>,
 }
 
 /// How a message reached the app.
@@ -2246,6 +2250,7 @@ pub(crate) fn emit_message_media(
     audio: Option<crate::media::MessageAudio>,
     video: Option<crate::media::MessageVideo>,
     file: Option<crate::media::MessageFile>,
+    link_preview: Option<crate::link_preview::LinkPreview>,
 ) {
     let _ = events.send(AdapterEvent::MessageMedia {
         protocol,
@@ -2257,6 +2262,7 @@ pub(crate) fn emit_message_media(
         audio,
         video,
         file,
+        link_preview,
     });
 }
 
@@ -2679,6 +2685,7 @@ mod account_tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         let AdapterEvent::MessageReplaced {
             protocol, message, ..

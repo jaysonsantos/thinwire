@@ -154,6 +154,9 @@ pub enum Intent {
     /// (#510). Off also stops a typing state that still shows. Disk I/O
     /// runs off the caller thread.
     SetSendTyping(bool),
+    /// Settings: the app reads the page of a link that has no card from
+    /// its protocol, and shows a card. Disk I/O runs off the caller thread.
+    SetLinkPreviews(bool),
     /// Settings: show the unread count on the Dock or the launcher (#513).
     /// Disk I/O runs off the caller thread.
     SetUnreadBadge(bool),

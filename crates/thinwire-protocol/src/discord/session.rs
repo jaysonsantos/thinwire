@@ -1701,6 +1701,7 @@ impl Owner {
                         reply_to: reply_to.map(|id| format!("{CONVERSATION_PREFIX}{id}")),
                         edited: false,
                         keyboard: None,
+                        link_preview: None,
                     },
                 );
                 (body, message_id, SendRow::Pending)
@@ -1747,6 +1748,7 @@ impl Owner {
                         reply_to: None,
                         edited: false,
                         keyboard: None,
+                        link_preview: None,
                     },
                 );
                 (body, message_id, SendRow::Pending)

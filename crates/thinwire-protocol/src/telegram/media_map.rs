@@ -21,6 +21,8 @@ pub(super) struct Mapped {
     pub file: Option<MessageFile>,
     /// Plain text with no entities: the worker asks `getTextEntities`.
     pub scan: bool,
+    /// The preview card of a web link in the text.
+    pub link_preview: Option<crate::LinkPreview>,
 }
 
 pub(super) fn map_content(content: &tdlib_rs::enums::MessageContent) -> Mapped {
@@ -36,6 +38,7 @@ pub(super) fn map_content(content: &tdlib_rs::enums::MessageContent) -> Mapped {
                 video: None,
                 file: None,
                 scan,
+                link_preview: text.link_preview.as_ref().and_then(map_link_preview),
             }
         }
         tdlib_rs::enums::MessageContent::MessagePhoto(photo) => {
@@ -55,6 +58,7 @@ pub(super) fn map_content(content: &tdlib_rs::enums::MessageContent) -> Mapped {
                 video: None,
                 file: None,
                 scan,
+                link_preview: None,
             }
         }
         tdlib_rs::enums::MessageContent::MessageSticker(message) => map_sticker(&message.sticker),
@@ -146,6 +150,7 @@ fn label(text: &str) -> Mapped {
         video: None,
         file: None,
         scan: false,
+        link_preview: None,
     }
 }
 
@@ -598,15 +603,47 @@ pub(super) fn links_from(text: &str, entities: &[tdlib_rs::types::TextEntity]) -
 }
 
 fn map_photo(photo: &tdlib_rs::types::MessagePhoto) -> MessagePhoto {
+    from_photo(&photo.photo, photo.has_spoiler, photo.is_secret)
+}
+
+/// The card of a web link that Telegram made. A kind with no title, text,
+/// or picture that the app can show gives `None`.
+fn map_link_preview(preview: &tdlib_rs::types::LinkPreview) -> Option<crate::LinkPreview> {
+    use tdlib_rs::enums::LinkPreviewType as Kind;
+    let (photo, is_video) = match &preview.r#type {
+        Kind::Article(kind) => (kind.photo.as_ref(), false),
+        Kind::Photo(kind) => (Some(&kind.photo), false),
+        Kind::App(kind) => (Some(&kind.photo), false),
+        Kind::WebApp(kind) => (kind.photo.as_ref(), false),
+        Kind::Video(kind) => (kind.cover.as_ref(), true),
+        Kind::EmbeddedVideoPlayer(kind) => (kind.thumbnail.as_ref(), true),
+        Kind::EmbeddedAnimationPlayer(kind) => (kind.thumbnail.as_ref(), true),
+        Kind::ExternalVideo(_) | Kind::Animation(_) => (None, true),
+        _ => (None, false),
+    };
+    let preview = crate::LinkPreview {
+        url: preview.url.clone(),
+        site_name: preview.site_name.clone(),
+        title: preview.title.clone(),
+        description: preview.description.text.clone(),
+        photo: photo
+            .map(|photo| from_photo(photo, false, false))
+            .filter(|photo| !photo.sizes.is_empty() || photo.mini.is_some()),
+        is_video,
+    }
+    .trimmed();
+    (!preview.is_empty() && crate::openable_url(&preview.url).is_some()).then_some(preview)
+}
+
+fn from_photo(photo: &tdlib_rs::types::Photo, has_spoiler: bool, is_secret: bool) -> MessagePhoto {
     let sizes: Vec<PhotoSize> = photo
-        .photo
         .sizes
         .iter()
         .map(|size| PhotoSize {
             width: u32::try_from(size.width).unwrap_or(0),
             height: u32::try_from(size.height).unwrap_or(0),
             file_id: (size.photo.id > 0).then_some(size.photo.id),
-            path: local_path(&size.photo, photo.is_secret),
+            path: local_path(&size.photo, is_secret),
             bytes: None,
         })
         .collect();
@@ -619,14 +656,13 @@ fn map_photo(photo: &tdlib_rs::types::MessagePhoto) -> MessagePhoto {
         width,
         height,
         mini: photo
-            .photo
             .minithumbnail
             .as_ref()
             .and_then(|mini| thumbnail_bytes(&mini.data))
             .map(ImageBytes::new),
         sizes,
-        has_spoiler: photo.has_spoiler,
-        is_secret: photo.is_secret,
+        has_spoiler,
+        is_secret,
         failed: false,
     }
 }

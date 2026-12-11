@@ -1118,6 +1118,7 @@ impl Core {
             Intent::SetLocalControl(on) => self.settings.set_local_control(on),
             Intent::SetLocalControlUi(on) => self.settings.set_local_control_ui(on),
             Intent::SetPersonColors(on) => self.settings.set_person_colors(on),
+            Intent::SetLinkPreviews(on) => self.settings.set_link_previews(on),
             Intent::SetMediaDownload(value) => {
                 self.settings.set_media_download(value);
                 self.sync_auto_media();
@@ -3458,6 +3459,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         });
         assert!(
             matches!(&core.take_notify()[..], [NotifyCommand::Show(note)] if note.title == "Bob"),
@@ -3502,6 +3504,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         core.notify_message(&live);
         assert!(
@@ -3561,6 +3564,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         // Chat 1 is open and the window has focus: nothing.
         core.notify_message(&live(1, "seen"));
@@ -3655,6 +3659,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         core.notify_message(&live(1, 3, "secret"));
         assert!(
@@ -3744,6 +3749,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         let pump = |core: &mut Core, events: Vec<AdapterEvent>| {
             for event in events {
@@ -3864,6 +3870,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         let pump = |core: &mut Core, events: Vec<AdapterEvent>| {
             for event in events {
@@ -4018,6 +4025,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         let general = |muted: bool| ChatTopic {
             protocol: ProtocolId::Telegram,
@@ -4310,6 +4318,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         let key = NotifyKey {
             protocol: ProtocolId::Telegram,
@@ -4641,6 +4650,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         core.notify_message(&live(2));
         assert_eq!(core.take_notify().len(), 1);
@@ -4714,6 +4724,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         });
         assert_eq!(
             core.take_notify().len(),
@@ -4765,6 +4776,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         for id in [90, 91] {
             core.apply_event(AdapterEvent::MessageReceived { message: live(id) });
@@ -5647,6 +5659,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         };
         events_tx.send(row(Delivery::Pending)).expect("queue");

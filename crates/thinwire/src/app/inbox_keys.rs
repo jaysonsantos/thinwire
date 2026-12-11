@@ -197,6 +197,7 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
             Intent::SetLocalControl(on) => state.settings.set_local_control(on),
             Intent::SetLocalControlUi(on) => state.settings.set_local_control_ui(on),
             Intent::SetPersonColors(on) => state.settings.set_person_colors(on),
+            Intent::SetLinkPreviews(on) => state.settings.set_link_previews(on),
             Intent::SetMediaDownload(value) => state.settings.set_media_download(value),
             Intent::UseEmoji(emoji) => state.settings.use_emoji(&emoji),
             Intent::MoveAccount { account, up } => {
@@ -1256,6 +1257,7 @@ fn chat_message(id: &str, body: &str, sent_at: i64) -> ChatMessage {
         reply_to: None,
         edited: false,
         keyboard: None,
+        link_preview: None,
     }
 }
 

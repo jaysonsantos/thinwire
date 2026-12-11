@@ -420,6 +420,59 @@ pub(super) struct WaMessage {
     /// The JIDs that the body mentions, from the context info. The body
     /// has "@" and the user part of each JID.
     pub mentions: Vec<String>,
+    /// The preview card of a web link in the body, as the sender made it.
+    pub link: Option<Link>,
+}
+
+/// The preview card of a web link that the sender of a text made: the
+/// address, the title, the text, and a small JPEG. `Debug` shows no
+/// address and no text.
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(super) struct Link {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The JPEG thumbnail of the message, at most [`LINK_THUMBNAIL_BYTES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "base64_bytes")]
+    pub thumbnail: Vec<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub video: bool,
+}
+
+/// The largest thumbnail of a link card that the helper keeps. It crosses
+/// the pipe beside the message, and the chat cache keeps it.
+#[cfg_attr(not(feature = "whatsapp-web"), allow(dead_code))]
+pub(super) const LINK_THUMBNAIL_BYTES: usize = 96 * 1024;
+
+impl fmt::Debug for Link {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Link(thumbnail: {} bytes, video: {})",
+            self.thumbnail.len(),
+            self.video
+        )
+    }
+}
+
+impl Link {
+    /// The card of the app. The thumbnail shows at its own pixel size.
+    fn preview(&self) -> thinwire_protocol::LinkPreview {
+        let photo = (!self.thumbnail.is_empty())
+            .then(|| thinwire_protocol::photo_resize::photo_from_bytes(&self.thumbnail))
+            .flatten();
+        thinwire_protocol::LinkPreview {
+            url: self.url.clone(),
+            site_name: String::new(),
+            title: self.title.clone(),
+            description: self.description.clone(),
+            photo,
+            is_video: self.video,
+        }
+        .trimmed()
+    }
 }
 
 /// Who reacted, for a reaction of this account.
@@ -791,6 +844,9 @@ pub(super) struct SavedMessage {
     pub reactions: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<String>,
+    /// The card of a web link in the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Link>,
     /// The download references of the media. A row from before a restart
     /// thus shows its sticker or its photo again, and plays its audio or
     /// its video.
@@ -921,6 +977,7 @@ fn saved_message(message: &WaMessage) -> SavedMessage {
         voice: message.voice.clone(),
         video: message.video.clone(),
         document: message.document.clone(),
+        link: message.link.clone(),
     }
 }
 
@@ -1052,6 +1109,7 @@ impl Inbox {
                         quote: message.quote,
                         reactions: message.reactions,
                         mentions: message.mentions,
+                        link: message.link,
                     })
                     .collect(),
                 ..ChatRecord::default()
@@ -1667,6 +1725,7 @@ impl Inbox {
             quote: None,
             reply_to: None,
             mentions: Vec::new(),
+            link: None,
         };
         let record = self.chats.entry(jid.to_string()).or_default();
         record.timestamp = record.timestamp.max(now);
@@ -2363,6 +2422,11 @@ impl Inbox {
             reply_to: message.reply_to.clone(),
             edited: false,
             keyboard: None,
+            link_preview: message
+                .link
+                .as_ref()
+                .map(Link::preview)
+                .filter(|card| !card.is_empty()),
         }
     }
 }
@@ -2743,6 +2807,7 @@ pub(super) mod tests {
             quote: None,
             reply_to: None,
             mentions: Vec::new(),
+            link: None,
         }
     }
 

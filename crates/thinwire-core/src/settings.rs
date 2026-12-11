@@ -107,6 +107,9 @@ pub struct Settings {
     inbox_all: bool,
     /// Tell the other people of a chat when the user types (#510). Default on.
     send_typing: bool,
+    /// The app reads the page of a link that has no card from its
+    /// protocol, and shows a card. Default on.
+    link_previews: bool,
     /// Show the unread count on the Dock or the launcher (#513). Default on.
     unread_badge: bool,
     /// Programs of this user can read chats and the window (ADR 0016).
@@ -175,6 +178,8 @@ const INBOX_ALL_KEY: &str = "inbox_all";
 
 /// Settings key of the outgoing typing state.
 const SEND_TYPING_KEY: &str = "send_typing";
+/// Settings key of the link cards that the app makes itself.
+const LINK_PREVIEWS_KEY: &str = "link_previews";
 
 /// Settings key of the unread count on the Dock or the launcher.
 const UNREAD_BADGE_KEY: &str = "unread_badge";
@@ -229,6 +234,7 @@ impl Settings {
             rail_collapsed: read_bool(&path, RAIL_COLLAPSED_KEY).unwrap_or(false),
             inbox_all: read_bool(&path, INBOX_ALL_KEY).unwrap_or(false),
             send_typing: read_bool(&path, SEND_TYPING_KEY).unwrap_or(true),
+            link_previews: read_bool(&path, LINK_PREVIEWS_KEY).unwrap_or(true),
             unread_badge: read_bool(&path, UNREAD_BADGE_KEY).unwrap_or(true),
             local_control: read_bool(&path, LOCAL_CONTROL_KEY).unwrap_or(false),
             local_control_ui: read_bool(&path, LOCAL_CONTROL_UI_KEY).unwrap_or(false),
@@ -264,6 +270,7 @@ impl Settings {
             rail_collapsed: false,
             inbox_all: false,
             send_typing: true,
+            link_previews: true,
             unread_badge: true,
             local_control: false,
             local_control_ui: false,
@@ -440,6 +447,21 @@ impl Settings {
     #[must_use]
     pub const fn send_typing(&self) -> bool {
         self.send_typing
+    }
+
+    /// The app makes a card for a link with no card from its protocol. The
+    /// fetch shows the IP address of the user to the site.
+    #[must_use]
+    pub const fn link_previews(&self) -> bool {
+        self.link_previews
+    }
+
+    /// Turn the link cards of the app on or off. Disk persist is queued.
+    pub fn set_link_previews(&mut self, on: bool) {
+        if self.link_previews != on {
+            self.link_previews = on;
+            self.persist_pending = true;
+        }
     }
 
     /// Send the typing state, or stop. Disk persist is queued.
@@ -625,6 +647,9 @@ impl Settings {
         }
         if !self.send_typing {
             text.push_str(&format!("{SEND_TYPING_KEY} = false\n"));
+        }
+        if !self.link_previews {
+            text.push_str(&format!("{LINK_PREVIEWS_KEY} = false\n"));
         }
         if !self.unread_badge {
             text.push_str(&format!("{UNREAD_BADGE_KEY} = false\n"));
@@ -1226,6 +1251,25 @@ mod tests {
         );
         assert!(Settings::load_from(path).unread_badge());
         assert!(Settings::in_memory().unread_badge());
+    }
+
+    #[test]
+    fn the_link_preview_switch_persists_and_defaults_on() {
+        let path = temp_settings_path();
+        let mut settings = Settings::load_from(path.clone());
+        assert!(settings.link_previews());
+        settings.set_link_previews(false);
+        settings.persist_now().expect("save");
+        assert!(!Settings::load_from(path.clone()).link_previews());
+        settings.set_link_previews(true);
+        settings.persist_now().expect("save");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(
+            !text.contains(LINK_PREVIEWS_KEY),
+            "the default writes no key"
+        );
+        assert!(Settings::load_from(path).link_previews());
+        assert!(Settings::in_memory().link_previews());
     }
 
     #[test]

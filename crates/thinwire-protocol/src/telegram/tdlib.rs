@@ -3046,6 +3046,7 @@ fn emit_mapped_message_as(
     mapped.audio = media.audio;
     mapped.video = media.video;
     mapped.file = media.file;
+    mapped.link_preview = media.link_preview;
     mapped.reactions =
         super::media_map::reactions_of(message.interaction_info.as_ref(), |sender| {
             reactor_name(live, sender)
@@ -4062,6 +4063,7 @@ fn emit_content(
         mapped.audio,
         mapped.video,
         mapped.file,
+        mapped.link_preview,
     );
     if mapped.scan {
         schedule_text_entities(

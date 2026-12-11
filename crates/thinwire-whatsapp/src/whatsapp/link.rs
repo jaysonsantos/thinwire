@@ -1047,6 +1047,7 @@ pub(super) mod tests {
                         voice: None,
                         video: None,
                         document: None,
+                        link: None,
                     }],
                 },
             )],

@@ -22,9 +22,9 @@ use whatsapp_rust::{Client, ClientError, Jid, RunCompletionReason};
 
 use super::inbox::TargetRef;
 use super::inbox::{
-    Document, HistoryChat, ME, MEDIA_MAX_BYTES, MediaClass, MediaRef, Mute, PHOTO_LABEL, Quote,
-    STICKER_DOWNLOAD_MAX, Sticker, THUMBNAIL_MAX_BYTES, Video, Voice, WaContact, WaMessage,
-    WaReaction,
+    Document, HistoryChat, LINK_THUMBNAIL_BYTES, Link, ME, MEDIA_MAX_BYTES, MediaClass, MediaRef,
+    Mute, PHOTO_LABEL, Quote, STICKER_DOWNLOAD_MAX, Sticker, THUMBNAIL_MAX_BYTES, Video, Voice,
+    WaContact, WaMessage, WaReaction,
 };
 use super::link::{Callbacks, LinkBackend, StartError, Started};
 use super::path::{
@@ -345,6 +345,7 @@ fn map_event(event: &Event) -> Option<LinkEvent> {
                         reply_to: reply_of(&inbound.message),
                         quote: quote_of(&inbound.message),
                         mentions: mentions_of(&inbound.message),
+                        link: link_of(&inbound.message),
                     })
                 })
                 .collect(),
@@ -479,6 +480,7 @@ fn map_history_message(chat_jid: &str, info: &wa::WebMessageInfo) -> Option<WaMe
             .as_option()
             .map(mentions_of)
             .unwrap_or_default(),
+        link: info.message.as_option().and_then(link_of),
     })
 }
 
@@ -507,6 +509,45 @@ fn quote_of(message: &wa::Message) -> Option<Quote> {
                     .map_or(jid, |parsed| parsed.to_non_ad().to_string())
             }),
         text: body_of(quoted)?,
+    })
+}
+
+/// The preview card of the web link of a text, as its sender made it: the
+/// matched address, the title, the description, and the JPEG thumbnail. A
+/// thumbnail over [`LINK_THUMBNAIL_BYTES`] stays out. A card with no title,
+/// no text, and no thumbnail is `None`.
+fn link_of(message: &wa::Message) -> Option<Link> {
+    use wa::message::extended_text_message::PreviewType;
+    let base = message.get_base_message();
+    let text = base.extended_text_message.as_option()?;
+    let matched = text
+        .matched_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())?;
+    let url = thinwire_protocol::openable_url(matched)?;
+    let web = url.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    });
+    if !web {
+        return None;
+    }
+    let title = text.title.clone().unwrap_or_default();
+    let description = text.description.clone().unwrap_or_default();
+    let thumbnail = text
+        .jpeg_thumbnail
+        .clone()
+        .filter(|bytes| bytes.len() <= LINK_THUMBNAIL_BYTES)
+        .unwrap_or_default();
+    if title.trim().is_empty() && description.trim().is_empty() && thumbnail.is_empty() {
+        return None;
+    }
+    Some(Link {
+        url,
+        title,
+        description,
+        thumbnail,
+        video: text.preview_type == Some(PreviewType::VIDEO),
     })
 }
 
@@ -1320,6 +1361,48 @@ mod tests {
 
     /// A reply carries the message that it answers: the app shows it when
     /// that message is older than the cache, as for a forwarded message.
+    /// A text with a link card keeps the address, the title, the text, the
+    /// thumbnail, and the video kind. A text with no card, a card with
+    /// nothing to show, and a card of a script address give no card.
+    #[test]
+    fn a_link_card_keeps_its_parts() {
+        use wa::message::extended_text_message::PreviewType;
+        use whatsapp_rust::waproto::protobuf::MessageField;
+
+        let with = |edit: &dyn Fn(&mut wa::message::ExtendedTextMessage)| {
+            let mut text = wa::message::ExtendedTextMessage::default();
+            text.text = Some("Look https://www.facebook.com/share/r/1FQTZzns4k/".into());
+            text.matched_text = Some("https://www.facebook.com/share/r/1FQTZzns4k/".into());
+            text.title = Some("1,1 mi visualizações | Reel".into());
+            text.jpeg_thumbnail = Some(vec![0xff, 0xd8, 0xff, 0xe0]);
+            text.preview_type = Some(PreviewType::VIDEO);
+            edit(&mut text);
+            let mut message = wa::Message::default();
+            message.extended_text_message = MessageField::some(text);
+            message
+        };
+        let link = link_of(&with(&|_| {})).expect("card");
+        assert_eq!(link.url, "https://www.facebook.com/share/r/1FQTZzns4k/");
+        assert_eq!(link.title, "1,1 mi visualizações | Reel");
+        assert_eq!(link.thumbnail, vec![0xff, 0xd8, 0xff, 0xe0]);
+        assert!(link.video);
+        assert!(!format!("{link:?}").contains("facebook"));
+
+        let bare = with(&|text| {
+            text.title = None;
+            text.jpeg_thumbnail = None;
+        });
+        assert!(link_of(&bare).is_none());
+        let script = with(&|text| text.matched_text = Some("javascript:alert(1)".into()));
+        assert!(link_of(&script).is_none());
+        let large = with(&|text| text.jpeg_thumbnail = Some(vec![1; LINK_THUMBNAIL_BYTES + 1]));
+        let link = link_of(&large).expect("card");
+        assert!(link.thumbnail.is_empty());
+        let mut plain = wa::Message::default();
+        plain.conversation = Some("https://example.com".into());
+        assert!(link_of(&plain).is_none());
+    }
+
     #[test]
     fn a_reply_keeps_the_sender_and_the_text_of_its_quote() {
         use whatsapp_rust::waproto::protobuf::MessageField;

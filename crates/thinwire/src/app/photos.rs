@@ -452,6 +452,92 @@ pub(crate) fn show(
     tapped
 }
 
+/// The picture of a link card in `rect`, cut to fill it with no stretch.
+/// It downloads as the photo of a message does: `message_id` names the
+/// message for the download. The textures have their own key, so a photo
+/// and a card on one message do not share a texture.
+pub(crate) fn cover(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    protocol: ProtocolId,
+    conversation_id: &str,
+    message_id: &str,
+    photo: &MessagePhoto,
+    out: &mut Vec<Intent>,
+) {
+    prune_loads(ui.ctx());
+    let key = format!("{message_id}/link-card");
+    let radius = egui::CornerRadius::same(6);
+    ui.painter()
+        .rect_filled(rect, radius, Color32::from_black_alpha(24));
+    let aspect = crop_source(photo);
+    let shown = selected_image(ui, &key, photo, rect.width())
+        .or_else(|| placeholder_image(ui, &key, photo, rect.width()));
+    if let Some(shown) = shown {
+        paint_cover(ui, &photo_base(&key), &shown, rect, aspect, radius);
+        forget_base(ui, &mini_base(&key));
+    } else if let Some(shown) = blurred_mini(ui, &key, photo) {
+        paint_cover(ui, &mini_base(&key), &shown, rect, aspect, radius);
+    }
+    if photo.failed {
+        return;
+    }
+    maybe_download(ui, rect, protocol, conversation_id, message_id, photo, out);
+}
+
+/// The pixel size of the picture of a card, when it is known.
+fn crop_source(photo: &MessagePhoto) -> Option<Vec2> {
+    (photo.width > 0 && photo.height > 0)
+        .then(|| Vec2::new(photo.width as f32, photo.height as f32))
+}
+
+/// The part of an image of size `source` that fills a box of size `target`
+/// with no stretch, centered, in texture coordinates.
+pub(crate) fn cover_uv(source: Option<Vec2>, target: Vec2) -> egui::Rect {
+    let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    let Some(source) = source else {
+        return full;
+    };
+    if target.x <= 0.0 || target.y <= 0.0 || source.x <= 0.0 || source.y <= 0.0 {
+        return full;
+    }
+    let source_ratio = source.x / source.y;
+    let target_ratio = target.x / target.y;
+    if source_ratio > target_ratio {
+        // Wider than the box: cut the sides.
+        let keep = target_ratio / source_ratio;
+        let side = (1.0 - keep) / 2.0;
+        egui::Rect::from_min_max(egui::pos2(side, 0.0), egui::pos2(1.0 - side, 1.0))
+    } else {
+        // Taller than the box: cut the top and the bottom.
+        let keep = source_ratio / target_ratio;
+        let side = (1.0 - keep) / 2.0;
+        egui::Rect::from_min_max(egui::pos2(0.0, side), egui::pos2(1.0, 1.0 - side))
+    }
+}
+
+fn paint_cover(
+    ui: &mut egui::Ui,
+    base: &str,
+    shown: &Shown,
+    rect: egui::Rect,
+    source: Option<Vec2>,
+    radius: egui::CornerRadius,
+) {
+    if let Some(bytes) = &shown.fresh {
+        publish(ui, base, &shown.uri, bytes);
+        if let Some(slot) = &shown.slot {
+            slot.hand_to_egui(shown.uri.clone());
+        }
+    }
+    egui::Image::from_uri(&shown.uri)
+        .fit_to_exact_size(rect.size())
+        .uv(cover_uv(source, rect.size()))
+        .corner_radius(radius)
+        .show_loading_spinner(false)
+        .paint_at(ui, rect);
+}
+
 fn paint(
     ui: &mut egui::Ui,
     rect: egui::Rect,

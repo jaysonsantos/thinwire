@@ -23,6 +23,6 @@ pub use secret::SecretText;
 pub use wire::{
     AppLine, HelperLine, HelperRefusal, PROTOCOL_VERSION, WireAccountState, WireArrival, WireAudio,
     WireCommand, WireConversation, WireDelivery, WireDocument, WireEvent, WireFile,
-    WireHistoryCursor, WireHistorySkip, WireMediaKind, WireMention, WireMessage, WirePhoto,
-    WireProtocol, WireQuote, WireReaction, WireStatus, WireStoreAccess, WireVideo,
+    WireHistoryCursor, WireHistorySkip, WireLinkPreview, WireMediaKind, WireMention, WireMessage,
+    WirePhoto, WireProtocol, WireQuote, WireReaction, WireStatus, WireStoreAccess, WireVideo,
 };

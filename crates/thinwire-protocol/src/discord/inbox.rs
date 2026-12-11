@@ -292,6 +292,7 @@ pub(crate) fn chat_message(
             .map(|id| format!("{CONVERSATION_PREFIX}{id}")),
         edited: message.edited,
         keyboard: None,
+        link_preview: None,
     }
 }
 

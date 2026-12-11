@@ -79,6 +79,13 @@ impl View<'_> {
         self.settings.media_download()
     }
 
+    /// Settings switch: the app makes a card for a link with no card from
+    /// its protocol.
+    #[must_use]
+    pub fn link_previews(&self) -> bool {
+        self.settings.link_previews()
+    }
+
     /// Settings switch: the other people of a chat see when the user types.
     #[must_use]
     pub fn send_typing(&self) -> bool {

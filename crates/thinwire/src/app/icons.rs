@@ -154,6 +154,59 @@ pub(crate) fn all_chats(painter: &egui::Painter, center: Pos2, size: f32, color:
     }
 }
 
+/// Two links of a chain: the site line of a link card.
+pub(crate) fn link(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    let unit = size / 16.0;
+    // Each link is a short capsule on the diagonal.
+    for (x, y) in [(-2.4, 2.4), (2.4, -2.4)] {
+        let middle = at(center, unit, x, y);
+        let half = Vec2::new(2.2, -2.2) * unit;
+        painter.add(Shape::closed_line(
+            capsule(middle - half, middle + half, 2.6 * unit),
+            stroke,
+        ));
+    }
+}
+
+/// The outline of a capsule from `a` to `b` with round ends of `radius`.
+fn capsule(a: Pos2, b: Pos2, radius: f32) -> Vec<Pos2> {
+    const STEPS: usize = 8;
+    let along = (b - a).angle();
+    let mut points = Vec::with_capacity(2 * (STEPS + 1));
+    for (end, start) in [
+        (b, along - std::f32::consts::FRAC_PI_2),
+        (a, along + std::f32::consts::FRAC_PI_2),
+    ] {
+        for step in 0..=STEPS {
+            let angle = start + std::f32::consts::PI * step as f32 / STEPS as f32;
+            points.push(end + Vec2::angled(angle) * radius);
+        }
+    }
+    points
+}
+
+/// A round play mark over a picture: the card of a video link.
+pub(crate) fn play_badge(painter: &egui::Painter, center: Pos2, size: f32) {
+    let radius = size / 2.0;
+    painter.circle_filled(center, radius, Color32::from_black_alpha(150));
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(1.5, Color32::from_white_alpha(220)),
+    );
+    let unit = size / 16.0;
+    painter.add(Shape::convex_polygon(
+        vec![
+            at(center, unit, -2.2, -3.6),
+            at(center, unit, 4.0, 0.0),
+            at(center, unit, -2.2, 3.6),
+        ],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+}
+
 /// A speech bubble with two text lines: the empty chat state.
 pub(crate) fn chat_bubble(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     let stroke = Stroke::new(2.0, color);

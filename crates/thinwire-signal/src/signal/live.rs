@@ -3880,6 +3880,7 @@ fn row_and_message(
         reply_to: quote_of(content),
         edited: false,
         keyboard: None,
+        link_preview: None,
     };
     if let Some(media) = media
         && !view_once
@@ -4001,6 +4002,7 @@ async fn send_text(
             reply_to: outbound.reply_to.clone(),
             edited: false,
             keyboard: None,
+            link_preview: None,
         },
     );
     // A media row keeps no files, so it cannot be sent again.

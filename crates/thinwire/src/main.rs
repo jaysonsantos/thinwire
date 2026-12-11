@@ -73,7 +73,8 @@ fn window_icon() -> egui::IconData {
 /// log the provisioning URL. A more specific `RUST_LOG` directive wins over
 /// `slack_morphism=off` on an `EnvFilter`, so this layer drops those targets
 /// on its own. `mac_usernotifications` logs the path of a notification
-/// picture.
+/// picture. `ureq` (and `ureq_proto`) log the address of each request, and
+/// `rustls` the server name: the link cards must not put a link in the log.
 fn init_tracing() {
     use tracing_subscriber::filter::FilterExt;
     let layer = tracing_subscriber::fmt::layer()
@@ -104,6 +105,8 @@ fn quiet_log_filter()
             && !target.starts_with("presage")
             && !target.starts_with("libsignal")
             && !target.starts_with("mac_usernotifications")
+            && !target.starts_with("ureq")
+            && !target.starts_with("rustls")
     })
 }
 
@@ -174,6 +177,27 @@ mod tests {
         });
         let output = String::from_utf8(bytes.lock().expect("log buffer").clone()).expect("utf8");
         assert!(!output.contains("sgnl://"), "{output}");
+        assert!(output.contains("shell is up"), "{output}");
+    }
+
+    #[test]
+    fn a_specific_rust_log_does_not_log_the_address_of_a_link_card() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let writer = Buf(Arc::clone(&bytes));
+        use tracing_subscriber::filter::FilterExt;
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .with_filter(tracing_subscriber::EnvFilter::new("trace").and(quiet_log_filter()));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "ureq::unversioned::resolver", "Resolved: private.example:443");
+            tracing::trace!(target: "ureq_proto::client", "GET https://private.example/path");
+            tracing::debug!(target: "rustls::client::hs", "private.example");
+            tracing::info!(target: "thinwire", "shell is up");
+        });
+        let output = String::from_utf8(bytes.lock().expect("log buffer").clone()).expect("utf8");
+        assert!(!output.contains("private.example"), "{output}");
         assert!(output.contains("shell is up"), "{output}");
     }
 }

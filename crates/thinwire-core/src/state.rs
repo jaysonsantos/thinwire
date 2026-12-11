@@ -1853,16 +1853,15 @@ impl Snapshot {
                 audio,
                 video,
                 file,
+                link_preview,
             } => self.patch_message_media(
                 protocol,
                 &conversation_id,
                 &message_id,
                 body,
                 links,
-                photo,
-                audio,
-                video,
-                file,
+                (photo, audio, video, file),
+                link_preview,
             ),
             AdapterEvent::MessageLinks {
                 protocol,
@@ -7902,10 +7901,13 @@ impl Snapshot {
         message_id: &str,
         body: String,
         links: Vec<thinwire_protocol::MessageLink>,
-        photo: Option<thinwire_protocol::MessagePhoto>,
-        audio: Option<MessageAudio>,
-        video: Option<thinwire_protocol::MessageVideo>,
-        file: Option<thinwire_protocol::MessageFile>,
+        (photo, audio, video, file): (
+            Option<thinwire_protocol::MessagePhoto>,
+            Option<MessageAudio>,
+            Option<thinwire_protocol::MessageVideo>,
+            Option<thinwire_protocol::MessageFile>,
+        ),
+        link_preview: Option<thinwire_protocol::LinkPreview>,
     ) {
         let Some(message) = self.message_mut(protocol, conversation_id, message_id) else {
             return;
@@ -7913,15 +7915,45 @@ impl Snapshot {
         let stored = message.audio.clone();
         let stored_video = message.video.clone();
         let stored_file = message.file.clone();
+        let stored_preview = message.link_preview.take();
         message.body = body;
         message.links = links;
         message.photo = photo;
         message.audio = audio;
         message.video = video;
         message.file = file;
+        message.link_preview = link_preview;
+        Self::keep_preview_photo(&mut message.link_preview, stored_preview.as_ref());
         Self::keep_voice_file(&mut message.audio, stored.as_ref());
         Self::keep_video_file(&mut message.video, stored_video.as_ref());
         Self::keep_document(&mut message.file, stored_file.as_ref());
+    }
+
+    /// A new text with the same link card keeps the picture that already
+    /// downloaded: the sizes with the same file keep their path and bytes.
+    fn keep_preview_photo(
+        incoming: &mut Option<thinwire_protocol::LinkPreview>,
+        stored: Option<&thinwire_protocol::LinkPreview>,
+    ) {
+        let (Some(photo), Some(old)) = (
+            incoming.as_mut().and_then(|preview| preview.photo.as_mut()),
+            stored.and_then(|preview| preview.photo.as_ref()),
+        ) else {
+            return;
+        };
+        for size in &mut photo.sizes {
+            if size.ready() || size.file_id.is_none() {
+                continue;
+            }
+            if let Some(done) = old
+                .sizes
+                .iter()
+                .find(|known| known.file_id == size.file_id && known.ready())
+            {
+                size.path.clone_from(&done.path);
+                size.bytes.clone_from(&done.bytes);
+            }
+        }
     }
 
     /// As [`Self::keep_voice_file`], for a video.
@@ -8025,6 +8057,10 @@ impl Snapshot {
                     .file
                     .as_mut()
                     .and_then(thinwire_protocol::MessageFile::preview_mut),
+                message
+                    .link_preview
+                    .as_mut()
+                    .and_then(|preview| preview.photo.as_mut()),
             ];
             for photo in photos.into_iter().flatten() {
                 let hit = photo.sizes.iter().any(|size| size.file_id == Some(file_id));
@@ -8288,6 +8324,32 @@ impl Snapshot {
                 preview.failed = false;
             }
         }
+        for message in self.messages.values_mut().flatten() {
+            if message.protocol != protocol {
+                continue;
+            }
+            let Some(card) = message
+                .link_preview
+                .as_mut()
+                .and_then(|preview| preview.photo.as_mut())
+            else {
+                continue;
+            };
+            let mut hit = false;
+            for size in &mut card.sizes {
+                if size.file_id != Some(file_id) {
+                    continue;
+                }
+                hit = true;
+                size.path.clone_from(&path);
+                if bytes.is_some() {
+                    size.bytes.clone_from(&bytes);
+                }
+            }
+            if hit {
+                card.failed = false;
+            }
+        }
         let Some(list) = self.conversations.get_mut(&protocol) else {
             return;
         };
@@ -8342,6 +8404,21 @@ impl Snapshot {
                 .any(|size| size.file_id == Some(file_id))
             {
                 preview.failed = true;
+            }
+        }
+        for message in self.messages.values_mut().flatten() {
+            if message.protocol != protocol {
+                continue;
+            }
+            let Some(card) = message
+                .link_preview
+                .as_mut()
+                .and_then(|preview| preview.photo.as_mut())
+            else {
+                continue;
+            };
+            if card.sizes.iter().any(|size| size.file_id == Some(file_id)) {
+                card.failed = true;
             }
         }
         let Some(list) = self.conversations.get_mut(&protocol) else {
@@ -10881,6 +10958,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         }
     }
 
@@ -14003,6 +14081,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         }
     }
 
@@ -14692,6 +14771,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.apply(AdapterEvent::OlderHistoryLoaded {
@@ -14735,6 +14815,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         assert_eq!(snapshot.older_state(), OlderState::Idle);
@@ -16096,6 +16177,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.select_conversation("ada".into());
@@ -16218,6 +16300,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.select_conversation("ada".into());
@@ -16321,6 +16404,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         snapshot.apply(AdapterEvent::ConversationUpsert {
             conversation: conversation.clone(),
@@ -16428,6 +16512,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         snapshot.apply(AdapterEvent::ConversationUpsert {
             conversation: previous,
@@ -16494,6 +16579,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
 
@@ -16693,6 +16779,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.pane.protocol = ProtocolId::Signal;
@@ -16750,6 +16837,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         let pages = [
             [(base + 4, "e"), (base + 5, "f")],
@@ -16871,6 +16959,7 @@ mod tests {
                     reply_to: None,
                     edited: false,
                     keyboard: None,
+                    link_preview: None,
                 },
             });
         }
@@ -16921,6 +17010,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.pane.protocol = ProtocolId::Signal;
@@ -17008,6 +17098,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.select_retained_signal(1);
@@ -17153,6 +17244,7 @@ mod tests {
                     reply_to: None,
                     edited: false,
                     keyboard: None,
+                    link_preview: None,
                 },
             });
             snapshot.apply(AdapterEvent::Status {
@@ -17274,6 +17366,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.select_retained_signal(1);
@@ -17459,6 +17552,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.select_retained_signal(1);
@@ -18380,6 +18474,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         assert_eq!(
@@ -18703,6 +18798,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.apply(AdapterEvent::MessageReceived {
@@ -18727,6 +18823,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.apply(AdapterEvent::MessageReceived {
@@ -18751,6 +18848,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         let bodies: Vec<_> = snapshot
@@ -18784,6 +18882,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.apply(AdapterEvent::MessageBody {
@@ -18832,6 +18931,7 @@ mod tests {
                     reply_to: None,
                     edited: false,
                     keyboard: None,
+                    link_preview: None,
                 },
             });
         }
@@ -18898,6 +18998,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         let _ = snapshot.take_commands();
@@ -19093,6 +19194,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.apply(AdapterEvent::ChatListLoaded {
@@ -19380,6 +19482,7 @@ mod tests {
                     reply_to: None,
                     edited: false,
                     keyboard: None,
+                    link_preview: None,
                 },
             });
             snapshot.apply(AdapterEvent::HistoryLoaded {
@@ -19467,6 +19570,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.apply(AdapterEvent::MessageDelivery {
@@ -20424,6 +20528,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.take_commands();
@@ -20478,6 +20583,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.take_commands();
@@ -21038,6 +21144,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.retry_send("discord:pending:2:1");
@@ -21115,6 +21222,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.retry_send("discord:row-b");
@@ -22284,6 +22392,7 @@ mod tests {
                 reply_to: None,
                 edited: false,
                 keyboard: None,
+                link_preview: None,
             },
         });
         snapshot.retry_send("slack:C1:m1");
@@ -22375,6 +22484,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         }
     }
 

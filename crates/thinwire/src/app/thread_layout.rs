@@ -220,6 +220,7 @@ mod tests {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         }
     }
 

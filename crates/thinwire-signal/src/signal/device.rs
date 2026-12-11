@@ -137,6 +137,7 @@ impl SignalDevice for FakeDevice {
             reply_to: None,
             edited: false,
             keyboard: None,
+            link_preview: None,
         };
         self.history
             .entry(conversation_id.to_string())

@@ -143,11 +143,14 @@ pub enum Scenario {
     /// The chats of every account in one chat list, newest first (#507),
     /// with the accounts of the README picture.
     AllChats,
+    /// Link cards under the text: a video with a play mark, an article
+    /// with a wide picture, and a page with a small picture.
+    LinkPreview,
 }
 
 impl Scenario {
     /// Every scenario, in a fixed order.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::FirstRun,
         Self::EmptyInbox,
         Self::LongChat,
@@ -179,6 +182,7 @@ impl Scenario {
         Self::PhotoFailed,
         Self::Showcase,
         Self::AllChats,
+        Self::LinkPreview,
     ];
 
     /// A stable snake_case name, for example for a snapshot file.
@@ -216,6 +220,7 @@ impl Scenario {
             Self::PhotoFailed => "photo_failed",
             Self::Showcase => "showcase",
             Self::AllChats => "all_chats",
+            Self::LinkPreview => "link_preview",
         }
     }
 
@@ -379,6 +384,14 @@ impl Scenario {
                 };
                 set_ada_preview(&mut telegram, &preview);
                 telegram.history.insert(ADA.into(), photo_chat(photo));
+                setup.intents.push(select(ADA));
+            }
+            Self::LinkPreview => {
+                let thread = link_preview_chat();
+                if let Some(last) = thread.last() {
+                    set_ada_preview(&mut telegram, &last.body);
+                }
+                telegram.history.insert(ADA.into(), thread);
                 setup.intents.push(select(ADA));
             }
             Self::Showcase | Self::AllChats => {
@@ -823,6 +836,7 @@ fn message(chat: &str, index: usize, sender: &str, body: &str, sent_at: i64) -> 
         reply_to: None,
         edited: false,
         keyboard: None,
+        link_preview: None,
     }
 }
 
@@ -846,6 +860,101 @@ fn set_ada_preview(script: &mut DemoScript, preview: &str) {
             conversation.preview = preview.to_owned();
         }
     }
+}
+
+/// A text message with a link to `url`, and the card of that link.
+fn link_message(
+    index: usize,
+    sender: &str,
+    text: &str,
+    url: &str,
+    card: thinwire_protocol::LinkPreview,
+    sent_at: i64,
+) -> ChatMessage {
+    let body = format!("{text} {url}");
+    let mut row = message(ADA, index, sender, &body, sent_at);
+    row.links
+        .push(MessageLink::web(body.len() - url.len(), body.len(), url));
+    row.link_preview = Some(card);
+    row
+}
+
+/// The picture of a card, from bytes in memory, shown at `width` × `height`.
+fn card_photo(bytes: &[u8], width: u32, height: u32) -> MessagePhoto {
+    MessagePhoto {
+        width,
+        height,
+        mini: None,
+        sizes: vec![PhotoSize {
+            width,
+            height,
+            file_id: None,
+            path: None,
+            bytes: Some(ImageBytes::new(bytes.to_vec())),
+        }],
+        has_spoiler: false,
+        is_secret: false,
+        failed: false,
+    }
+}
+
+/// The thread of [`Scenario::LinkPreview`]. The names and the pages are
+/// invented.
+fn link_preview_chat() -> Vec<ChatMessage> {
+    let reel = "https://www.example.com/share/r/7Rk2Lq/";
+    let article = "https://news.example.org/trails/autumn-camping";
+    let docs = "https://docs.example.net/stove/valve";
+    vec![
+        link_message(
+            0,
+            "Ada",
+            "The valve part:",
+            docs,
+            thinwire_protocol::LinkPreview {
+                url: docs.into(),
+                site_name: "Stove Docs".into(),
+                title: "Replace the valve of a camp stove".into(),
+                description: "Five steps and one spare part.".into(),
+                photo: Some(card_photo(AVATAR_PNG, 160, 160)),
+                is_video: false,
+            },
+            NOW - 2 * HOUR,
+        ),
+        link_message(
+            1,
+            "You",
+            "Good list for Saturday:",
+            article,
+            thinwire_protocol::LinkPreview {
+                url: article.into(),
+                site_name: "Trail News".into(),
+                title: "Ten quiet places to camp this autumn".into(),
+                description: concat!(
+                    "Lakes, forests, and hills with few people, cold nights, ",
+                    "and good water. Each place has a map and the nearest shop."
+                )
+                .into(),
+                photo: Some(card_photo(WIDE_PNG, 720, 288)),
+                is_video: false,
+            },
+            NOW - HOUR,
+        ),
+        link_message(
+            2,
+            "Ada",
+            "This one made me laugh 😂",
+            reel,
+            thinwire_protocol::LinkPreview {
+                url: reel.into(),
+                site_name: "Example Video".into(),
+                title: "1.1M views • 26K likes | Reel by Grandpa's Jokes".into(),
+                description: String::new(),
+                photo: Some(card_photo(TALL_PNG, 432, 1080)),
+                is_video: true,
+            },
+            NOW - 10 * MINUTE,
+        ),
+    ]
 }
 
 fn photo_chat(photo: ChatMessage) -> Vec<ChatMessage> {
@@ -1433,6 +1542,24 @@ mod tests {
                 Scenario::PersonColors => {
                     assert_eq!(view.selected_messages().len(), 8, "{name}");
                     assert!(view.person_colors(), "{name}");
+                }
+                Scenario::LinkPreview => {
+                    let messages = view.selected_messages();
+                    assert_eq!(messages.len(), 3, "{name}");
+                    assert!(
+                        messages.iter().all(|message| message
+                            .link_preview
+                            .as_ref()
+                            .is_some_and(|card| card.photo.is_some())),
+                        "{name}"
+                    );
+                    assert!(
+                        messages[2]
+                            .link_preview
+                            .as_ref()
+                            .is_some_and(|card| card.is_video),
+                        "{name}"
+                    );
                 }
                 Scenario::Showcase => {
                     let messages = view.selected_messages();
