@@ -346,7 +346,8 @@ mod tests {
                 "telegram-tdlib",
                 "whatsapp-web",
                 "signal-local",
-                "discord-bot"
+                "discord-bot",
+                "video"
             ]
             .map(str::to_string)
         );
