@@ -55,6 +55,10 @@ whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "3f89
   "tokio-runtime",
   "ureq-client",
   "tokio-native",
+  # The rustls crypto provider of the WebSocket transport and the HTTP
+  # client. From 3f8915e it is a feature of its own: with no provider the
+  # helper never connects ("No rustls crypto provider configured").
+  "ring",
 ] }
 # Same SQLCipher build as the Signal helper. Vendored OpenSSL keeps the
 # helper off the system libssl. The key lives in the OS keychain.
@@ -79,6 +83,8 @@ thinwire-ipc.workspace = true
 # record through the same bridge as the helper program.
 log = "0.4"
 tracing-log = "0.2"
+# The test that the client build has a TLS crypto provider.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true
