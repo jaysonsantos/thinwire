@@ -23,6 +23,7 @@ use presage::model::contacts::Contact;
 use presage::model::groups::Group;
 use presage::model::identity::OnNewIdentity;
 use presage::model::messages::Received;
+use presage::store::Store as _;
 use presage::store::{ContentsStore, StateStore, Thread};
 use presage_store_sqlite::SqliteStore;
 use tokio::sync::{Mutex, mpsc};
@@ -884,7 +885,7 @@ async fn store_has_previous_content(url: &str) -> Result<bool, ()> {
 async fn read_registration_aci(url: &str) -> Result<Option<Uuid>, ()> {
     let store = open_signal_store(url).await.map_err(|_| ())?;
     let aci = registration_aci(&store).await;
-    store.close().await;
+    store.close().await.ok();
     Ok(aci)
 }
 
@@ -1305,7 +1306,7 @@ async fn link_unregistered(
     if pending_store_path(session_dir).exists() {
         let pending_aci = read_registration_aci(&pending_sqlite_url(session_dir)?).await?;
         if pending_aci.is_some() {
-            store.close().await;
+            store.close().await.ok();
             separate_previous_account(session_dir).await?;
             let opened = open_signal_store(store_url).await.map_err(|_| ())?;
             return Manager::load_registered(opened).await.map_err(|_| ());
@@ -1319,19 +1320,19 @@ async fn link_unregistered(
     let prior = read_prior_aci(store_url).await?;
     let content = store_has_previous_content(store_url).await?;
     if prior.is_some() && content {
-        store.close().await;
+        store.close().await.ok();
         let pending = open_signal_store(&pending_sqlite_url(session_dir)?)
             .await
             .map_err(|_| ())?;
         let linked = link_new(events, session, token, pending).await?;
-        linked.store().close().await;
+        linked.store().close().await.ok();
         drop(linked);
         separate_previous_account(session_dir).await?;
         let opened = open_signal_store(store_url).await.map_err(|_| ())?;
         return Manager::load_registered(opened).await.map_err(|_| ());
     }
     if prior.is_none() && content {
-        store.close().await;
+        store.close().await.ok();
         if !set_aside_store_without_aci(session_dir).await? {
             tracing::error!("{}", PREVIOUS_STORE_NOT_SET_ASIDE);
             return Err(());
@@ -1524,7 +1525,7 @@ async fn open_linked_store(
 
     match launch_open(store.is_registered().await, resume_only) {
         LaunchOpen::Idle => {
-            store.close().await;
+            store.close().await.ok();
             session.active.store(false, Ordering::SeqCst);
             Err(LinkedEnd::Absent)
         }
@@ -1743,10 +1744,11 @@ async fn run_linked(
                                     &item,
                                     Some(Received::Content(content)) if asks_storage_sync(content)
                                 );
-                                if matches!(item, Some(Received::Contacts)) || storage_sync {
-                                    // The phone sends its contacts after a new
-                                    // link, and it asks for a storage sync when
-                                    // its group list changes. Presage saved them.
+                                if storage_sync {
+                                    // The phone asks for a storage sync when its
+                                    // contacts or its group list change. Presage
+                                    // syncs the storage service before it yields
+                                    // that message, and after a new link.
                                     // The chat list shows them now, not after a
                                     // restart.
                                     refresh_chat_list(
@@ -2595,7 +2597,7 @@ async fn publish_one_retained(
     let groups = store.groups().await.map_err(|_| ())?;
     let group_list: Vec<_> = groups.flatten().collect();
     if contact_list.is_empty() && group_list.is_empty() {
-        store.close().await;
+        store.close().await.ok();
         return Ok(false);
     }
     let mut group_titles = HashMap::new();
@@ -2629,7 +2631,7 @@ async fn publish_one_retained(
             emit_retained_content(slot, events, message, &names, &group_titles, &mut rows);
         }
     }
-    store.close().await;
+    store.close().await.ok();
     Ok(true)
 }
 
@@ -2755,7 +2757,7 @@ async fn read_retained_older_page(
         Ok((page, names, titles))
     }
     .await;
-    store.close().await;
+    store.close().await.ok();
     let (page, names, titles) = read?;
     Ok((slot, page, names, titles))
 }
@@ -3953,12 +3955,14 @@ async fn send_text(
         manager
             .send_message_to_group(&master_key, data_message, timestamp)
             .await
+            .map(|_| ())
             .map_err(|_| ())?;
     } else {
         let service_id = service_id_of(&outbound.conversation_id).ok_or(())?;
         manager
             .send_message(service_id, data_message, timestamp)
             .await
+            .map(|_| ())
             .map_err(|_| ())?;
     }
     thinwire_protocol::emit_send_accepted(
@@ -4061,12 +4065,14 @@ async fn send_data(
         manager
             .send_message_to_group(&master_key, data_message, timestamp)
             .await
+            .map(|_| ())
             .map_err(|_| ())
     } else {
         let service_id = service_id_of(conversation_id).ok_or(())?;
         manager
             .send_message(service_id, data_message, timestamp)
             .await
+            .map(|_| ())
             .map_err(|_| ())
     }
 }
@@ -4379,7 +4385,7 @@ async fn avatar_plan(store: &SqliteStore) -> AvatarPlan {
                 break;
             }
             let (key, group) = item;
-            if let Ok(Some(bytes)) = store.group_avatar(key).await
+            if let Ok(Some(bytes)) = store.group_avatar(key, &group.avatar).await
                 && !bytes.is_empty()
             {
                 ready.push((super::group::group_id(&key), bytes));
@@ -5568,7 +5574,7 @@ mod tests {
         );
 
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
         let _ = std::fs::remove_file(&path);
     }
 
@@ -5805,7 +5811,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         assert_eq!(group, "Kept", "the group name stays");
 
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
         let _ = std::fs::remove_file(&path);
     }
 
@@ -6005,7 +6011,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         assert_eq!(messages, 1, "a failed clear does not drop history");
 
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
         let _ = std::fs::remove_file(&path);
     }
 
@@ -6041,12 +6047,12 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             "the ACI stays after the key wipe"
         );
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         let (pending, _pending_url, pending_pool) = open_pending_db(&dir).await;
         insert_registration(&pending_pool, REJECTED_REGISTRATION).await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
 
         separate_previous_account(&dir)
             .await
@@ -6128,7 +6134,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             vec!["Kept".to_string()],
             "publish_chats still lists this group"
         );
-        store.close().await;
+        store.close().await.ok();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6162,14 +6168,14 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         assert_eq!(before.groups, 1);
         assert_eq!(before.profiles, 1);
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         let linked_aci = Uuid::from_u128(0x3333_3333_3333_3333_3333_3333_3333_3333);
         assert_ne!(linked_aci, previous);
         let (pending, _pending_url, pending_pool) = open_pending_db(&dir).await;
         insert_registration(&pending_pool, &registration_for(linked_aci)).await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
 
         let (bytes, guard) = capture_logs();
         tracing::callsite::rebuild_interest_cache();
@@ -6217,7 +6223,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             group_titles_of(&aside_store).await,
             vec!["Kept".to_string()]
         );
-        aside_store.close().await;
+        aside_store.close().await.ok();
 
         let active = open_signal_store(&url).await.expect("active store");
         assert_eq!(
@@ -6272,7 +6278,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         }
         let still = account_rows(&aside).await;
         assert_eq!(still, before, "the previous store is left untouched");
-        active.close().await;
+        active.close().await.ok();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6342,7 +6348,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             "a missed account id row leaves the history in place"
         );
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         assert!(
             set_aside_store_without_aci(&dir)
@@ -6383,7 +6389,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         assert_eq!(fresh_rows.contacts, 0);
         assert_eq!(fresh_rows.groups, 0);
         assert_eq!(fresh_rows.profiles, 0);
-        fresh.close().await;
+        fresh.close().await.ok();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6416,14 +6422,14 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             "removal clears the registration row"
         );
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         let linked_aci = Uuid::from_u128(0x3333_3333_3333_3333_3333_3333_3333_3333);
         assert_ne!(linked_aci, previous);
         let (pending, _pending_url, pending_pool) = open_pending_db(&dir).await;
         insert_registration(&pending_pool, &registration_for(linked_aci)).await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
         separate_previous_account(&dir)
             .await
             .expect("a different number moves the previous store aside");
@@ -6482,7 +6488,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             contact_names_of(&active).await.is_empty(),
             "the new account does not list the previous contact"
         );
-        active.close().await;
+        active.close().await.ok();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6506,12 +6512,12 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         save_contact_message(&mut store, &first_contact, "first number").await;
         assert!(forget_rejected_registration(&mut store, &url).await);
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         let (pending, _pending_url, pending_pool) = open_pending_db(&dir).await;
         insert_registration(&pending_pool, &registration_for(second_aci)).await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
         separate_previous_account(&dir)
             .await
             .expect("the first number moves aside");
@@ -6520,12 +6526,12 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         save_contact_message(&mut store, &second_contact, "second number").await;
         assert!(forget_rejected_registration(&mut store, &url).await);
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         let (pending, _pending_url, pending_pool) = open_pending_db(&dir).await;
         insert_registration(&pending_pool, &registration_for(third_aci)).await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
         separate_previous_account(&dir)
             .await
             .expect("the second number moves aside");
@@ -6609,24 +6615,24 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         save_contact_message(&mut store, &ada, "kept on A").await;
         assert!(forget_rejected_registration(&mut store, &url).await);
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         let (mut pending, _pending_url, pending_pool) = open_pending_db(&dir).await;
         insert_registration(&pending_pool, &registration_for(aci_b)).await;
         save_contact_message(&mut pending, &bea, "on B").await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
         separate_previous_account(&dir).await.expect("B replaces A");
 
         let (mut store, url, pool) = open_session_db(&dir).await;
         assert!(forget_rejected_registration(&mut store, &url).await);
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         let (pending, _pending_url, pending_pool) = open_pending_db(&dir).await;
         insert_registration(&pending_pool, &registration_for(aci_a)).await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
         separate_previous_account(&dir).await.expect("A returns");
 
         assert!(
@@ -6665,7 +6671,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             _ => panic!("stored history is a data message"),
         }
         assert_eq!(contact_names_of(&active).await, vec!["Ada".to_string()]);
-        active.close().await;
+        active.close().await.ok();
 
         let (bytes, guard) = capture_logs();
         tracing::callsite::rebuild_interest_cache();
@@ -6776,13 +6782,13 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         save_contact_message(&mut store, &ada, "kept on A").await;
         assert!(forget_rejected_registration(&mut store, &url).await);
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         let (mut pending, _pending_url, pending_pool) = open_pending_db(&dir).await;
         insert_registration(&pending_pool, &registration_for(aci_b)).await;
         save_contact_message(&mut pending, &bea, "on B").await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
         separate_previous_account(&dir)
             .await
             .expect("B replaces A and A is retained");
@@ -6790,12 +6796,12 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         let (mut store, url, pool) = open_session_db(&dir).await;
         assert!(forget_rejected_registration(&mut store, &url).await);
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         let (pending, _pending_url, pending_pool) = open_pending_db(&dir).await;
         insert_registration(&pending_pool, &registration_for(aci_a)).await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
         park_previous_store(&dir, Some(aci_b))
             .await
             .expect("B is parked");
@@ -6870,7 +6876,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             _ => panic!("stored history is a data message"),
         }
         assert_eq!(contact_names_of(&store).await, vec!["Ada".to_string()]);
-        store.close().await;
+        store.close().await.ok();
 
         let live_rows = account_rows(&sqlite_store_path(&crash.dir)).await;
         let b_rows = account_rows(&sqlite_store_path(&b_dir)).await;
@@ -6959,7 +6965,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         save_contact_message(&mut store, &ada, "on A").await;
         assert!(forget_rejected_registration(&mut store, &url).await);
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         replace_with_account(&dir, aci_b).await;
         replace_with_account(&dir, aci_c).await;
@@ -7008,12 +7014,12 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
                 forget_rejected_registration(&mut store, &url).await,
                 "the open account can be cleared"
             );
-            store.close().await;
+            store.close().await.ok();
         }
         let (pending, _pending_url, pending_pool) = open_pending_db(dir).await;
         insert_registration(&pending_pool, &registration_for(aci)).await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
         separate_previous_account(dir)
             .await
             .expect("the link is placed");
@@ -7063,7 +7069,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         let mut store = open_signal_store(&url).await.expect("store");
         let contact = named_contact(3, "Ada");
         save_contact_message(&mut store, &contact, "kept").await;
-        store.close().await;
+        store.close().await.ok();
         let slot_bytes = b"1\n".to_vec();
         std::fs::write(aside.join(RETAINED_SLOT_FILE), &slot_bytes).expect("slot");
 
@@ -7132,7 +7138,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         save_contact_message(&mut store, &ada, "kept on the suffixed store").await;
         assert!(forget_rejected_registration(&mut store, &url).await);
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         let leftover = dir.join(RETAINED_DIR).join(aci_a.to_string());
         std::fs::create_dir_all(&leftover).expect("leftover dir");
@@ -7180,7 +7186,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             }
             _ => panic!("stored history is a data message"),
         }
-        active.close().await;
+        active.close().await.ok();
 
         let (bytes, guard) = capture_logs();
         tracing::callsite::rebuild_interest_cache();
@@ -7237,7 +7243,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
                 .await
                 .expect("history");
         }
-        store.close().await;
+        store.close().await.ok();
         std::fs::write(aside.join(RETAINED_SLOT_FILE), "1\n").expect("slot");
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -7340,7 +7346,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
                 .await
                 .expect("history");
         }
-        store.close().await;
+        store.close().await.ok();
         let slot_path = aside.join(RETAINED_SLOT_FILE);
         std::fs::write(&slot_path, "1\n").expect("slot");
         let slot_bytes = std::fs::read(&slot_path).expect("slot");
@@ -7620,7 +7626,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
 
         let url = path.to_str().expect("path");
         let opened = open_retained_store(url).await.expect("open migrates");
-        opened.close().await;
+        opened.close().await.ok();
         let after_open = retained_kept_rows(&path).await;
         assert_eq!(after_open, before, "the migration keeps the rows");
         assert!(
@@ -7659,7 +7665,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         let (mut store, _url, pool) = open_session_db(&dir).await;
         save_contact_message(&mut store, &contact, "kept encrypted").await;
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
         park_previous_store(&dir, Some(aci)).await.expect("park");
         let retained = sqlite_store_path(&dir.join(RETAINED_DIR).join(aci.to_string()));
         assert!(retained.is_file(), "the retained store is the moved file");
@@ -7681,7 +7687,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             .await
             .expect("the session key opens the retained store");
         let names = retained_contact_names(&opened).await;
-        opened.close().await;
+        opened.close().await.ok();
         assert_eq!(
             names.get(&contact.uuid.to_string()).map(String::as_str),
             Some("Ada")
@@ -7934,6 +7940,27 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             pending_members BLOB NOT NULL,
             requesting_members BLOB NOT NULL
         )",
+        "CREATE TABLE profile_keys (uuid BLOB NOT NULL PRIMARY KEY, key BLOB NOT NULL)",
+        "CREATE TABLE profiles (
+            uuid BLOB NOT NULL PRIMARY KEY,
+            given_name TEXT,
+            family_name TEXT,
+            about TEXT,
+            about_emoji TEXT,
+            avatar TEXT,
+            unrestricted_unidentified_access BOOLEAN NOT NULL DEFAULT 0,
+            FOREIGN KEY (uuid) REFERENCES profile_keys (uuid) ON DELETE CASCADE
+        )",
+        "CREATE TABLE profile_avatars (
+            uuid BLOB NOT NULL PRIMARY KEY,
+            bytes BLOB NOT NULL,
+            FOREIGN KEY (uuid) REFERENCES profile_keys (uuid) ON UPDATE CASCADE
+        )",
+        "CREATE TABLE group_avatars (
+            group_master_key BLOB PRIMARY KEY,
+            bytes BLOB NOT NULL,
+            FOREIGN KEY (group_master_key) REFERENCES groups (master_key) ON DELETE CASCADE
+        )",
         "CREATE TABLE threads (
             id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
             group_master_key BLOB UNIQUE,
@@ -8003,7 +8030,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             recipient: row.try_get(4).expect("recipient"),
         };
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
         let _ = std::fs::remove_dir_all(&dir);
         stored
     }
@@ -8485,7 +8512,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         insert_registration(&pending_pool, REJECTED_REGISTRATION).await;
         let linked = registered_aci(&pending).await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
         assert!(
             pending_store_path(&dir).is_file(),
             "the pending link file is the only store file"
@@ -8527,7 +8554,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             !pending_store_path(&dir).exists(),
             "the pending link file is gone"
         );
-        manager.store().close().await;
+        manager.store().close().await.ok();
 
         let neither = temp_session_dir("resume-no-store");
         let idle = Arc::new(Session::new());
@@ -8564,7 +8591,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         let (store, _url, pool) = open_session_db(&dir).await;
         insert_registration(&pool, REJECTED_REGISTRATION).await;
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
         std::fs::create_dir_all(dir.join(RETAINED_DIR)).expect("dir");
 
         let session = Arc::new(Session::new());
@@ -8592,7 +8619,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             )),
             "the retained publish has not sent while it is held: {early:?}"
         );
-        manager.store().close().await;
+        manager.store().close().await.ok();
 
         hold.notify_one();
         drop(events);
@@ -8625,7 +8652,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             "the pending file has no registration"
         );
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
 
         let session = Arc::new(Session::new());
         session.set_resume_only(true);
@@ -8660,11 +8687,11 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         let (store, _url, pool) = open_session_db(&dir).await;
         insert_registration(&pool, &registration_for(aci_a)).await;
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
         let (pending, _pending_url, pending_pool) = open_pending_db(&dir).await;
         insert_registration(&pending_pool, &registration_for(aci_b)).await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
 
         let (bytes, guard) = capture_logs();
         tracing::callsite::rebuild_interest_cache();
@@ -8687,7 +8714,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         let unreadable = temp_session_dir("pending-unreadable");
         let (live, _live_url, live_pool) = open_session_db(&unreadable).await;
         live_pool.close().await;
-        live.close().await;
+        live.close().await.ok();
         std::fs::write(pending_store_path(&unreadable), b"not a database").expect("pending");
         let (bytes, guard) = capture_logs();
         tracing::callsite::rebuild_interest_cache();
@@ -8737,13 +8764,13 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             "the session file has no registration"
         );
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
 
         let (pending, _pending_url, pending_pool) = open_pending_db(&dir).await;
         insert_registration(&pending_pool, REJECTED_REGISTRATION).await;
         let linked = registered_aci(&pending).await;
         pending_pool.close().await;
-        pending.close().await;
+        pending.close().await.ok();
 
         recover_pending_link(&dir)
             .await
@@ -8764,7 +8791,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             !pending_store_path(&dir).exists(),
             "the pending link is placed in the session store"
         );
-        store.close().await;
+        store.close().await.ok();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9369,7 +9396,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         }
         insert_unreadable_copies(&pool, bad_count, 1_600_000_100_000).await;
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
         (dir, url)
     }
 
@@ -9401,7 +9428,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             }
             assert!(page.more, "an empty cap page stays open");
         }
-        store.close().await;
+        store.close().await.ok();
         (bodies, skipped)
     }
 
@@ -10281,6 +10308,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
                 profiled.uuid,
                 ProfileKey::create([1; 32]),
                 profile("Bea", Some("Lima")),
+                chrono::Utc::now(),
             )
             .await
             .expect("profile");
@@ -10290,6 +10318,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
                 keyed_only.uuid,
                 ProfileKey::create([3; 32]),
                 profile("Cid", None),
+                chrono::Utc::now(),
             )
             .await
             .expect("message key profile");
@@ -10352,7 +10381,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             .expect("cached group");
         let group_png = GROUP_PNG.to_vec();
         store
-            .save_group_avatar(cached_key, &group_png)
+            .save_group_avatar(cached_key, "cdn/group", &group_png)
             .await
             .expect("group picture");
         store
@@ -10440,7 +10469,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         );
 
         pool.close().await;
-        store.close().await;
+        store.close().await.ok();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
