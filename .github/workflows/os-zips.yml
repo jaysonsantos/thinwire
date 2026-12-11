@@ -14,6 +14,7 @@
 # Each archive holds the MIT app and two AGPL-3.0-only helper programs: the
 # WhatsApp helper and the Signal helper (ADR 0013). The macOS app also
 # holds a small LGPL GStreamer runtime for in-app video (ADR 0015). The
+# Linux app has video too and links the GStreamer of the system. The
 # app does not link a helper: it starts each one as a child process. The
 # helper-source job uploads the Corresponding Source of the helpers from
 # the same run, with the same retention as the archives.
@@ -81,11 +82,16 @@ jobs:
             libc++-dev \
             libc++abi-dev \
             libasound2-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
             patchelf
           # libc++-dev pulls libunwind-18-dev. Do not also install libunwind-dev;
           # those packages conflict.
           # libasound2-dev supplies alsa.pc. Voice notes link ALSA through
           # rodio, and alsa-sys finds that file with pkg-config.
+          # The GStreamer dev packages supply the .pc files of the `video`
+          # feature (ADR 0015). The app then needs the GStreamer core and
+          # base libraries of the system to start.
 
       - name: Install Rust toolchain
         run: rustup show
@@ -119,10 +125,11 @@ jobs:
             exit 1
           fi
 
-      # In-app video (ADR 0015) on macOS only. The app links GStreamer from
-      # the official framework, and the stage step copies a small part of it
-      # into Thinwire.app. Linux and Windows do not have `video` yet: the
-      # Linux zip must start on a system with no GStreamer.
+      # In-app video (ADR 0015) on macOS and Linux. The macOS app links
+      # GStreamer from the official framework, and the stage step copies a
+      # small part of it into Thinwire.app. The Linux app links the
+      # GStreamer of the system: it does not start on a system with no
+      # GStreamer core and base libraries. Windows does not have `video` yet.
       - name: Install GStreamer
         if: runner.os == 'macOS'
         shell: bash
@@ -130,23 +137,26 @@ jobs:
           GSTREAMER_PC: ${{ runner.temp }}/gstreamer-pkgconfig
         run: scripts/install-gstreamer-macos.sh "$GSTREAMER_PC"
 
-      # scripts/check-release-tree.sh reads the feature list of this line.
-      - name: Build release binary
-        if: runner.os != 'macOS'
-        env:
-          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
-          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-        run: cargo build --release -p thinwire --features telegram-tdlib,whatsapp-web,signal-local,discord-bot
-
-      # The same features as the line above, and `video`. `video` adds no
-      # protocol and no AGPL code.
+      # scripts/check-release-tree.sh reads the feature list of the first
+      # app build line, so this line stays first. On Linux the
+      # PKG_CONFIG_PATH folder does not exist, and pkg-config reads the
+      # system folders.
       - name: Build release binary with video
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         env:
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           PKG_CONFIG_PATH: ${{ runner.temp }}/gstreamer-pkgconfig
         run: cargo build --release -p thinwire --features telegram-tdlib,whatsapp-web,signal-local,discord-bot,video
+
+      # The same features as the line above, with no `video`. `video` adds no
+      # protocol and no AGPL code.
+      - name: Build release binary
+        if: runner.os == 'Windows'
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: cargo build --release -p thinwire --features telegram-tdlib,whatsapp-web,signal-local,discord-bot
 
       # Each AGPL helper is its own program. It gets no publisher secret.
       - name: Build the WhatsApp helper

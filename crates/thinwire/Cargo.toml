@@ -32,8 +32,8 @@ video = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
 # Every protocol of a release build, in one switch for a local build. It is the
 # list of `release_features` in `scripts/test-release-features.sh` without the
 # Cargo prefix, and `scripts/check-local-only-features.sh` keeps both the same.
-# `video` is not a protocol: it is the in-app video player (ADR 0015). The OS
-# zips do not have it yet.
+# `video` is not a protocol: it is the in-app video player (ADR 0015). The
+# macOS and Linux zips have it. The Windows zip does not have it yet.
 all-protocols = [
   "telegram-tdlib",
   "slack-oauth",

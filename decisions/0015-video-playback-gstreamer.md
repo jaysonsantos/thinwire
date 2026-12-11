@@ -38,4 +38,10 @@ The owner preferred GStreamer and accepted FFmpeg.
 - `scripts/bundle-gstreamer-macos.sh` copies 18 plugins and the libraries that they need into `Thinwire.app`: the libraries into `Contents/Frameworks` and the plugins into `Contents/PlugIns`. These places have no subfolder, because codesign reads a folder there as a nested bundle. It thins each file to arm64. The runtime adds about 30 MB to the app. The decoders are `applemedia` (VideoToolbox and AudioToolbox), Opus, and libvpx. The app does not ship FFmpeg or a GPL plugin.
 - The app scans the plugin folder of the bundle at start. It does not use `gst-plugin-scanner`: GStreamer loads the plugins in the app process.
 - The stage step signs each copied file with the signature of the app before notarization.
-- The Linux and Windows zips do not have `video` yet.
+- The Windows zip does not have `video` yet.
+
+## Packaging on Linux (2026-12-11)
+
+- The Linux zip has the `video` feature. The CI build installs the GStreamer development packages of Ubuntu 24.04 and links the core, app, and video libraries of GStreamer dynamically. The zip ships no GStreamer file.
+- The app uses the GStreamer of the system and its plugin registry. A clip plays only when the system has `playbin` (base), `qtdemux` (good), and an H.264 and AAC decoder (libav or VA-API).
+- The Linux app does not start on a system with no GStreamer core and base libraries. This replaces the rule that the Linux zip starts on such a system. Desktop systems with GNOME or KDE have these libraries. The AUR package depends on them.
