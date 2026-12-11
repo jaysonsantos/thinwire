@@ -7,8 +7,8 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use quick_xml::{Reader, XmlVersion};
 use quick_xml::events::Event as XmlEvent;
+use quick_xml::{Reader, XmlVersion};
 
 use super::{Action, BAD_SIGNATURE, CHECK_FAILED, PlainError};
 

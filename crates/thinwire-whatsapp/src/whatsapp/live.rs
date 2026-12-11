@@ -1523,7 +1523,8 @@ mod tests {
     #[test]
     fn a_round_video_message_is_a_note() {
         let mut message = wa::Message::default();
-        message.ptv_message = whatsapp_rust::waproto::protobuf::MessageField::some(video_with(|_| {}));
+        message.ptv_message =
+            whatsapp_rust::waproto::protobuf::MessageField::some(video_with(|_| {}));
         assert_eq!(body_of(&message).as_deref(), Some("[video message]"));
         let video = video_of(&message).expect("a video message");
         assert!(video.note);
@@ -1725,8 +1726,9 @@ mod tests {
     fn body_uses_text_caption_or_media_label() {
         assert_eq!(body_of(&wa::Message::text("  hi ")).as_deref(), Some("hi"));
         let mut image = wa::Message::default();
-        image.image_message =
-            whatsapp_rust::waproto::protobuf::MessageField::some(wa::message::ImageMessage::default());
+        image.image_message = whatsapp_rust::waproto::protobuf::MessageField::some(
+            wa::message::ImageMessage::default(),
+        );
         assert_eq!(body_of(&image).as_deref(), Some("[photo]"));
         assert_eq!(body_of(&wa::Message::default()), None);
     }

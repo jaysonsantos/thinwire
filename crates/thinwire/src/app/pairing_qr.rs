@@ -186,7 +186,8 @@ mod tests {
         let first_line = provisioning_qr_image("2@alpha-line-of-the-same-code").expect("line");
         assert_eq!(whole.resolution()[0], whole.resolution()[1]);
         assert_ne!(
-            whole.pixels(), first_line.pixels(),
+            whole.pixels(),
+            first_line.pixels(),
             "the second line is part of the same code"
         );
         assert_ne!(

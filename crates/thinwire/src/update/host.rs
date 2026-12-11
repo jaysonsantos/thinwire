@@ -5,9 +5,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use base64::Engine;
+use ed25519_dalek::VerifyingKey;
 use ureq::Body;
 use ureq::http::Response as HttpResponse;
-use ed25519_dalek::VerifyingKey;
 
 use super::machine::{
     self, ArchiveFile, BuildId, Feed, MAX_APPCAST, MAX_DOWNLOAD, MAX_RELEASE_JSON, Offer,
@@ -409,7 +409,9 @@ fn fetch(start: &str, accept: &str, total: Duration) -> Result<Response, PlainEr
             .map_err(|_| CHECK_FAILED)?;
         let status = response.status().as_u16();
         if (300..400).contains(&status) {
-            let location = header(&response, "location").ok_or(CHECK_FAILED)?.to_string();
+            let location = header(&response, "location")
+                .ok_or(CHECK_FAILED)?
+                .to_string();
             current = follow_redirect(&current, &location, hops)?;
             hops += 1;
             continue;
