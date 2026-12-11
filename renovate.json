@@ -1,30 +1,53 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"],
+  "extends": [
+    "config:recommended"
+  ],
   "semanticCommits": "enabled",
   "packageRules": [
     {
-      "matchUpdateTypes": ["minor", "patch"],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
       "groupName": "all non-major updates"
     },
     {
       "description": "whisperfish/presage crates share one git revision. Bumping only one duplicates presage and libsignal-service in Cargo.lock. For a rev-pinned Cargo git dependency the packageName is the git URL; the crate name is the depName.",
-      "matchDepNames": ["presage", "presage-store-sqlite"],
+      "matchDepNames": [
+        "presage",
+        "presage-store-sqlite"
+      ],
       "groupName": "whisperfish/presage"
     },
     {
       "description": "whatsapp-rust sqlite-storage needs diesel ^2.3.14 and sqlite-wasm-rs 0.6. diesel 2.3.13 accepts only sqlite-wasm-rs <0.6, and both sqlite-wasm-rs versions set links = \"wsqlite3\", so Cargo refuses a lock that keeps both. diesel 2.3.14 still accepts the older sqlite-wasm-rs, so the lock keeps it unless sqlite-wasm-rs is updated in the same change. Group diesel and sqlite-wasm-rs with the whatsapp-rust updates.",
-      "matchDepNames": ["whatsapp-rust", "diesel", "sqlite-wasm-rs"],
+      "matchDepNames": [
+        "whatsapp-rust",
+        "diesel",
+        "sqlite-wasm-rs"
+      ],
       "groupName": "whatsapp-rust"
     },
     {
       "description": "libsqlite3-sys must match presage-store-sqlite and whatsapp-rust. Only one version can link.",
-      "matchPackageNames": ["libsqlite3-sys"],
+      "matchPackageNames": [
+        "libsqlite3-sys"
+      ],
       "allowedVersions": "<0.37"
     },
     {
       "description": "notify-rust 4.18.2, zbus-secret-service-keyring-store 1.0.1, and secret-service 5.2.0 require zbus ^5. crates/thinwire-notify must use the same zbus major as the keychain.",
-      "matchPackageNames": ["zbus"],
+      "matchPackageNames": [
+        "zbus"
+      ],
+      "allowedVersions": "<6"
+    },
+    {
+      "description": "thinwire-core downcasts the errors of zbus-secret-service-keyring-store to secret_service::Error to choose the keyutils fallback. zbus-secret-service-keyring-store 1.0.1 uses secret-service ^5. A newer direct secret-service is a second copy, the downcast never matches, and no build error shows it. Raise this bound only with a store release that uses the same secret-service major.",
+      "matchPackageNames": [
+        "secret-service"
+      ],
       "allowedVersions": "<6"
     }
   ]
