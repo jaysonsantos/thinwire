@@ -728,6 +728,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "bindgen"
+version = "0.73.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
+dependencies = [
+ "bitflags 2.13.2",
+ "cexpr",
+ "clang-sys",
+ "log",
+ "prettyplease 0.3.0",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "rustc-hash 2.1.3",
+ "shlex 2.0.1",
+ "syn 3.0.6",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -840,7 +859,7 @@ version = "3.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bd0f9631d8aaaee112c41985d675ef269e02acbd4f33122836af4f0c5f699ff6"
 dependencies = [
- "darling 0.24.1",
+ "darling",
  "ident_case",
  "prettyplease 0.3.0",
  "proc-macro2",
@@ -871,62 +890,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
 dependencies = [
  "tinyvec",
-]
-
-[[package]]
-name = "buffa"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a92f2f5df67a9d5ccfc65237bfc954c56328aee40a04a9b92381ecba370be246"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "foldhash 0.1.5",
- "hashbrown 0.15.5",
- "once_cell",
- "rustversion",
- "serde",
- "serde_json",
- "smoothutf8",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "buffa-build"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eee6b6b4a8d23f1f98a043f188f4d9d2ef8bee43191f42e93ac577f3c3b0f334"
-dependencies = [
- "buffa",
- "buffa-codegen",
- "tempfile",
-]
-
-[[package]]
-name = "buffa-codegen"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb4bea10ef85ea3d06a20412c67cb612527feb25f33367eab850139441fb5dd9"
-dependencies = [
- "buffa",
- "buffa-descriptor",
- "prettyplease 0.2.37",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "buffa-descriptor"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b7dd79a6898e70dac8adae959c8ad2cae51ed96397935c91c996280cedcb55e"
-dependencies = [
- "buffa",
- "rustversion",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1392,7 +1355,7 @@ version = "0.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee3344d349528f449816cfa85e558c439bdca5a6d8a738cfb21e69f0b2b1952f"
 dependencies = [
- "hax-lib",
+ "hax-lib 0.3.7",
  "pastey",
  "rand 0.10.3",
 ]
@@ -1477,9 +1440,21 @@ version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc7459e07732f6de74001fcf73a3fdfbb0f368e4fd8e2392f4a2206a065e6e95"
 dependencies = [
- "bindgen",
+ "bindgen 0.72.1",
  "cc",
  "pkg-config",
+]
+
+[[package]]
+name = "crabgrind"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3f4bc9b199b6cfdf87ef7960ac7be99306a1ad4d6c442b1c3701cddb22ea47d"
+dependencies = [
+ "bindgen 0.73.2",
+ "cc",
+ "pkg-config",
+ "rustversion",
 ]
 
 [[package]]
@@ -1670,36 +1645,12 @@ dependencies = [
 
 [[package]]
 name = "darling"
-version = "0.21.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cdf337090841a411e2a7f3deb9187445851f91b309c0c0a29e05f74a00a48c0"
-dependencies = [
- "darling_core 0.21.3",
- "darling_macro 0.21.3",
-]
-
-[[package]]
-name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed17f5901b6630b993ca003def43f2f8ef4014fc13b047b57aad617ff32bc2ec"
 dependencies = [
- "darling_core 0.24.1",
- "darling_macro 0.24.1",
-]
-
-[[package]]
-name = "darling_core"
-version = "0.21.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1247195ecd7e3c85f83c8d2a366e4210d588e802133e1e355180a9870b517ea4"
-dependencies = [
- "fnv",
- "ident_case",
- "proc-macro2",
- "quote",
- "strsim",
- "syn 2.0.119",
+ "darling_core",
+ "darling_macro",
 ]
 
 [[package]]
@@ -1717,22 +1668,11 @@ dependencies = [
 
 [[package]]
 name = "darling_macro"
-version = "0.21.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d38308df82d1080de0afee5d069fa14b0326a88c14f15c5ccda35b4a6c414c81"
-dependencies = [
- "darling_core 0.21.3",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "darling_macro"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ac7135c3ef02b2f7833bbeb1be5ba7f966dcde8a87c6b87f65a778d71a02785"
 dependencies = [
- "darling_core 0.24.1",
+ "darling_core",
  "quote",
  "syn 3.0.6",
 ]
@@ -1766,7 +1706,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -1850,48 +1790,54 @@ dependencies = [
 
 [[package]]
 name = "diesel"
-version = "2.3.14"
-source = "git+https://github.com/jaysonsantos/thinwire?rev=cdcc1cea3ebb6d51bd95dbcabc0ce1e7ec0872d4#cdcc1cea3ebb6d51bd95dbcabc0ce1e7ec0872d4"
+version = "2.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ac315e5813dd853251e69c1606af087992f6018c73a9e9d19d3b75ff676d35e"
 dependencies = [
+ "bitflags 2.13.2",
  "diesel_derives",
  "downcast-rs 2.0.2",
+ "jiff 1.1.1",
  "libsqlite3-sys",
  "r2d2",
+ "serde_json",
  "sqlite-wasm-rs",
+ "sqlstate",
  "time",
 ]
 
 [[package]]
-name = "diesel_derives"
-version = "2.3.10"
+name = "diesel_attribute_parser"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecbd51fb6c020672543641167efa4e6417ff7ad76849ed556ace3595e72de03a"
+checksum = "de6c008369e0bc4e26f385874b8d1da517112b4ebe2f8e6b1e3331c781039d71"
 dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
+name = "diesel_derives"
+version = "2.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc832d4506caa226aca5e05ac947428b5896643aa9105fa11ee1c716f2def476"
+dependencies = [
+ "diesel_attribute_parser",
  "diesel_table_macro_syntax",
  "dsl_auto_type",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "diesel_migrations"
-version = "2.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28d0f4a98124ba6d4ca75da535f65984badec16a003b6e2f94a01e31a79490b8"
-dependencies = [
- "diesel",
- "migrations_internals",
- "migrations_macros",
+ "syn 3.0.6",
 ]
 
 [[package]]
 name = "diesel_table_macro_syntax"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe2444076b48641147115697648dc743c2c00b61adade0f01ce67133c7babe8c"
+checksum = "d05c7977b58892eda3f17d46fd57fb23e865d1e54f59b224a6cc09935013747c"
 dependencies = [
- "syn 2.0.119",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -2038,16 +1984,16 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "dsl_auto_type"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd122633e4bef06db27737f21d3738fb89c8f6d5360d6d9d7635dda142a7757e"
+checksum = "cc51ea5a4c1cfac05a51e51cdbb6a5471bbb88091fcb045a27ff13b38e9a3204"
 dependencies = [
- "darling 0.21.3",
+ "darling",
  "either",
  "heck",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -2264,7 +2210,7 @@ dependencies = [
  "pollster",
  "serde",
  "tempfile",
- "toml 1.1.6+spec-1.1.0",
+ "toml",
  "wgpu",
 ]
 
@@ -3283,7 +3229,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
  "foldhash 0.1.5",
- "serde",
 ]
 
 [[package]]
@@ -3304,6 +3249,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
  "foldhash 0.2.0",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -3321,7 +3268,18 @@ version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "01a33cb227f97ee5c419064c31d7c55a7d895f28d8019ccdadc311cc036500c4"
 dependencies = [
- "hax-lib-macros",
+ "hax-lib-macros 0.3.7",
+ "num-bigint",
+ "num-traits",
+]
+
+[[package]]
+name = "hax-lib"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb3bfcfc915e894c331662e4ac76706b777a5956535ea24535f4df30da04b1bf"
+dependencies = [
+ "hax-lib-macros 0.4.2",
  "num-bigint",
  "num-traits",
 ]
@@ -3332,8 +3290,20 @@ version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28da835a5f153e9f3d0cc1f42ee605a1cfa9093c93348193793d60a1b0908b51"
 dependencies = [
- "hax-lib-macros-types",
+ "hax-lib-macros-types 0.3.7",
  "proc-macro-error2",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "hax-lib-macros"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e9010990fcba1d1494047fa433a433be0a5df23653a9784c739f7bba270272e"
+dependencies = [
+ "hax-lib-macros-types 0.4.2",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -3344,6 +3314,19 @@ name = "hax-lib-macros-types"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eed327e9a28d6ee018a4a9ba842d4ee27e378c8a591d2beb6f42f32b24a02fcb"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "hax-lib-macros-types"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e053e3a5aeb92df47b07323180c5088edc488ca49883a234f6c73255c54cc520"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3418,7 +3401,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "812de62ab573b876c6c40d7553bae9402ae3bad95b64af06f964388eecb9b7b1"
 dependencies = [
  "hpke-rs-crypto",
- "libcrux-sha3",
+ "libcrux-sha3 0.0.10",
  "log",
  "subtle",
  "zeroize",
@@ -3851,14 +3834,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ab1baf72f08796de0260609515130699b890ac25f30e610ad894bc5856cafdb"
 dependencies = [
  "defmt",
- "jiff-core",
- "jiff-static",
+ "jiff-core 0.1.1",
+ "jiff-static 0.2.37",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core 1.1.1",
+ "jiff-static 1.1.1",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
 ]
 
 [[package]]
@@ -3872,15 +3869,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "jiff-static"
 version = "0.2.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "378268a1116ad67ae6228701118ac9f491d78fda38a40a1f1a9e1348de6f7212"
 dependencies = [
- "jiff-core",
+ "jiff-core 0.1.1",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core 1.1.1",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -4080,7 +4098,7 @@ dependencies = [
  "libcrux-hacl-rs",
  "libcrux-macros",
  "libcrux-sha2",
- "libcrux-traits",
+ "libcrux-traits 0.0.8",
 ]
 
 [[package]]
@@ -4090,7 +4108,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98a0c574d4eb81d0814bc2b91e4a433d7e0b35851b1d62eb5dd95c064f1f76d0"
 dependencies = [
  "core-models",
- "hax-lib",
+ "hax-lib 0.3.7",
+]
+
+[[package]]
+name = "libcrux-intrinsics"
+version = "0.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e52c8c9f6647d6a288272a4384d1c0163a81df32d248e9be84ac65dee8246b"
+dependencies = [
+ "core-models",
+ "hax-lib 0.4.2",
 ]
 
 [[package]]
@@ -4109,12 +4137,26 @@ version = "0.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d8160f7d64fd2716b4fd05cc886a042f8dcda18d9206c0d506e2c67bdf97daa"
 dependencies = [
- "hax-lib",
- "libcrux-intrinsics",
- "libcrux-platform",
- "libcrux-secrets",
- "libcrux-sha3",
- "libcrux-traits",
+ "hax-lib 0.3.7",
+ "libcrux-intrinsics 0.0.8",
+ "libcrux-platform 0.0.3",
+ "libcrux-secrets 0.0.6",
+ "libcrux-sha3 0.0.10",
+ "libcrux-traits 0.0.8",
+]
+
+[[package]]
+name = "libcrux-ml-kem"
+version = "0.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ed5284aca0564023fd37205b1becb103bfcd37ef6f6a220192d1b075a8e19b3"
+dependencies = [
+ "hax-lib 0.4.2",
+ "libcrux-intrinsics 0.0.10",
+ "libcrux-platform 0.0.4",
+ "libcrux-secrets 0.0.8",
+ "libcrux-sha3 0.0.12",
+ "libcrux-traits 0.0.10",
 ]
 
 [[package]]
@@ -4127,13 +4169,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "libcrux-platform"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bf8bee8c35d34867a3762d6ee7b74e8523a882855c3cfce30484e9554342206"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "libcrux-secrets"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "79054fc9037cb70d6a546cf094cea7d7df06af5e49d230ba24103d27ccc886f1"
 dependencies = [
- "crabgrind",
- "hax-lib",
+ "crabgrind 0.2.6",
+ "hax-lib 0.3.7",
+]
+
+[[package]]
+name = "libcrux-secrets"
+version = "0.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38ae376c1514520cad255b2b199f9163c1825822df7d42efb9c835b0332af546"
+dependencies = [
+ "crabgrind 0.4.0",
+ "hax-lib 0.4.2",
 ]
 
 [[package]]
@@ -4144,7 +4205,7 @@ checksum = "960e46e1be0b77098cc6ce82137864936ecad3a1b9fd4303dd51202ca140dd1e"
 dependencies = [
  "libcrux-hacl-rs",
  "libcrux-macros",
- "libcrux-traits",
+ "libcrux-traits 0.0.8",
 ]
 
 [[package]]
@@ -4153,10 +4214,22 @@ version = "0.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c09f5c39afae0528e1f70a3c1e3c6ee649ec1f19dda26fc9b6ea91108fb879ef"
 dependencies = [
- "hax-lib",
- "libcrux-intrinsics",
- "libcrux-platform",
- "libcrux-traits",
+ "hax-lib 0.3.7",
+ "libcrux-intrinsics 0.0.8",
+ "libcrux-platform 0.0.3",
+ "libcrux-traits 0.0.8",
+]
+
+[[package]]
+name = "libcrux-sha3"
+version = "0.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90b0cf80f6519037036d7a6ccfb9e0e38364584f185c03ee53a09f593578fa32"
+dependencies = [
+ "hax-lib 0.4.2",
+ "libcrux-intrinsics 0.0.10",
+ "libcrux-platform 0.0.4",
+ "libcrux-traits 0.0.10",
 ]
 
 [[package]]
@@ -4165,7 +4238,17 @@ version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3fa7a21e8c2e8baa8b40f0b176740f2ca4baadd79d1b00e48d6b1e363c42085a"
 dependencies = [
- "libcrux-secrets",
+ "libcrux-secrets 0.0.6",
+ "rand 0.10.3",
+]
+
+[[package]]
+name = "libcrux-traits"
+version = "0.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14512aa663bde41efb5ec4a709f768530441ec25b7159d3bb8fe4145081c6b3d"
+dependencies = [
+ "libcrux-secrets 0.0.8",
  "rand 0.10.3",
 ]
 
@@ -4271,7 +4354,7 @@ dependencies = [
  "hmac",
  "indexmap 2.14.2",
  "itertools 0.15.0",
- "libcrux-ml-kem",
+ "libcrux-ml-kem 0.0.10",
  "libsignal-core",
  "libsignal-debug",
  "log",
@@ -4545,27 +4628,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "migrations_internals"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36c791ecdf977c99f45f23280405d7723727470f6689a5e6dbf513ac547ae10d"
-dependencies = [
- "serde",
- "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
-name = "migrations_macros"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36fc5ac76be324cfd2d3f2cf0fdf5d5d3c4f14ed8aaebadb09e304ba42282703"
-dependencies = [
- "migrations_internals",
- "proc-macro2",
- "quote",
 ]
 
 [[package]]
@@ -7064,7 +7126,7 @@ dependencies = [
  "hex",
  "indexmap 1.9.3",
  "indexmap 2.14.2",
- "jiff",
+ "jiff 0.2.37",
  "schemars 0.9.0",
  "schemars 1.2.2",
  "serde_core",
@@ -7079,7 +7141,7 @@ version = "3.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d607aa01a3cb0ad757d6fd216136910db3c97b102fe686585689615a02dbcdc"
 dependencies = [
- "darling 0.24.1",
+ "darling",
  "proc-macro2",
  "quote",
  "syn 3.0.6",
@@ -7115,6 +7177,12 @@ dependencies = [
  "cpufeatures 0.3.1",
  "digest 0.11.3",
 ]
+
+[[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sha2"
@@ -7288,7 +7356,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
- "jiff",
+ "jiff 0.2.37",
  "lazy_static",
  "mime",
  "mime_guess",
@@ -7404,9 +7472,6 @@ name = "smoothutf8"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b4ec95892483d6d94284caccfddb9b77111a4dcac33ed25d624248def0fa5f1"
-dependencies = [
- "simdutf8",
-]
 
 [[package]]
 name = "socket2"
@@ -7450,10 +7515,10 @@ dependencies = [
  "cpufeatures 0.3.1",
  "curve25519-dalek",
  "displaydoc",
- "hax-lib",
+ "hax-lib 0.3.7",
  "hkdf",
  "libcrux-hmac",
- "libcrux-ml-kem",
+ "libcrux-ml-kem 0.0.10",
  "log",
  "num_enum",
  "prost",
@@ -7482,6 +7547,12 @@ dependencies = [
  "rsqlite-vfs",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "sqlstate"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "858cea190fe7555971c35a5eb336858f1bf962a2bd7ceb8704fb1759b36af2cd"
 
 [[package]]
 name = "sqlx"
@@ -7982,7 +8053,7 @@ dependencies = [
  "cfg-expr",
  "heck",
  "pkg-config",
- "toml 1.1.6+spec-1.1.0",
+ "toml",
  "version-compare",
 ]
 
@@ -8052,7 +8123,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
  "windows-sys 0.61.2",
@@ -8480,25 +8551,12 @@ dependencies = [
  "http",
  "httparse",
  "rand 0.10.3",
- "ring",
  "rustls-pki-types",
+ "sha1_smol",
  "simdutf8",
  "tokio",
  "tokio-rustls",
  "tokio-util",
-]
-
-[[package]]
-name = "toml"
-version = "0.9.12+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf92845e79fc2e2def6a5d828f0801e29a2f8acc037becc5ab08595c7d5e9863"
-dependencies = [
- "serde_core",
- "serde_spanned",
- "toml_datetime 0.7.5+spec-1.1.0",
- "toml_parser",
- "winnow 0.7.15",
 ]
 
 [[package]]
@@ -8510,19 +8568,10 @@ dependencies = [
  "indexmap 2.14.2",
  "serde_core",
  "serde_spanned",
- "toml_datetime 1.1.1+spec-1.1.0",
+ "toml_datetime",
  "toml_parser",
  "toml_writer",
- "winnow 1.0.4",
-]
-
-[[package]]
-name = "toml_datetime"
-version = "0.7.5+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92e1cfed4a3038bc5a127e35a2d360f145e1f4b971b551a2ba5fd7aedf7e1347"
-dependencies = [
- "serde_core",
+ "winnow",
 ]
 
 [[package]]
@@ -8541,9 +8590,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1340ea94a5856333492c9064b02c778b191dd2c853778d9609debdcdfea3a614"
 dependencies = [
  "indexmap 2.14.2",
- "toml_datetime 1.1.1+spec-1.1.0",
+ "toml_datetime",
  "toml_parser",
- "winnow 1.0.4",
+ "winnow",
 ]
 
 [[package]]
@@ -8552,7 +8601,7 @@ version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d38ac1cf9b95face32296c0a3ede1fdc270627c9d9c02a7274dd6d960dc4d56"
 dependencies = [
- "winnow 1.0.4",
+ "winnow",
 ]
 
 [[package]]
@@ -9083,21 +9132,17 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wacore"
-version = "0.7.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=797d76ef63e798a40570129c26464323fe2159fd#797d76ef63e798a40570129c26464323fe2159fd"
+version = "0.8.0"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=cb80dfcd8b8c7694850c0b2e4998b89697a47378#cb80dfcd8b8c7694850c0b2e4998b89697a47378"
 dependencies = [
  "aes 0.9.2",
- "anyhow",
  "async-channel",
  "async-lock",
  "async-trait",
  "base64 0.23.1",
  "bon",
- "buffa",
- "buffa-build",
  "bytes",
  "cbc",
- "chrono",
  "compact_str",
  "ctr 0.10.1",
  "event-listener",
@@ -9131,11 +9176,9 @@ dependencies = [
 
 [[package]]
 name = "wacore-appstate"
-version = "0.7.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=797d76ef63e798a40570129c26464323fe2159fd#797d76ef63e798a40570129c26464323fe2159fd"
+version = "0.8.0"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=cb80dfcd8b8c7694850c0b2e4998b89697a47378#cb80dfcd8b8c7694850c0b2e4998b89697a47378"
 dependencies = [
- "anyhow",
- "buffa",
  "hex",
  "hkdf",
  "hmac",
@@ -9153,53 +9196,52 @@ dependencies = [
 
 [[package]]
 name = "wacore-binary"
-version = "0.7.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=797d76ef63e798a40570129c26464323fe2159fd#797d76ef63e798a40570129c26464323fe2159fd"
+version = "0.8.0"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=cb80dfcd8b8c7694850c0b2e4998b89697a47378#cb80dfcd8b8c7694850c0b2e4998b89697a47378"
 dependencies = [
  "bytes",
  "compact_str",
  "getrandom 0.4.3",
  "itoa",
  "serde",
- "serde_json",
  "siphasher",
  "smallvec",
  "smoothutf8",
  "stable_deref_trait",
  "yoke",
+ "yoke-derive",
  "zlib-rs",
 ]
 
 [[package]]
 name = "wacore-derive"
-version = "0.7.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=797d76ef63e798a40570129c26464323fe2159fd#797d76ef63e798a40570129c26464323fe2159fd"
+version = "0.8.0"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=cb80dfcd8b8c7694850c0b2e4998b89697a47378#cb80dfcd8b8c7694850c0b2e4998b89697a47378"
 dependencies = [
  "proc-macro2",
  "quote",
+ "sha2 0.11.1",
  "syn 3.0.6",
 ]
 
 [[package]]
 name = "wacore-libsignal"
-version = "0.7.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=797d76ef63e798a40570129c26464323fe2159fd#797d76ef63e798a40570129c26464323fe2159fd"
+version = "0.8.0"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=cb80dfcd8b8c7694850c0b2e4998b89697a47378#cb80dfcd8b8c7694850c0b2e4998b89697a47378"
 dependencies = [
  "aes 0.9.2",
  "aes-gcm",
  "arrayvec",
  "async-lock",
  "async-trait",
- "buffa",
  "bytes",
  "cbc",
- "chrono",
  "ctr 0.10.1",
- "curve25519-dalek",
  "hex",
  "hkdf",
  "hmac",
  "itoa",
+ "libcrux-ml-kem 0.0.12",
  "log",
  "portable-atomic",
  "rand 0.10.3",
@@ -9208,20 +9250,18 @@ dependencies = [
  "subtle",
  "thiserror 2.0.20",
  "wacore-binary",
- "wacore-derive",
  "waproto",
  "zeroize",
 ]
 
 [[package]]
 name = "wacore-noise"
-version = "0.7.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=797d76ef63e798a40570129c26464323fe2159fd#797d76ef63e798a40570129c26464323fe2159fd"
+version = "0.8.0"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=cb80dfcd8b8c7694850c0b2e4998b89697a47378#cb80dfcd8b8c7694850c0b2e4998b89697a47378"
 dependencies = [
- "anyhow",
- "buffa",
  "bytes",
  "hkdf",
+ "libcrux-ml-kem 0.0.12",
  "log",
  "rand 0.10.3",
  "sha2 0.11.1",
@@ -9229,6 +9269,7 @@ dependencies = [
  "wacore-binary",
  "wacore-libsignal",
  "waproto",
+ "zeroize",
 ]
 
 [[package]]
@@ -9252,19 +9293,15 @@ dependencies = [
 
 [[package]]
 name = "waproto"
-version = "0.7.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=797d76ef63e798a40570129c26464323fe2159fd#797d76ef63e798a40570129c26464323fe2159fd"
+version = "0.8.0"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=cb80dfcd8b8c7694850c0b2e4998b89697a47378#cb80dfcd8b8c7694850c0b2e4998b89697a47378"
 dependencies = [
- "buffa",
- "buffa-build",
- "buffa-descriptor",
  "bytes",
+ "hashbrown 0.17.1",
  "heck",
- "prettyplease 0.3.0",
- "quote",
  "serde",
  "sha2 0.11.1",
- "syn 3.0.6",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -9751,18 +9788,15 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-rust"
-version = "0.7.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=797d76ef63e798a40570129c26464323fe2159fd#797d76ef63e798a40570129c26464323fe2159fd"
+version = "0.8.0"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=cb80dfcd8b8c7694850c0b2e4998b89697a47378#cb80dfcd8b8c7694850c0b2e4998b89697a47378"
 dependencies = [
- "anyhow",
  "async-channel",
  "async-lock",
  "async-trait",
  "base64 0.23.1",
  "bon",
- "buffa",
  "bytes",
- "chrono",
  "event-listener",
  "flate2",
  "futures",
@@ -9793,32 +9827,29 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-rust-sqlite-storage"
-version = "0.7.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=797d76ef63e798a40570129c26464323fe2159fd#797d76ef63e798a40570129c26464323fe2159fd"
+version = "0.8.0"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=cb80dfcd8b8c7694850c0b2e4998b89697a47378#cb80dfcd8b8c7694850c0b2e4998b89697a47378"
 dependencies = [
  "async-trait",
- "buffa",
- "buffa-build",
  "bytes",
  "diesel",
- "diesel_migrations",
  "gloo-timers",
  "log",
  "scheduled-thread-pool",
  "serde_json",
- "sha2 0.11.1",
  "thiserror 2.0.20",
  "tokio",
  "wacore",
  "wacore-binary",
+ "wacore-derive",
+ "waproto",
 ]
 
 [[package]]
 name = "whatsapp-rust-tokio-transport"
-version = "0.7.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=797d76ef63e798a40570129c26464323fe2159fd#797d76ef63e798a40570129c26464323fe2159fd"
+version = "0.8.0"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=cb80dfcd8b8c7694850c0b2e4998b89697a47378#cb80dfcd8b8c7694850c0b2e4998b89697a47378"
 dependencies = [
- "anyhow",
  "async-channel",
  "async-trait",
  "bytes",
@@ -9826,6 +9857,7 @@ dependencies = [
  "http",
  "log",
  "rustls",
+ "thiserror 2.0.20",
  "tokio",
  "tokio-rustls",
  "tokio-websockets",
@@ -9835,11 +9867,12 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-rust-ureq-http-client"
-version = "0.7.0"
-source = "git+https://github.com/oxidezap/whatsapp-rust?rev=797d76ef63e798a40570129c26464323fe2159fd#797d76ef63e798a40570129c26464323fe2159fd"
+version = "0.8.0"
+source = "git+https://github.com/oxidezap/whatsapp-rust?rev=cb80dfcd8b8c7694850c0b2e4998b89697a47378#cb80dfcd8b8c7694850c0b2e4998b89697a47378"
 dependencies = [
- "anyhow",
  "async-trait",
+ "rustls",
+ "thiserror 2.0.20",
  "tokio",
  "ureq 3.4.2",
  "wacore",
@@ -10200,12 +10233,6 @@ dependencies = [
 
 [[package]]
 name = "winnow"
-version = "0.7.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
-
-[[package]]
-name = "winnow"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
@@ -10390,7 +10417,7 @@ dependencies = [
  "uds_windows",
  "uuid",
  "windows-sys 0.61.2",
- "winnow 1.0.4",
+ "winnow",
  "zbus_macros",
  "zbus_names",
  "zvariant",
@@ -10453,7 +10480,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8bf88b4a3ff53e883001e0e0115b297a9d53c31b9c1edd2bfdd853e3428624e"
 dependencies = [
  "serde",
- "winnow 1.0.4",
+ "winnow",
  "zvariant",
 ]
 
@@ -10464,7 +10491,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1586c021a01ca0a9216dcd874e546382e156a5cbab5fab6cb5f10087e22682a"
 dependencies = [
  "serde",
- "winnow 1.0.4",
+ "winnow",
  "zbus_names",
  "zvariant",
 ]
@@ -10726,7 +10753,7 @@ dependencies = [
  "endi",
  "enumflags2",
  "serde",
- "winnow 1.0.4",
+ "winnow",
  "zcheapstr",
  "zvariant_derive",
  "zvariant_utils",
@@ -10755,5 +10782,5 @@ dependencies = [
  "quote",
  "serde",
  "syn 3.0.6",
- "winnow 1.0.4",
+ "winnow",
 ]

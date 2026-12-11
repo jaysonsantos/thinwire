@@ -305,7 +305,7 @@ fn map_event(event: &Event) -> Option<LinkEvent> {
         {
             LinkEvent::Read {
                 jid: receipt.source.chat.to_non_ad().to_string(),
-                at: receipt.timestamp.timestamp(),
+                at: receipt.timestamp.as_secs(),
             }
         }
         // "Mark as read" on another device. A replay of an old action does
@@ -316,7 +316,7 @@ fn map_event(event: &Event) -> Option<LinkEvent> {
                 at: update
                     .action_timestamp
                     .unwrap_or(update.timestamp)
-                    .timestamp(),
+                    .as_secs(),
             }
         }
         Event::Messages(batch) => LinkEvent::Messages(
@@ -336,7 +336,7 @@ fn map_event(event: &Event) -> Option<LinkEvent> {
                             .as_ref()
                             .map(|jid| jid.to_non_ad().to_string()),
                         body: body_of(&inbound.message)?,
-                        timestamp: info.timestamp.timestamp(),
+                        timestamp: info.timestamp.as_secs(),
                         sticker: picture_of(&inbound.message),
                         voice: voice_of(&inbound.message),
                         video: video_of(&inbound.message),
@@ -1067,7 +1067,7 @@ impl WhatsAppSender for LiveSender {
     ) -> MediaSendFuture<'a> {
         Box::pin(async move {
             use whatsapp_rust::download::MediaType;
-            use whatsapp_rust::waproto::buffa::MessageField;
+            use whatsapp_rust::waproto::protobuf::MessageField;
             let jid: Jid = chat_jid.parse().map_err(|_| SendFailure::Rejected)?;
             // An error can hold the path. It stays out of the log.
             let size = tokio::fs::metadata(&file.path)
@@ -1322,7 +1322,7 @@ mod tests {
     /// that message is older than the cache, as for a forwarded message.
     #[test]
     fn a_reply_keeps_the_sender_and_the_text_of_its_quote() {
-        use whatsapp_rust::waproto::buffa::MessageField;
+        use whatsapp_rust::waproto::protobuf::MessageField;
 
         let mut quoted = wa::Message::default();
         quoted.conversation = Some("Pergunta no chat".into());
@@ -1454,7 +1454,7 @@ mod tests {
 
     fn wrapped(inner: wa::Message) -> wa::message::FutureProofMessage {
         let mut wrapper = wa::message::FutureProofMessage::default();
-        wrapper.message = whatsapp_rust::waproto::buffa::MessageField::some(inner);
+        wrapper.message = whatsapp_rust::waproto::protobuf::MessageField::some(inner);
         wrapper
     }
 
@@ -1473,7 +1473,7 @@ mod tests {
 
     fn video_message(video: wa::message::VideoMessage) -> wa::Message {
         let mut message = wa::Message::default();
-        message.video_message = whatsapp_rust::waproto::buffa::MessageField::some(video);
+        message.video_message = whatsapp_rust::waproto::protobuf::MessageField::some(video);
         message
     }
 
@@ -1508,7 +1508,7 @@ mod tests {
         // A message in a chat with a timer has a wrapper.
         let mut timed = wa::Message::default();
         timed.ephemeral_message =
-            whatsapp_rust::waproto::buffa::MessageField::some(wrapped(plain.clone()));
+            whatsapp_rust::waproto::protobuf::MessageField::some(wrapped(plain.clone()));
         assert!(video_of(&timed).is_some());
 
         // A thumbnail that is too large is left out. The video stays.
@@ -1523,7 +1523,7 @@ mod tests {
     #[test]
     fn a_round_video_message_is_a_note() {
         let mut message = wa::Message::default();
-        message.ptv_message = whatsapp_rust::waproto::buffa::MessageField::some(video_with(|_| {}));
+        message.ptv_message = whatsapp_rust::waproto::protobuf::MessageField::some(video_with(|_| {}));
         assert_eq!(body_of(&message).as_deref(), Some("[video message]"));
         let video = video_of(&message).expect("a video message");
         assert!(video.note);
@@ -1542,7 +1542,7 @@ mod tests {
         document.mimetype = Some("application/pdf".into());
         let mut plain = wa::Message::default();
         plain.document_message =
-            whatsapp_rust::waproto::buffa::MessageField::some(document.clone());
+            whatsapp_rust::waproto::protobuf::MessageField::some(document.clone());
         let file = document_of(&plain).expect("document");
         assert_eq!(file.name, "notes.pdf");
         assert_eq!(file.mime, "application/pdf");
@@ -1555,10 +1555,10 @@ mod tests {
         let mut with_caption = document.clone();
         with_caption.caption = Some("read this".into());
         let mut inner = wa::Message::default();
-        inner.document_message = whatsapp_rust::waproto::buffa::MessageField::some(with_caption);
+        inner.document_message = whatsapp_rust::waproto::protobuf::MessageField::some(with_caption);
         let mut outer = wa::Message::default();
         outer.document_with_caption_message =
-            whatsapp_rust::waproto::buffa::MessageField::some(wrapped(inner));
+            whatsapp_rust::waproto::protobuf::MessageField::some(wrapped(inner));
         assert!(document_of(&outer).and_then(|file| file.media).is_some());
         assert_eq!(body_of(&outer).as_deref(), Some("read this"));
 
@@ -1566,7 +1566,7 @@ mod tests {
         large.file_length = Some(thinwire_protocol::voice_files::DOCUMENT_MAX_BYTES as u64 + 1);
         large.file_name = None;
         let mut big = wa::Message::default();
-        big.document_message = whatsapp_rust::waproto::buffa::MessageField::some(large);
+        big.document_message = whatsapp_rust::waproto::protobuf::MessageField::some(large);
         let file = document_of(&big).expect("document");
         assert!(file.media.is_none());
         assert_eq!(body_of(&big).as_deref(), Some("[document]"));
@@ -1604,14 +1604,14 @@ mod tests {
         let mut image = wa::message::ImageMessage::default();
         downloadable!(image);
         let mut photo = wa::Message::default();
-        photo.image_message = whatsapp_rust::waproto::buffa::MessageField::some(image.clone());
+        photo.image_message = whatsapp_rust::waproto::protobuf::MessageField::some(image.clone());
         assert!(photo_of(&photo).is_some(), "a normal photo downloads");
 
         let mut audio = wa::message::AudioMessage::default();
         downloadable!(audio);
         audio.ptt = Some(true);
         let mut voice = wa::Message::default();
-        voice.audio_message = whatsapp_rust::waproto::buffa::MessageField::some(audio);
+        voice.audio_message = whatsapp_rust::waproto::protobuf::MessageField::some(audio);
         assert!(voice_of(&voice).is_some(), "a normal voice note downloads");
 
         for (inner, label) in [
@@ -1621,13 +1621,13 @@ mod tests {
         ] {
             let mut old = wa::Message::default();
             old.view_once_message =
-                whatsapp_rust::waproto::buffa::MessageField::some(wrapped(inner.clone()));
+                whatsapp_rust::waproto::protobuf::MessageField::some(wrapped(inner.clone()));
             let mut v2 = wa::Message::default();
             v2.view_once_message_v2 =
-                whatsapp_rust::waproto::buffa::MessageField::some(wrapped(inner.clone()));
+                whatsapp_rust::waproto::protobuf::MessageField::some(wrapped(inner.clone()));
             let mut extension = wa::Message::default();
             extension.view_once_message_v2_extension =
-                whatsapp_rust::waproto::buffa::MessageField::some(wrapped(inner));
+                whatsapp_rust::waproto::protobuf::MessageField::some(wrapped(inner));
             for once in [old, v2, extension] {
                 assert!(video_of(&once).is_none(), "{label}");
                 assert!(picture_of(&once).is_none(), "{label}");
@@ -1637,7 +1637,7 @@ mod tests {
         }
         image.view_once = Some(true);
         let mut inline = wa::Message::default();
-        inline.image_message = whatsapp_rust::waproto::buffa::MessageField::some(image);
+        inline.image_message = whatsapp_rust::waproto::protobuf::MessageField::some(image);
         assert!(photo_of(&inline).is_none());
         assert_eq!(body_of(&inline).as_deref(), Some("[photo]"));
     }
@@ -1689,7 +1689,7 @@ mod tests {
             sticker.file_length = Some(40_000);
             edit(&mut sticker);
             let mut message = wa::Message::default();
-            message.sticker_message = whatsapp_rust::waproto::buffa::MessageField::some(sticker);
+            message.sticker_message = whatsapp_rust::waproto::protobuf::MessageField::some(sticker);
             message
         };
         let webp = sticker_of(&with(|_| {})).expect("a webp sticker");
@@ -1707,7 +1707,7 @@ mod tests {
         // this change the row did not show at all.
         let mut lottie = wa::Message::default();
         lottie.lottie_sticker_message =
-            whatsapp_rust::waproto::buffa::MessageField::some(wrapped(with(|sticker| {
+            whatsapp_rust::waproto::protobuf::MessageField::some(wrapped(with(|sticker| {
                 sticker.is_lottie = Some(true)
             })));
         assert_eq!(body_of(&lottie).as_deref(), Some("[sticker]"));
@@ -1726,7 +1726,7 @@ mod tests {
         assert_eq!(body_of(&wa::Message::text("  hi ")).as_deref(), Some("hi"));
         let mut image = wa::Message::default();
         image.image_message =
-            whatsapp_rust::waproto::buffa::MessageField::some(wa::message::ImageMessage::default());
+            whatsapp_rust::waproto::protobuf::MessageField::some(wa::message::ImageMessage::default());
         assert_eq!(body_of(&image).as_deref(), Some("[photo]"));
         assert_eq!(body_of(&wa::Message::default()), None);
     }

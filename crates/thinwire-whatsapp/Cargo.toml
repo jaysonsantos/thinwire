@@ -62,7 +62,7 @@ libsqlite3-sys = { version = "0.39", optional = true, default-features = false, 
   "bundled-sqlcipher-vendored-openssl",
 ] }
 # The connection hook sets the raw key. `sqlite` does not bundle a second SQLite.
-diesel = { version = "2.3.14", optional = true, default-features = false, features = [
+diesel = { version = "2.4.1", optional = true, default-features = false, features = [
   "sqlite",
 ] }
 rusqlite = { version = "0.41", optional = true, default-features = false, features = [
