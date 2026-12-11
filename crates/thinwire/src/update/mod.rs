@@ -283,17 +283,18 @@ fn fetch_newest(prefix: &str) -> Result<Option<String>, PlainError> {
     use std::io::Read;
     const RELEASE_API_URL: &str =
         "https://api.github.com/repos/jaysonsantos/thinwire/releases/tags/nightly";
-    let agent = ureq::AgentBuilder::new()
+    let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
-        .redirects(0)
-        .try_proxy_from_env(false)
-        .timeout_connect(std::time::Duration::from_secs(20))
-        .timeout(std::time::Duration::from_secs(30))
-        .build();
+        .max_redirects(0)
+        .proxy(None)
+        .timeout_connect(Some(std::time::Duration::from_secs(20)))
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .into();
     let response = agent
         .get(RELEASE_API_URL)
-        .set("accept", "application/vnd.github+json")
-        .set(
+        .header("accept", "application/vnd.github+json")
+        .header(
             "user-agent",
             concat!("thinwire/", env!("CARGO_PKG_VERSION")),
         )
@@ -304,6 +305,7 @@ fn fetch_newest(prefix: &str) -> Result<Option<String>, PlainError> {
     }
     let mut body = Vec::new();
     response
+        .into_body()
         .into_reader()
         .take(release::MAX_RELEASE_JSON as u64 + 1)
         .read_to_end(&mut body)

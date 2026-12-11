@@ -5,6 +5,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use base64::Engine;
+use ureq::Body;
+use ureq::http::Response as HttpResponse;
 use ed25519_dalek::VerifyingKey;
 
 use super::machine::{
@@ -316,14 +318,23 @@ fn codesign_text(bundle: &Path) -> Option<String> {
     Some(text)
 }
 
+/// One HTTP response with its body.
+type Response = HttpResponse<Body>;
+
 fn agent(total: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    ureq::Agent::config_builder()
         .https_only(true)
-        .redirects(0)
-        .try_proxy_from_env(false)
-        .timeout_connect(Duration::from_secs(20))
-        .timeout(total)
+        .max_redirects(0)
+        .proxy(None)
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_global(Some(total))
         .build()
+        .into()
+}
+
+/// The value of one header of a response, when it is text.
+fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+    response.headers().get(name)?.to_str().ok()
 }
 
 fn https_bytes(
@@ -333,7 +344,7 @@ fn https_bytes(
     total: Duration,
 ) -> Result<Vec<u8>, PlainError> {
     let response = fetch(start, accept, total)?;
-    if let Some(header) = response.header("content-length") {
+    if let Some(header) = header(&response, "content-length") {
         let len: u64 = header.trim().parse().map_err(|_| CHECK_FAILED)?;
         if len > cap {
             return Err(CHECK_FAILED);
@@ -341,6 +352,7 @@ fn https_bytes(
     }
     let mut body = Vec::new();
     response
+        .into_body()
         .into_reader()
         .take(cap + 1)
         .read_to_end(&mut body)
@@ -356,14 +368,14 @@ fn stream_to(start: &str, declared: u64, dest: &Path) -> Result<u64, PlainError>
         return Err(CHECK_FAILED);
     }
     let response = fetch(start, ASSET_BYTES, Duration::from_secs(15 * 60))?;
-    if let Some(header) = response.header("content-length") {
+    if let Some(header) = header(&response, "content-length") {
         let len: u64 = header.trim().parse().map_err(|_| CHECK_FAILED)?;
         if len != declared {
             return Err(CHECK_FAILED);
         }
     }
     let mut file = File::create(dest).map_err(|_| CHECK_FAILED)?;
-    let mut reader = response.into_reader();
+    let mut reader = response.into_body().into_reader();
     let mut buf = [0u8; 64 * 1024];
     let mut written = 0u64;
     loop {
@@ -381,7 +393,7 @@ fn stream_to(start: &str, declared: u64, dest: &Path) -> Result<u64, PlainError>
     Ok(written)
 }
 
-fn fetch(start: &str, accept: &str, total: Duration) -> Result<ureq::Response, PlainError> {
+fn fetch(start: &str, accept: &str, total: Duration) -> Result<Response, PlainError> {
     if !start.starts_with("https://") {
         return Err(CHECK_FAILED);
     }
@@ -391,13 +403,13 @@ fn fetch(start: &str, accept: &str, total: Duration) -> Result<ureq::Response, P
     loop {
         let response = agent
             .get(&current)
-            .set("accept", accept)
-            .set("user-agent", USER_AGENT)
+            .header("accept", accept)
+            .header("user-agent", USER_AGENT)
             .call()
             .map_err(|_| CHECK_FAILED)?;
-        let status = response.status();
+        let status = response.status().as_u16();
         if (300..400).contains(&status) {
-            let location = response.header("location").ok_or(CHECK_FAILED)?.to_string();
+            let location = header(&response, "location").ok_or(CHECK_FAILED)?.to_string();
             current = follow_redirect(&current, &location, hops)?;
             hops += 1;
             continue;
