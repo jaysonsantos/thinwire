@@ -1,9 +1,20 @@
 #[cfg(target_os = "macos")]
 mod host;
-#[cfg(any(test, target_os = "macos"))]
+// Windows uses only the redirect rule and the signature check of it.
+#[cfg(any(test, target_os = "macos", windows))]
+#[cfg_attr(windows, allow(dead_code))]
 mod machine;
+#[cfg(any(target_os = "macos", windows))]
+#[cfg_attr(all(windows, test), allow(dead_code))]
+mod net;
 #[cfg(any(test, not(target_os = "macos")))]
 mod release;
+// A Windows test build runs no install, only the installer arguments.
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+mod win_install;
+#[cfg(any(test, windows))]
+mod winapply;
 
 use std::ffi::{OsStr, OsString};
 #[cfg(target_os = "macos")]
@@ -26,9 +37,10 @@ pub enum Prompt {
     /// A check that the user asked for found no newer build. The text is the
     /// build id of this app.
     UpToDate(String),
-    /// macOS: a signed update that the app can install.
+    /// macOS and Windows: a signed update that the app can install.
     Offer(OfferView),
-    /// Linux and Windows: a newer build on the nightly release page.
+    /// Linux, and Windows with no signature: a newer build on the nightly
+    /// release page.
     Available(OfferView),
     Installing,
     QuitToInstall,
@@ -64,7 +76,7 @@ pub(super) const CHECK_FAILED: PlainError = PlainError {
     retry: true,
 };
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", windows))]
 pub(super) const BAD_SIGNATURE: PlainError = PlainError {
     text: "This download isn't a signed Thinwire update.",
     retry: true,
@@ -78,7 +90,7 @@ pub(super) const NOT_A_CLIENT: PlainError = PlainError {
 /// The page that lists every nightly build.
 pub const NIGHTLY_PAGE: &str = "https://github.com/jaysonsantos/thinwire/releases/tag/nightly";
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) const SWAP_FAILED: PlainError = PlainError {
     text: "Couldn't install the update. Thinwire is unchanged.",
     retry: true,
@@ -90,7 +102,7 @@ pub(super) const MOVE_TO_APPLICATIONS: PlainError = PlainError {
     retry: false,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) const NOT_WRITABLE: PlainError = PlainError {
     text: "Thinwire couldn't replace the app in its folder. Move it somewhere you can write to, then try again.",
     retry: true,
@@ -122,7 +134,17 @@ impl Updates {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            spawn_release_check(wake, release_build_id())
+            let build = release_build_id();
+            // A build from an archive deletes what an earlier install left.
+            #[cfg(windows)]
+            if build.is_some()
+                && let Some(install) = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            {
+                winapply::clean(&install);
+            }
+            spawn_release_check(wake, build)
         }
     }
 
@@ -258,9 +280,16 @@ fn release_worker(
         state = next;
         set_prompt(prompt, release::project(&state));
         wake.request_repaint();
-        if effect == release::Effect::Fetch {
-            event = release::Event::Release(fetch_newest(prefix));
-            continue;
+        match effect {
+            release::Effect::None => {}
+            release::Effect::Fetch => {
+                event = release::Event::Release(fetch_newest(prefix));
+                continue;
+            }
+            release::Effect::Install(install) => {
+                event = release::Event::Installed(install_release(&install));
+                continue;
+            }
         }
         event = match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
             Ok(action) => {
@@ -278,8 +307,19 @@ fn release_worker(
     }
 }
 
+#[cfg(all(windows, not(test)))]
+fn install_release(install: &release::Install) -> Result<(), PlainError> {
+    win_install::install(install)
+}
+
+/// Linux has no install: its offer has no install addresses.
+#[cfg(all(not(target_os = "macos"), not(windows), not(test)))]
+fn install_release(_install: &release::Install) -> Result<(), PlainError> {
+    Err(CHECK_FAILED)
+}
+
 #[cfg(all(not(target_os = "macos"), not(test)))]
-fn fetch_newest(prefix: &str) -> Result<Option<String>, PlainError> {
+fn fetch_newest(prefix: &str) -> Result<Option<release::Newest>, PlainError> {
     use std::io::Read;
     const RELEASE_API_URL: &str =
         "https://api.github.com/repos/jaysonsantos/thinwire/releases/tags/nightly";
@@ -310,9 +350,15 @@ fn fetch_newest(prefix: &str) -> Result<Option<String>, PlainError> {
         .take(release::MAX_RELEASE_JSON as u64 + 1)
         .read_to_end(&mut body)
         .map_err(|_| CHECK_FAILED)?;
-    let result = release::newest_build(&body, prefix);
+    let mut result = release::newest_build(&body, prefix);
     if result.is_err() {
         tracing::warn!(target: "thinwire::update", kind = "check_failed");
+    }
+    // Only Windows installs a build. Linux opens the release page.
+    if !cfg!(windows)
+        && let Ok(Some(newest)) = &mut result
+    {
+        newest.install = None;
     }
     result
 }
@@ -320,7 +366,19 @@ fn fetch_newest(prefix: &str) -> Result<Option<String>, PlainError> {
 pub struct ApplyJob {
     staged: PathBuf,
     dest: PathBuf,
+    kind: ApplyKind,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ApplyKind {
+    /// macOS: replace `Thinwire.app`.
+    Bundle,
+    /// Windows: replace the files of the install folder.
+    Folder,
+}
+
+/// The flag of the Windows installer process.
+const APPLY_WINDOWS_FLAG: &str = "--apply-update-windows";
 
 #[must_use]
 pub fn apply_from_args() -> Option<ApplyJob> {
@@ -329,18 +387,44 @@ pub fn apply_from_args() -> Option<ApplyJob> {
 
 fn apply_from(mut args: impl Iterator<Item = OsString>) -> Option<ApplyJob> {
     let _argv0 = args.next()?;
-    if args.next().as_deref() != Some(OsStr::new("--apply-update")) {
+    let flag = args.next()?;
+    let kind = if flag == OsStr::new("--apply-update") {
+        ApplyKind::Bundle
+    } else if flag == OsStr::new(APPLY_WINDOWS_FLAG) {
+        ApplyKind::Folder
+    } else {
         return None;
-    }
+    };
     let staged = PathBuf::from(args.next()?);
     let dest = PathBuf::from(args.next()?);
     if args.next().is_some() {
         return None;
     }
-    if !is_app_path(&staged) || !is_app_path(&dest) {
-        return None;
-    }
-    Some(ApplyJob { staged, dest })
+    let valid = match kind {
+        ApplyKind::Bundle => is_app_path(&staged) && is_app_path(&dest),
+        ApplyKind::Folder => is_staging_job(&staged, &dest),
+    };
+    valid.then_some(ApplyJob { staged, dest, kind })
+}
+
+/// The folder in the Windows install folder that holds the download and
+/// the unpacked files. It is on the same volume, so a rename moves a file.
+const STAGING_DIR: &str = ".thinwire-update";
+
+/// The staging folder and the install folder of an `--apply-update-windows`
+/// call. The staging folder must be one folder inside the staging folder of
+/// the install folder, and both paths must be absolute with no `..`.
+fn is_staging_job(staged: &Path, install: &Path) -> bool {
+    let plain = |path: &Path| {
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+    };
+    plain(staged)
+        && plain(install)
+        && staged.parent() == Some(install.join(STAGING_DIR).as_path())
+        && staged.file_name().is_some()
 }
 
 fn is_app_path(path: &Path) -> bool {
@@ -352,14 +436,24 @@ fn is_app_path(path: &Path) -> bool {
 }
 
 pub fn apply_and_relaunch(job: ApplyJob) -> ! {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        let ApplyJob { staged, dest } = job;
-        let _kept = (staged, dest);
+        if job.kind != ApplyKind::Folder {
+            std::process::exit(1);
+        }
+        win_install::apply_and_relaunch(&job.staged, &job.dest);
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let ApplyJob { staged, dest, kind } = job;
+        let _kept = (staged, dest, kind);
         std::process::exit(1);
     }
     #[cfg(target_os = "macos")]
     {
+        if job.kind != ApplyKind::Bundle {
+            std::process::exit(1);
+        }
         if io::stdin().is_terminal() {
             std::process::exit(1);
         }
@@ -645,6 +739,7 @@ mod tests {
         .expect("job");
         assert_eq!(job.staged, PathBuf::from(&staged));
         assert_eq!(job.dest, PathBuf::from(&dest));
+        assert_eq!(job.kind, super::ApplyKind::Bundle);
         assert!(
             apply_from(
                 [
@@ -682,5 +777,35 @@ mod tests {
             .is_none()
         );
         assert!(apply_from([OsString::from("thinwire")].into_iter()).is_none());
+    }
+
+    #[test]
+    fn windows_apply_args_need_a_staging_folder_in_the_install_folder() {
+        let install = std::env::temp_dir().join("thinwire-install");
+        let staged = install.join(".thinwire-update").join("0.1.0.r1.gabcdef1");
+        let job = apply_from(
+            [
+                OsString::from("thinwire.exe"),
+                OsString::from("--apply-update-windows"),
+                staged.clone().into_os_string(),
+                install.clone().into_os_string(),
+            ]
+            .into_iter(),
+        )
+        .expect("job");
+        assert_eq!(job.kind, super::ApplyKind::Folder);
+        assert_eq!(job.staged, staged);
+        assert!(
+            apply_from(
+                [
+                    OsString::from("thinwire.exe"),
+                    OsString::from("--apply-update-windows"),
+                    std::env::temp_dir().join("elsewhere").into_os_string(),
+                    install.into_os_string(),
+                ]
+                .into_iter(),
+            )
+            .is_none()
+        );
     }
 }

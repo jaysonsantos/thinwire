@@ -119,9 +119,21 @@ else
   fi
 fi
 
+# The Windows app installs a newer build when the archive has a signature
+# beside it: <archive>.ed25519, made with the same key as the macOS feed.
+win_tar="${dist}/thinwire-windows-x86_64-${version}.tar.gz"
+win_sig_ok=0
+if [[ -f "$win_tar" && -n "${THINWIRE_UPDATE_KEY:-}" ]]; then
+  set +x
+  THINWIRE_UPDATE_KEY="$THINWIRE_UPDATE_KEY" "$script_dir/sign-update.sh" "$win_tar" >"${win_tar}.ed25519"
+  win_sig_ok=1
+elif [[ -f "$win_tar" ]]; then
+  echo "::warning::THINWIRE_UPDATE_KEY is not set. The Windows archive has no signature, so the app offers the download page only."
+fi
+
 notes="Build of ${sha} on main, version ${version}. This is not a release.
 
-Each archive stays here for ${KEEP_DAYS} days. VERSION and SHA256SUMS describe the newest archives. appcast.xml and appcast.ed25519 are the macOS update feed. They stay on this tag."
+Each archive stays here for ${KEEP_DAYS} days. VERSION and SHA256SUMS describe the newest archives. appcast.xml and appcast.ed25519 are the macOS update feed. They stay on this tag. A .tar.gz.ed25519 file is the signature of the Windows archive with the same name."
 
 if gh release view "$TAG" --repo "$repo" >/dev/null 2>&1; then
   gh api --method PATCH "repos/${repo}/git/refs/tags/${TAG}" -f sha="$sha" -F force=true >/dev/null
@@ -135,11 +147,15 @@ fi
 # before the next one starts. A reader that sees a file can trust the files
 # of the calls before it:
 #   1. the archives and SHA256SUMS,
+#   1b. the signature of the Windows archive: the app needs the archive first,
 #   2. appcast.xml, which names a macOS archive of call 1,
 #   3. appcast.ed25519: the app takes a signature older than the feed as an
 #      upload that is not complete yet,
 #   4. VERSION, which the AUR job reads first.
 gh release upload "$TAG" --repo "$repo" --clobber "$dist"/thinwire-*.tar.gz "$dist/SHA256SUMS"
+if [[ "$win_sig_ok" -eq 1 ]]; then
+  gh release upload "$TAG" --repo "$repo" --clobber "${win_tar}.ed25519"
+fi
 if [[ "$appcast_ok" -eq 1 ]]; then
   gh release upload "$TAG" --repo "$repo" --clobber "$dist/appcast.xml"
   gh release upload "$TAG" --repo "$repo" --clobber "$dist/appcast.ed25519"
@@ -148,7 +164,7 @@ gh release upload "$TAG" --repo "$repo" --clobber "$dist/VERSION"
 
 cutoff=$(date -u -d "-${KEEP_DAYS} days" +%Y-%m-%dT%H:%M:%SZ)
 gh api "repos/${repo}/releases/tags/${TAG}" \
-  --jq ".assets[] | select(.name | endswith(\"${version}.tar.gz\") or . == \"SHA256SUMS\" or . == \"VERSION\" or . == \"appcast.xml\" or . == \"appcast.ed25519\" | not) | select(.created_at < \"${cutoff}\") | .id" |
+  --jq ".assets[] | select(.name | endswith(\"${version}.tar.gz\") or endswith(\"${version}.tar.gz.ed25519\") or . == \"SHA256SUMS\" or . == \"VERSION\" or . == \"appcast.xml\" or . == \"appcast.ed25519\" | not) | select(.created_at < \"${cutoff}\") | .id" |
   while read -r asset_id; do
     gh api --method DELETE "repos/${repo}/releases/assets/${asset_id}"
   done
