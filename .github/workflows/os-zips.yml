@@ -92,6 +92,17 @@ jobs:
           # The GStreamer dev packages supply the .pc files of the `video`
           # feature (ADR 0015). The app then needs the GStreamer core and
           # base libraries of the system to start.
+          # gstreamer-1.0.pc names libunwind in Requires.private, and
+          # pkg-config --cflags needs that file. libunwind-dev conflicts
+          # with libunwind-18-dev of libc++, so write a stub with no flags
+          # into the PKG_CONFIG_PATH folder of the build step. The app links
+          # GStreamer dynamically, so it links no private dependency.
+          pc_dir="$RUNNER_TEMP/gstreamer-pkgconfig"
+          mkdir -p "$pc_dir"
+          printf 'Name: libunwind\nDescription: stub for gstreamer-1.0.pc\nVersion: 1.6\nLibs:\nCflags:\n' \
+            >"$pc_dir/libunwind.pc"
+          PKG_CONFIG_PATH="$pc_dir" pkg-config --print-errors --cflags --libs \
+            gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 >/dev/null
 
       - name: Install Rust toolchain
         run: rustup show
