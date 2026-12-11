@@ -1,17 +1,19 @@
 use std::ops::{Bound, RangeBounds};
 
+use chrono::{DateTime, TimeZone, Utc};
+
 use presage::{
     AvatarBytes,
     libsignal_service::{
         Profile,
         content::Metadata,
         prelude::{Content, ProfileKey, Uuid},
-        protocol::ServiceId,
+        protocol::{Aci, ServiceId},
         zkgroup::GroupMasterKeyBytes,
     },
     model::{contacts::Contact, groups::Group},
     proto::{Verified, verified},
-    store::{ContentsStore, StickerPack, Thread},
+    store::{ContentsStore, MessageIterationOrder, MessagesQueryParams, StickerPack, Thread},
 };
 use sqlx::{query, query_as, query_scalar, types::Json};
 
@@ -33,8 +35,9 @@ impl ContentsStore for SqliteStore {
             + Sync,
     >;
 
-    type MessagesIter =
-        Box<dyn Iterator<Item = Result<Content, Self::ContentsStoreError>> + Send + Sync>;
+    type MessagesIter = Box<
+        dyn DoubleEndedIterator<Item = Result<Content, Self::ContentsStoreError>> + Send + Sync,
+    >;
 
     type StickerPacksIter =
         Box<dyn Iterator<Item = Result<StickerPack, Self::ContentsStoreError>> + Send + Sync>;
@@ -75,6 +78,21 @@ impl ContentsStore for SqliteStore {
             .execute(&mut *transaction)
             .await?;
         query!("DELETE FROM sticker_packs")
+            .execute(&mut *transaction)
+            .await?;
+        query!("DELETE FROM blocked_contacts")
+            .execute(&mut *transaction)
+            .await?;
+        query!("DELETE FROM blocked_groups")
+            .execute(&mut *transaction)
+            .await?;
+        query!("DELETE FROM stories")
+            .execute(&mut *transaction)
+            .await?;
+        query!("DELETE FROM hidden_story_contacts")
+            .execute(&mut *transaction)
+            .await?;
+        query!("DELETE FROM hidden_story_groups")
             .execute(&mut *transaction)
             .await?;
         transaction.commit().await.into_protocol_error()?;
@@ -244,19 +262,22 @@ impl ContentsStore for SqliteStore {
         message.map(|m| m.try_into()).transpose()
     }
 
-    async fn messages(
+    async fn messages<R: RangeBounds<u64>, P: Into<MessagesQueryParams<R>>>(
         &self,
         thread: &Thread,
-        range: impl RangeBounds<u64>,
+        params: P,
     ) -> Result<Self::MessagesIter, Self::ContentsStoreError> {
+        let params = params.into();
         let (group_master_key, recipient_id) = thread.unzip();
 
-        let (start_incl, start_excl) = range.start_bound().into_sql_bound();
-        let (end_incl, end_excl) = range.end_bound().into_sql_bound();
+        let (start_incl, start_excl) = params.range.start_bound().into_sql_bound();
+        let (end_incl, end_excl) = params.range.end_bound().into_sql_bound();
 
-        let rows = query_as!(
-            SqlMessage,
-            r#"SELECT
+        let rows = match (params.limit, params.order) {
+            (None, MessageIterationOrder::TimestampDescending) => {
+                query_as!(
+                    SqlMessage,
+                    r#"SELECT
                 ts AS "ts: _",
                 server_ts AS "server_ts: _",
                 sender_service_id,
@@ -273,15 +294,111 @@ impl ContentsStore for SqliteStore {
                 AND coalesce(ts > ?, ts >= ?, true)
                 AND coalesce(ts < ?, ts <= ?, true)
             ORDER BY ts DESC"#,
-            group_master_key,
-            recipient_id,
-            start_incl,
-            start_excl,
-            end_incl,
-            end_excl
-        )
-        .fetch_all(&self.db)
-        .await?;
+                    group_master_key,
+                    recipient_id,
+                    start_incl,
+                    start_excl,
+                    end_incl,
+                    end_excl
+                )
+                .fetch_all(&self.db)
+                .await?
+            }
+            (None, MessageIterationOrder::TimestampAscending) => {
+                query_as!(
+                    SqlMessage,
+                    r#"SELECT
+                ts AS "ts: _",
+                server_ts AS "server_ts: _",
+                sender_service_id,
+                sender_device_id AS "sender_device_id: _",
+                destination_service_id,
+                needs_receipt,
+                unidentified_sender,
+                content_body,
+                was_plaintext,
+                pni_verified
+            FROM thread_messages
+            WHERE thread_id = (
+                SELECT id FROM threads WHERE group_master_key = ? OR recipient_id = ?)
+                AND coalesce(ts > ?, ts >= ?, true)
+                AND coalesce(ts < ?, ts <= ?, true)
+            ORDER BY ts DESC"#,
+                    group_master_key,
+                    recipient_id,
+                    start_incl,
+                    start_excl,
+                    end_incl,
+                    end_excl
+                )
+                .fetch_all(&self.db)
+                .await?
+            }
+            (Some(limit), MessageIterationOrder::TimestampDescending) => {
+                query_as!(
+                    SqlMessage,
+                    r#"SELECT
+                ts AS "ts: _",
+                server_ts AS "server_ts: _",
+                sender_service_id,
+                sender_device_id AS "sender_device_id: _",
+                destination_service_id,
+                needs_receipt,
+                unidentified_sender,
+                content_body,
+                was_plaintext,
+                pni_verified
+            FROM thread_messages
+            WHERE thread_id = (
+                SELECT id FROM threads WHERE group_master_key = ? OR recipient_id = ?)
+                AND coalesce(ts > ?, ts >= ?, true)
+                AND coalesce(ts < ?, ts <= ?, true)
+            ORDER BY ts DESC
+            LIMIT ?"#,
+                    group_master_key,
+                    recipient_id,
+                    start_incl,
+                    start_excl,
+                    end_incl,
+                    end_excl,
+                    limit as i64
+                )
+                .fetch_all(&self.db)
+                .await?
+            }
+            (Some(limit), MessageIterationOrder::TimestampAscending) => {
+                query_as!(
+                    SqlMessage,
+                    r#"SELECT
+                ts AS "ts: _",
+                server_ts AS "server_ts: _",
+                sender_service_id,
+                sender_device_id AS "sender_device_id: _",
+                destination_service_id,
+                needs_receipt,
+                unidentified_sender,
+                content_body,
+                was_plaintext,
+                pni_verified
+            FROM thread_messages
+            WHERE thread_id = (
+                SELECT id FROM threads WHERE group_master_key = ? OR recipient_id = ?)
+                AND coalesce(ts > ?, ts >= ?, true)
+                AND coalesce(ts < ?, ts <= ?, true)
+            ORDER BY ts ASC
+            LIMIT ?"#,
+                    group_master_key,
+                    recipient_id,
+                    start_incl,
+                    start_excl,
+                    end_incl,
+                    end_excl,
+                    limit as i64
+                )
+                .fetch_all(&self.db)
+                .await?
+            }
+        };
 
         Ok(Box::new(rows.into_iter().map(TryInto::try_into)))
     }
@@ -289,6 +406,9 @@ impl ContentsStore for SqliteStore {
     async fn clear_contacts(&mut self) -> Result<(), Self::ContentsStoreError> {
         let mut transaction = self.begin_write().await.into_protocol_error()?;
         query!("DELETE FROM contacts")
+            .execute(&mut *transaction)
+            .await?;
+        query!("DELETE FROM blocked_contacts")
             .execute(&mut *transaction)
             .await?;
         query!("DELETE FROM contacts_verification_state")
@@ -321,7 +441,6 @@ impl ContentsStore for SqliteStore {
         .await?;
 
         let Verified {
-            destination_aci,
             identity_key,
             state,
             ..
@@ -332,14 +451,12 @@ impl ContentsStore for SqliteStore {
             Ok(verified::State::Verified) => Some(true),
         };
 
-        if let Some((destination_aci, identity_key)) =
-            destination_aci.as_ref().zip(identity_key.as_ref())
-        {
+        if let Some(identity_key) = identity_key {
             query!(
                 "INSERT OR REPLACE INTO contacts_verification_state(
                     destination_aci, identity_key, is_verified
                 ) VALUES(?, ?, ?)",
-                destination_aci,
+                contact.uuid,
                 identity_key,
                 is_verified,
             )
@@ -417,6 +534,9 @@ impl ContentsStore for SqliteStore {
         query!("DELETE FROM left_groups")
             .execute(&mut *transaction)
             .await?;
+        query!("DELETE FROM blocked_groups")
+            .execute(&mut *transaction)
+            .await?;
         transaction.commit().await.into_protocol_error()?;
         Ok(())
     }
@@ -480,6 +600,91 @@ impl ContentsStore for SqliteStore {
         Ok(left != 0)
     }
 
+    async fn set_blocked(
+        &mut self,
+        thread: &Thread,
+        blocked: bool,
+    ) -> Result<(), Self::ContentsStoreError> {
+        match (thread, blocked) {
+            (Thread::Contact(service_id), true) => {
+                let uuid = service_id.raw_uuid();
+                query!(
+                    "INSERT OR IGNORE INTO blocked_contacts (uuid) VALUES (?)",
+                    uuid
+                )
+                .execute(&self.db)
+                .await?;
+            }
+            (Thread::Contact(service_id), false) => {
+                let uuid = service_id.raw_uuid();
+                query!("DELETE FROM blocked_contacts WHERE uuid = ?", uuid)
+                    .execute(&self.db)
+                    .await?;
+            }
+            (Thread::Group(master_key), true) => {
+                let master_key = master_key.as_slice();
+                query!(
+                    "INSERT OR IGNORE INTO blocked_groups (master_key) VALUES (?)",
+                    master_key
+                )
+                .execute(&self.db)
+                .await?;
+            }
+            (Thread::Group(master_key), false) => {
+                let master_key = master_key.as_slice();
+                query!(
+                    "DELETE FROM blocked_groups WHERE master_key = ?",
+                    master_key
+                )
+                .execute(&self.db)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn is_blocked(&self, thread: &Thread) -> Result<bool, Self::ContentsStoreError> {
+        let blocked = match thread {
+            Thread::Contact(service_id) => {
+                let uuid = service_id.raw_uuid();
+                query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM blocked_contacts WHERE uuid = ?)",
+                    uuid
+                )
+                .fetch_one(&self.db)
+                .await?
+            }
+            Thread::Group(master_key) => {
+                let master_key = master_key.as_slice();
+                query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM blocked_groups WHERE master_key = ?)",
+                    master_key
+                )
+                .fetch_one(&self.db)
+                .await?
+            }
+        };
+        Ok(blocked != 0)
+    }
+
+    async fn blocked(&self) -> Result<Vec<Thread>, Self::ContentsStoreError> {
+        let contacts = query_scalar!(r#"SELECT uuid AS "uuid: Uuid" FROM blocked_contacts"#)
+            .fetch_all(&self.db)
+            .await?;
+        let groups = query_scalar!("SELECT master_key FROM blocked_groups")
+            .fetch_all(&self.db)
+            .await?;
+        Ok(contacts
+            .into_iter()
+            .map(|uuid| Thread::Contact(Aci::from(uuid).into()))
+            .chain(
+                groups
+                    .into_iter()
+                    .filter_map(|master_key| Some(Thread::Group(master_key.try_into().ok()?))),
+            )
+            .collect())
+    }
+
     async fn groups(&self) -> Result<Self::GroupsIter, Self::ContentsStoreError> {
         let sql_groups = query_as!(
             SqlGroup,
@@ -535,13 +740,15 @@ impl ContentsStore for SqliteStore {
     async fn save_group_avatar(
         &self,
         master_key: GroupMasterKeyBytes,
+        path: &str,
         avatar: &AvatarBytes,
     ) -> Result<(), Self::ContentsStoreError> {
         let master_key_bytes = master_key.as_slice();
         query!(
-            "INSERT OR REPLACE INTO group_avatars(group_master_key, bytes) VALUES (?, ?)",
+            "INSERT OR REPLACE INTO group_avatars(group_master_key, bytes, path) VALUES (?, ?, ?)",
             master_key_bytes,
             avatar,
+            path,
         )
         .execute(&self.db)
         .await?;
@@ -551,11 +758,13 @@ impl ContentsStore for SqliteStore {
     async fn group_avatar(
         &self,
         master_key: GroupMasterKeyBytes,
+        path: &str,
     ) -> Result<Option<AvatarBytes>, Self::ContentsStoreError> {
         let master_key_bytes = master_key.as_slice();
         query_scalar!(
-            "SELECT bytes FROM group_avatars WHERE group_master_key = ?",
+            "SELECT bytes FROM group_avatars WHERE group_master_key = ? AND path = ?",
             master_key_bytes,
+            path,
         )
         .fetch_optional(&self.db)
         .await
@@ -595,6 +804,7 @@ impl ContentsStore for SqliteStore {
         uuid: Uuid,
         key: ProfileKey,
         profile: Profile,
+        fetched_at: DateTime<Utc>,
     ) -> Result<(), Self::ContentsStoreError> {
         self.upsert_profile_key(&uuid, key).await?;
         let Profile {
@@ -606,8 +816,18 @@ impl ContentsStore for SqliteStore {
         } = profile;
         let (given_name, family_name) = name.map(|n| (n.given_name, n.family_name)).unzip();
         let family_name = family_name.flatten();
+        let fetched_at = fetched_at.timestamp_millis();
         query!(
-            "INSERT OR REPLACE INTO profiles VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO profiles(
+                uuid,
+                given_name,
+                family_name,
+                about,
+                about_emoji,
+                avatar,
+                unrestricted_unidentified_access,
+                fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             uuid,
             given_name,
             family_name,
@@ -615,6 +835,7 @@ impl ContentsStore for SqliteStore {
             about_emoji,
             avatar,
             unrestricted_unidentified_access,
+            fetched_at,
         )
         .execute(&self.db)
         .await?;
@@ -647,16 +868,38 @@ impl ContentsStore for SqliteStore {
         Ok(profile.map(|p| p.into()))
     }
 
+    async fn profile_fetched_at(
+        &self,
+        uuid: Uuid,
+        key: ProfileKey,
+    ) -> Result<Option<DateTime<Utc>>, Self::ContentsStoreError> {
+        let profile_key_bytes = key.bytes.as_slice();
+        let fetched_at = query_scalar!(
+            "SELECT p.fetched_at
+            FROM profile_keys pk
+            INNER JOIN profiles p ON p.uuid = pk.uuid
+            WHERE pk.uuid = ? AND pk.key = ?",
+            uuid,
+            profile_key_bytes,
+        )
+        .fetch_optional(&self.db)
+        .await?
+        .flatten();
+        Ok(fetched_at.and_then(|ms| Utc.timestamp_millis_opt(ms).single()))
+    }
+
     async fn save_profile_avatar(
         &mut self,
         uuid: Uuid,
         _key: ProfileKey,
-        profile: &AvatarBytes,
+        path: &str,
+        avatar: &AvatarBytes,
     ) -> Result<(), Self::ContentsStoreError> {
         query!(
-            "INSERT OR REPLACE INTO profile_avatars(uuid, bytes) VALUES (?, ?)",
+            "INSERT OR REPLACE INTO profile_avatars(uuid, bytes, path) VALUES (?, ?, ?)",
             uuid,
-            profile,
+            avatar,
+            path,
         )
         .execute(&self.db)
         .await?;
@@ -667,11 +910,16 @@ impl ContentsStore for SqliteStore {
         &self,
         uuid: Uuid,
         _key: ProfileKey,
+        path: &str,
     ) -> Result<Option<AvatarBytes>, Self::ContentsStoreError> {
-        query_scalar!("SELECT bytes FROM profile_avatars WHERE uuid = ?", uuid)
-            .fetch_optional(&self.db)
-            .await
-            .map_err(From::from)
+        query_scalar!(
+            "SELECT bytes FROM profile_avatars WHERE uuid = ? AND path = ?",
+            uuid,
+            path,
+        )
+        .fetch_optional(&self.db)
+        .await
+        .map_err(From::from)
     }
 
     async fn add_sticker_pack(
@@ -702,6 +950,21 @@ impl ContentsStore for SqliteStore {
         .fetch_optional(&self.db)
         .await?;
         Ok(pack.map(From::from))
+    }
+
+    async fn has_sticker_pack(&self, id: &[u8]) -> Result<bool, Self::ContentsStoreError> {
+        Ok(query_scalar!(
+            r#"SELECT EXISTS(SELECT 1 FROM sticker_packs WHERE id = ?) AS "installed: bool""#,
+            id
+        )
+        .fetch_one(&self.db)
+        .await?)
+    }
+
+    async fn sticker_pack_ids(&self) -> Result<Vec<Vec<u8>>, Self::ContentsStoreError> {
+        Ok(query_scalar!("SELECT id FROM sticker_packs")
+            .fetch_all(&self.db)
+            .await?)
     }
 
     async fn remove_sticker_pack(&mut self, id: &[u8]) -> Result<bool, Self::ContentsStoreError> {
@@ -827,6 +1090,32 @@ mod test {
         };
         store.save_group(master_key, group).await?;
         assert!(!store.is_group_left(master_key).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sticker_pack_lookups_follow_installs() -> Result<(), Box<dyn std::error::Error>> {
+        let mut store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        let pack = StickerPack {
+            id: vec![1; 16],
+            key: vec![2; 32],
+            manifest: presage::store::StickerPackManifest {
+                title: "pack".into(),
+                author: "author".into(),
+                cover: None,
+                stickers: vec![],
+            },
+        };
+
+        assert!(!store.has_sticker_pack(&pack.id).await?);
+        assert!(store.sticker_pack_ids().await?.is_empty());
+        store.add_sticker_pack(&pack).await?;
+        assert!(store.has_sticker_pack(&pack.id).await?);
+        assert!(!store.has_sticker_pack(&[3; 16]).await?);
+        assert_eq!(store.sticker_pack_ids().await?, vec![pack.id.clone()]);
+        store.remove_sticker_pack(&pack.id).await?;
+        assert!(!store.has_sticker_pack(&pack.id).await?);
 
         Ok(())
     }
