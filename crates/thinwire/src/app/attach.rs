@@ -205,9 +205,9 @@ fn remove_old(folder: &std::path::Path) {
 }
 
 fn write_png(image: &egui::ColorImage) -> std::io::Result<PathBuf> {
-    let [width, height] = image.size;
+    let [width, height] = image.resolution();
     let bytes: Vec<u8> = image
-        .pixels
+        .pixels()
         .iter()
         .flat_map(|pixel| pixel.to_srgba_unmultiplied())
         .collect();

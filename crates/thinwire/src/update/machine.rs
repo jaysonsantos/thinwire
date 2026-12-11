@@ -7,7 +7,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 use quick_xml::events::Event as XmlEvent;
 
 use super::{Action, BAD_SIGNATURE, CHECK_FAILED, PlainError};
@@ -382,7 +382,7 @@ fn parse_appcast(appcast: &[u8]) -> Result<Feed, PlainError> {
         let event = reader.read_event_into(&mut buf).map_err(|_| CHECK_FAILED)?;
         match event {
             XmlEvent::Start(element) => {
-                let name = local_name(element.name().as_ref());
+                let name = local_name(element.name().as_ref().as_bytes());
                 if name == b"item" {
                     draft = Some(Draft::default());
                     capture = Capture::None;
@@ -395,7 +395,7 @@ fn parse_appcast(appcast: &[u8]) -> Result<Feed, PlainError> {
                 }
             }
             XmlEvent::Empty(element) => {
-                let name = local_name(element.name().as_ref());
+                let name = local_name(element.name().as_ref().as_bytes());
                 if name == b"enclosure"
                     && let Some(draft) = draft.as_mut()
                 {
@@ -404,18 +404,18 @@ fn parse_appcast(appcast: &[u8]) -> Result<Feed, PlainError> {
             }
             XmlEvent::Text(text) => {
                 if let Some(draft) = draft.as_mut() {
-                    let text = text.xml_content().map_err(|_| CHECK_FAILED)?;
+                    let text = text.xml_content(XmlVersion::Implicit1_0);
                     append(draft, capture, &text);
                 }
             }
             XmlEvent::CData(text) => {
                 if let Some(draft) = draft.as_mut() {
-                    let text = std::str::from_utf8(text.as_ref()).map_err(|_| CHECK_FAILED)?;
-                    append(draft, capture, text);
+                    let text = text.xml_content(XmlVersion::Implicit1_0);
+                    append(draft, capture, &text);
                 }
             }
             XmlEvent::End(element) => {
-                let name = local_name(element.name().as_ref());
+                let name = local_name(element.name().as_ref().as_bytes());
                 if name == b"item" {
                     if let Some(draft) = draft.take()
                         && let Some(offer) = offer_from(&draft)
@@ -503,8 +503,10 @@ fn read_enclosure(
 ) -> Result<(), PlainError> {
     for attr in element.attributes() {
         let attr = attr.map_err(|_| CHECK_FAILED)?;
-        let key = local_name(attr.key.as_ref());
-        let value = attr.unescape_value().map_err(|_| CHECK_FAILED)?;
+        let key = local_name(attr.key.as_ref().as_bytes());
+        let value = attr
+            .normalized_value(XmlVersion::Implicit1_0)
+            .map_err(|_| CHECK_FAILED)?;
         match key.as_slice() {
             b"url" => draft.url = value.into_owned(),
             b"edSignature" => draft.signature = value.into_owned(),

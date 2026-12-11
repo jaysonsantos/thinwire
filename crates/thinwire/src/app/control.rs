@@ -125,12 +125,12 @@ fn screenshot(ctx: &egui::Context, replier: Replier) {
 /// alpha of a frame buffer is not the look of the window.
 fn picture(image: &egui::ColorImage, pixels_per_point: f32) -> Reply {
     let failed = || Reply::error(ErrorCode::Unsupported, "The picture could not be made.");
-    let [width, height] = image.size;
+    let [width, height] = image.resolution();
     let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
         return failed();
     };
-    let mut rgb = Vec::with_capacity(image.pixels.len() * 3);
-    for pixel in &image.pixels {
+    let mut rgb = Vec::with_capacity(image.pixels().len() * 3);
+    for pixel in image.pixels() {
         rgb.extend_from_slice(&[pixel.r(), pixel.g(), pixel.b()]);
     }
     let mut png = Vec::new();
@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn a_picture_is_a_png_of_the_same_size_with_no_alpha() {
         let mut image = egui::ColorImage::filled([3, 2], egui::Color32::from_rgb(10, 20, 30));
-        image.pixels[5] = egui::Color32::from_rgba_premultiplied(200, 100, 50, 0);
+        image.pixels_mut()[5] = egui::Color32::from_rgba_premultiplied(200, 100, 50, 0);
         let Reply::Screenshot {
             width,
             height,

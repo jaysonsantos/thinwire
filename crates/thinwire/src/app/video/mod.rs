@@ -184,7 +184,7 @@ impl VideoSlot {
         }
         let size = match video.size() {
             (0, _) | (_, 0) => {
-                let [width, height] = texture.size();
+                let [width, height] = texture.resolution();
                 super::photos::photo_box(width as u32, height as u32)
             }
             (width, height) => super::photos::photo_box(width, height),
@@ -243,7 +243,7 @@ impl VideoSlot {
                 let bar = 40.0;
                 let space = egui::vec2(room.width(), (room.height() - bar).max(1.0));
                 let frame = texture.as_ref().map_or(egui::Vec2::splat(64.0), |texture| {
-                    let size = texture.size_vec2();
+                    let size = texture.resolution_vec2();
                     let scale = (space.x / size.x).min(space.y / size.y).clamp(0.0, 1.0);
                     size * scale
                 });

@@ -43,7 +43,7 @@ todo = "deny"
 # The color emoji font of the OS is a different step: `theme::system_emoji`.
 # `clipboard` must stay on. Without it, egui-winit keeps a copy or a cut
 # inside the app, and no other app can paste it.
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
   "accesskit",
   "clipboard",
   "default_fonts",
@@ -53,10 +53,10 @@ eframe = { version = "0.37", default-features = false, features = [
   "wayland",
   "x11",
 ] }
-egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 # The font list of the OS, for the color emoji font (`theme::system_emoji`).
 # `egui_system_font_provider` links it with the same features.
-fontique = { version = "0.11.1", default-features = false, features = [
+fontique = { version = "0.14.0", default-features = false, features = [
   "fontconfig-dlopen",
   "system",
 ] }

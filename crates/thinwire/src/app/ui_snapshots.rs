@@ -1270,6 +1270,7 @@ mod signal_removed {
                 file: None,
                 reactions: Vec::new(),
                 reply_to: None,
+                reply_quote: None,
                 edited: false,
                 keyboard: None,
             },

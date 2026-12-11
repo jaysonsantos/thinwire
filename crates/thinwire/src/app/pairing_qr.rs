@@ -172,10 +172,10 @@ mod tests {
     #[test]
     fn provisioning_uri_becomes_a_square_qr() {
         let image = provisioning_qr_image("sgnl://link-device?uuid=fixture").expect("qr");
-        assert_eq!(image.size[0], image.size[1]);
-        assert!(image.size[0] >= (21 + QR_QUIET * 2) * QR_SCALE);
-        assert!(image.pixels.contains(&egui::Color32::BLACK));
-        assert!(image.pixels.contains(&egui::Color32::WHITE));
+        assert_eq!(image.resolution()[0], image.resolution()[1]);
+        assert!(image.resolution()[0] >= (21 + QR_QUIET * 2) * QR_SCALE);
+        assert!(image.pixels().contains(&egui::Color32::BLACK));
+        assert!(image.pixels().contains(&egui::Color32::WHITE));
     }
 
     /// A payload that wraps as several `2@` lines is still one code.
@@ -184,9 +184,9 @@ mod tests {
         let payload = "2@alpha-line-of-the-same-code\n2@beta-line-of-the-same-code";
         let whole = provisioning_qr_image(payload).expect("one code");
         let first_line = provisioning_qr_image("2@alpha-line-of-the-same-code").expect("line");
-        assert_eq!(whole.size[0], whole.size[1]);
+        assert_eq!(whole.resolution()[0], whole.resolution()[1]);
         assert_ne!(
-            whole.pixels, first_line.pixels,
+            whole.pixels(), first_line.pixels(),
             "the second line is part of the same code"
         );
         assert_ne!(

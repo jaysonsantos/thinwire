@@ -864,7 +864,7 @@ pub(crate) fn visuals(palette: &Palette, theme: Theme) -> egui::Visuals {
     visuals.faint_bg_color = palette.surface;
     visuals.extreme_bg_color = palette.input;
     visuals.text_edit_bg_color = Some(palette.input);
-    visuals.code_bg_color = palette.surface;
+    visuals.code.bg_color = palette.surface;
     visuals
 }
 

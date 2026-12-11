@@ -21,7 +21,7 @@
       "groupName": "whisperfish/presage"
     },
     {
-      "description": "whatsapp-rust sqlite-storage needs diesel ^2.3.14 and sqlite-wasm-rs 0.6. diesel 2.3.13 accepts only sqlite-wasm-rs <0.6, and both sqlite-wasm-rs versions set links = \"wsqlite3\", so Cargo refuses a lock that keeps both. diesel 2.3.14 still accepts the older sqlite-wasm-rs, so the lock keeps it unless sqlite-wasm-rs is updated in the same change. Group diesel and sqlite-wasm-rs with the whatsapp-rust updates.",
+      "description": "whatsapp-rust names the diesel and sqlite-wasm-rs versions of its sqlite storage. sqlite-wasm-rs sets links = \"wsqlite3\", so Cargo refuses a lock that keeps two versions. Update diesel and sqlite-wasm-rs with whatsapp-rust.",
       "matchDepNames": [
         "whatsapp-rust",
         "diesel",
@@ -30,11 +30,11 @@
       "groupName": "whatsapp-rust"
     },
     {
-      "description": "libsqlite3-sys must match presage-store-sqlite and whatsapp-rust. Only one version can link.",
+      "description": "libsqlite3-sys sets links = \"sqlite3\", so one version serves rusqlite, diesel, sqlx-sqlite, and presage-store-sqlite. The patches in the root Cargo.toml move sqlx-sqlite and presage-store-sqlite to 0.39, and diesel 2.4.1 stops before 0.41. Raise this bound only with new patches.",
       "matchPackageNames": [
         "libsqlite3-sys"
       ],
-      "allowedVersions": "<0.37"
+      "allowedVersions": "<0.40"
     },
     {
       "description": "notify-rust 4.18.2, zbus-secret-service-keyring-store 1.0.1, and secret-service 5.2.0 require zbus ^5. crates/thinwire-notify must use the same zbus major as the keychain.",
@@ -49,6 +49,13 @@
         "secret-service"
       ],
       "allowedVersions": "<6"
+    },
+    {
+      "description": "rusqlite 0.42 and later need libsqlite3-sys 0.40 or later. See the libsqlite3-sys rule.",
+      "matchPackageNames": [
+        "rusqlite"
+      ],
+      "allowedVersions": "<0.42"
     }
   ]
 }
