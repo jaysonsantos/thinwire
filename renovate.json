@@ -56,6 +56,13 @@
         "rusqlite"
       ],
       "allowedVersions": "<0.42"
+    },
+    {
+      "description": "notify-rust 4.19 uses zbus 6. zbus-secret-service-keyring-store 1.0.1 and secret-service 5 use zbus 5, so the app would carry two zbus majors. See the zbus rule.",
+      "matchPackageNames": [
+        "notify-rust"
+      ],
+      "allowedVersions": "<4.19"
     }
   ]
 }
