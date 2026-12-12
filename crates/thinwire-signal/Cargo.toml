@@ -72,7 +72,7 @@ sqlx = { version = "0.9.0", optional = true, default-features = false, features 
 # Windows, aws-lc-sys needs the NASM assembler, and the CI runners have none.
 # This feature builds with the NASM objects that the aws-lc-sys crate ships.
 [target.'cfg(windows)'.dependencies]
-aws-lc-sys = { version = "0.47", optional = true, features = ["prebuilt-nasm"] }
+aws-lc-sys = { version = "0.48", optional = true, features = ["prebuilt-nasm"] }
 
 [dev-dependencies]
 chrono.workspace = true
