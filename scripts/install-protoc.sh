@@ -71,7 +71,18 @@ fi
 
 rm -rf "$dest"
 mkdir -p "$dest"
-unzip -q "$archive" -d "$dest"
+# The Windows runner image has no `unzip` (2026-12). Windows has bsdtar as
+# `tar.exe` in System32, and it reads a zip. GNU tar of Git Bash does not.
+if command -v unzip >/dev/null 2>&1; then
+  unzip -q "$archive" -d "$dest"
+elif command -v bsdtar >/dev/null 2>&1; then
+  bsdtar -xf "$archive" -C "$dest"
+elif [[ -x /c/Windows/System32/tar.exe ]]; then
+  /c/Windows/System32/tar.exe -xf "$(native_path "$archive")" -C "$(native_path "$dest")"
+else
+  powershell.exe -NoProfile -NonInteractive -Command \
+    "Expand-Archive -LiteralPath '$(native_path "$archive")' -DestinationPath '$(native_path "$dest")'"
+fi
 rm -f "$archive"
 if [[ -f "$dest/bin/protoc.exe" ]]; then
   protoc="$dest/bin/protoc.exe"
