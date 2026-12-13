@@ -179,6 +179,10 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
                 .open_forward(protocol, &conversation_id, message_id.as_deref()),
             Intent::SetForwardQuery(query) => state.snapshot.set_forward_query(query.into_inner()),
             Intent::SetChatFind(text) => state.snapshot.set_chat_find(text.into_inner()),
+            Intent::SetChatFindOpen(open) => state.snapshot.set_chat_find_open(open),
+            Intent::SetChatFindHighlight(highlight) => {
+                state.snapshot.set_chat_find_highlight(highlight)
+            }
             Intent::ForwardTo { conversation_id } => state.snapshot.forward_to(&conversation_id),
             Intent::CancelForward => state.snapshot.cancel_forward(),
             Intent::ForwardToTopic { topic } => {
@@ -3575,7 +3579,7 @@ fn ctrl_f_finds_in_the_open_chat_and_enter_jumps() {
     );
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
     harness.run();
-    assert!(super::chat_find::is_open(&harness.ctx));
+    assert!(harness.state().snapshot.pane.find_open);
     harness
         .get_by_label(super::chat_find::FIELD_NAME)
         .type_text("tea");
@@ -3631,11 +3635,18 @@ fn ctrl_f_finds_in_the_open_chat_and_enter_jumps() {
     harness.run_steps(12);
     assert_eq!(harness.state().sends, 0, "Enter in the find sends nothing");
     assert_eq!(harness.state().scrolled_to, ["telegram:1:4".to_owned()]);
+    // A second Enter still navigates: the field keeps its focus.
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(12);
+    assert_eq!(
+        harness.state().scrolled_to,
+        ["telegram:1:4".to_owned(), "telegram:1:4".to_owned()]
+    );
 
     // Esc closes the bar and clears the text.
     harness.key_press(egui::Key::Escape);
     harness.run();
-    assert!(!super::chat_find::is_open(&harness.ctx));
+    assert!(!harness.state().snapshot.pane.find_open);
     assert_eq!(harness.state().snapshot.pane.chat_find, "");
 }
 

@@ -75,6 +75,11 @@ pub enum Intent {
     /// on the server; on the others it searches the loaded messages.
     /// `SecretText` keeps the typed text out of `Debug`.
     SetChatFind(SecretText),
+    /// Open or close the find bar of the focused pane (#535). A close
+    /// clears the find text of that pane.
+    SetChatFindOpen(bool),
+    /// The highlighted result of the find of the focused pane (#535).
+    SetChatFindHighlight(usize),
     /// Reload the chat lists of the visible protocols.
     Refresh,
     /// Close the error block ("What happened / Why / What to do").

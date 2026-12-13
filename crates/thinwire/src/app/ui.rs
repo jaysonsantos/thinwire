@@ -2770,7 +2770,7 @@ fn center_panel(
                 || super::photos::take_escape(ui.ctx())
                 || super::links::take_escape(ui.ctx())
                 || super::mention::take_escape(ui.ctx())
-                || super::chat_find::take_escape(ui.ctx(), out)
+                || super::chat_find::take_escape(snapshot, out)
                 || super::forward::take_escape(snapshot, out)
                 || (snapshot.edit_target().is_some() && {
                     out.push(Intent::CancelEdit);
@@ -2785,7 +2785,7 @@ fn center_panel(
             }
         } else if enter
             && !super::switcher::is_open(ui.ctx())
-            && !super::chat_find::is_open(ui.ctx())
+            && !super::chat_find::is_open(snapshot)
             && !super::links::take_enter(ui.ctx())
         {
             out.push(Intent::Key(AuthKey::Enter));

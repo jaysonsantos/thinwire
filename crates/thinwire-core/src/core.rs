@@ -1013,6 +1013,10 @@ impl Core {
             Intent::FocusInbox { id } => self.state.focus_inbox_row(id),
             Intent::SetSearch(text) => self.state.set_search(text.into_inner()),
             Intent::SetChatFind(text) => self.state.set_chat_find(text.into_inner()),
+            Intent::SetChatFindOpen(open) => self.state.set_chat_find_open(open),
+            Intent::SetChatFindHighlight(highlight) => {
+                self.state.set_chat_find_highlight(highlight)
+            }
             Intent::Refresh => self.state.refresh_visible(),
             Intent::DismissError => self.state.error = None,
             Intent::Key(key) => self.state.center_key(key, &self.secrets),

@@ -7,9 +7,11 @@
 //! A click on a result, or Enter in the field, opens the chat at the
 //! message and loads older pages when the message is not loaded yet.
 //!
-//! The open state, the text, and the highlight stay in the memory of
-//! egui. A text change goes to the core (`Intent::SetChatFind`). No log
-//! line has a chat name or the text.
+//! The open state, the text, and the highlight live in the pane
+//! (`Pane::find_open`, `Pane::chat_find`, `Pane::chat_find_highlight`),
+//! so each pane of the split view has its own bar. This module keeps
+//! only the one-frame focus request. No log line has a chat name or
+//! the text.
 
 use eframe::egui::{self, RichText};
 use thinwire_core::{ChatFindHit, ChatFindView, Intent, View};
@@ -29,32 +31,17 @@ const LIST_HEIGHT: f32 = 180.0;
 /// The inset of the bar, as of the thread header.
 const INSET: f32 = 16.0;
 
-/// The bar while it is open.
-#[derive(Clone, Default)]
-struct State {
-    query: String,
-    highlight: usize,
-    /// Ask for the focus of the field in this frame.
-    focus: bool,
-}
-
-fn state_id() -> egui::Id {
-    egui::Id::unique("thinwire-chat-find")
-}
-
 fn field_id() -> egui::Id {
     egui::Id::unique("thinwire-chat-find-field")
 }
 
-/// The bar is open.
-pub(crate) fn is_open(ctx: &egui::Context) -> bool {
-    ctx.data(|data| data.get_temp::<State>(state_id()).is_some())
+fn focus_id() -> egui::Id {
+    egui::Id::unique("thinwire-chat-find-focus")
 }
 
-/// Close the bar and clear the text in the core.
-fn close(ctx: &egui::Context, out: &mut Vec<Intent>) {
-    ctx.data_mut(|data| data.remove::<State>(state_id()));
-    out.push(Intent::SetChatFind(String::new().into()));
+/// The bar of this pane is open.
+pub(crate) fn is_open(snapshot: &View<'_>) -> bool {
+    snapshot.pane.find_open
 }
 
 /// Ctrl+F (Cmd+F on macOS) opens the bar, and a second press closes it.
@@ -68,28 +55,22 @@ pub(crate) fn shortcut(ctx: &egui::Context, snapshot: &View<'_>, out: &mut Vec<I
     if !pressed {
         return;
     }
-    if is_open(ctx) {
-        close(ctx, out);
+    if is_open(snapshot) {
+        out.push(Intent::SetChatFindOpen(false));
     } else {
-        ctx.data_mut(|data| {
-            data.insert_temp(
-                state_id(),
-                State {
-                    focus: true,
-                    ..State::default()
-                },
-            )
-        });
+        out.push(Intent::SetChatFindOpen(true));
+        ctx.data_mut(|data| data.insert_temp(focus_id(), true));
     }
 }
 
 /// Close the bar, as Esc does. `true` when it was open.
-pub(crate) fn take_escape(ctx: &egui::Context, out: &mut Vec<Intent>) -> bool {
-    let was_open = is_open(ctx);
-    if was_open {
-        close(ctx, out);
+pub(crate) fn take_escape(snapshot: &View<'_>, out: &mut Vec<Intent>) -> bool {
+    if is_open(snapshot) {
+        out.push(Intent::SetChatFindOpen(false));
+        true
+    } else {
+        false
     }
-    was_open
 }
 
 /// The count of the find: the waiting line, no message, or the matches.
@@ -138,15 +119,25 @@ struct FieldKeys {
 }
 
 impl FieldKeys {
+    /// Read the keys before the field is drawn, and consume them: a
+    /// focused single-line field takes Enter itself and loses the
+    /// focus, and the next Enter must still reach this find.
     fn read(ctx: &egui::Context) -> Self {
         let focused = ctx.memory(|memory| memory.has_focus(field_id()));
-        let (enter, shift, up, down) = ctx.input(|input| {
-            (
-                input.key_pressed(egui::Key::Enter),
-                input.modifiers.shift,
-                input.key_pressed(egui::Key::ArrowUp),
-                input.key_pressed(egui::Key::ArrowDown),
-            )
+        let (enter, shift, up, down) = ctx.input_mut(|input| {
+            if !focused {
+                return (false, false, false, false);
+            }
+            let shift = input.modifiers.shift;
+            let enter = if shift {
+                input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)
+                    || input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            } else {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            };
+            let up = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+            let down = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+            (enter, shift && enter, up, down)
         });
         Self {
             focused,
@@ -156,82 +147,78 @@ impl FieldKeys {
             down,
         }
     }
+
+    fn navigated(&self) -> bool {
+        self.focused && (self.enter || self.up || self.down)
+    }
 }
+
 /// Draw the bar under the thread header. Nothing shows when the bar is
-/// closed, or in the pane without the focus. `true` when it drew: the
-/// caller then knows the field owns Enter.
+/// closed, or in the pane without the focus.
 pub(crate) fn bar(
     ui: &mut egui::Ui,
     snapshot: &View<'_>,
     passive: bool,
     out: &mut Vec<Intent>,
 ) -> bool {
-    if passive || snapshot.pane.conversation.is_none() {
+    if passive || !is_open(snapshot) || snapshot.pane.conversation.is_none() {
         return false;
     }
     let ctx = ui.ctx().clone();
-    let Some(mut state) = ctx.data(|data| data.get_temp::<State>(state_id())) else {
-        return false;
-    };
     let palette = theme::palette(ui);
     let view = snapshot.chat_find();
     let hits_len = match &view {
         ChatFindView::Found(hits) => hits.len(),
         _ => 0,
     };
-    if state.highlight >= hits_len && hits_len > 0 {
-        state.highlight = hits_len - 1;
-    }
-    let mut closed = false;
+    let highlight = if hits_len == 0 {
+        0
+    } else {
+        snapshot.pane.chat_find_highlight.min(hits_len - 1)
+    };
+    let mut close = false;
     let mut clicked: Option<usize> = None;
-    // The keys of the field, read before the field is drawn: a focused
-    // single-line field takes Enter itself.
+    // The keys of the field, read before the field is drawn.
     let field_keys = FieldKeys::read(&ctx);
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(INSET as i8, space::S as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let mut text = state.query.clone();
+                let mut text = snapshot.pane.chat_find.clone();
                 let output = egui::TextEdit::singleline(&mut text)
                     .id(field_id())
                     .desired_width(FIELD_WIDTH)
                     .hint_text(RichText::new(FIELD_NAME).color(palette.text3))
                     .show(ui);
                 super::a11y::name(&ctx, output.response.id, FIELD_NAME);
-                if state.focus {
+                let focus = ctx.data(|data| data.get_temp::<bool>(focus_id()).unwrap_or(false));
+                if focus {
+                    ctx.data_mut(|data| data.remove::<bool>(focus_id()));
                     output.response.request_focus();
-                    state.focus = false;
+                } else if field_keys.navigated() {
+                    // Keep the focus for the next press.
+                    output.response.request_focus();
                 }
                 if output.response.changed() {
-                    state.query = text;
-                    state.highlight = 0;
-                    out.push(Intent::SetChatFind(state.query.clone().into()));
+                    out.push(Intent::SetChatFind(text.into()));
                 }
                 ui.label(RichText::new(count(&view)).small().color(palette.text2));
                 if ui.button("Close").clicked() {
-                    closed = true;
+                    close = true;
                 }
                 // Keys of the field: Enter goes to the next match, and
                 // Shift+Enter to the previous one. Up and Down move the
-                // highlight only. Read before the field, so the field
-                // cannot take Enter first. One press, one action.
-                if field_keys.focused {
-                    if hits_len > 0 && field_keys.enter {
-                        let next = if field_keys.shift {
-                            (state.highlight + hits_len - 1) % hits_len
-                        } else {
-                            (state.highlight + 1) % hits_len
-                        };
-                        state.highlight = next;
+                // highlight only. One press, one action.
+                if field_keys.navigated() && hits_len > 0 {
+                    let next = if field_keys.up || (field_keys.enter && field_keys.shift) {
+                        (highlight + hits_len - 1) % hits_len
+                    } else {
+                        (highlight + 1) % hits_len
+                    };
+                    out.push(Intent::SetChatFindHighlight(next));
+                    if field_keys.enter {
                         clicked = Some(next);
-                    } else if hits_len > 0 && (field_keys.up || field_keys.down) {
-                        let next = if field_keys.up {
-                            (state.highlight + hits_len - 1) % hits_len
-                        } else {
-                            (state.highlight + 1) % hits_len
-                        };
-                        state.highlight = next;
                     }
                 }
             });
@@ -244,12 +231,14 @@ pub(crate) fn bar(
                         ui.set_width(ui.available_width());
                         for (index, hit) in hits.iter().enumerate() {
                             let text = line(hit, snapshot.now());
-                            let selected = index == state.highlight;
                             let response = ui
-                                .selectable_label(selected, RichText::new(text).color(palette.text))
+                                .selectable_label(
+                                    index == highlight,
+                                    RichText::new(text).color(palette.text),
+                                )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
                             if response.clicked() {
-                                state.highlight = index;
+                                out.push(Intent::SetChatFindHighlight(index));
                                 clicked = Some(index);
                             }
                         }
@@ -262,10 +251,8 @@ pub(crate) fn bar(
     {
         jump(hit, out);
     }
-    if closed {
-        close(&ctx, out);
-    } else {
-        ctx.data_mut(|data| data.insert_temp(state_id(), state));
+    if close {
+        out.push(Intent::SetChatFindOpen(false));
     }
     true
 }

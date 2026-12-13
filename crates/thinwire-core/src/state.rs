@@ -637,6 +637,12 @@ pub struct Pane {
     /// #535). The pane keeps it when the chat changes: the find then
     /// searches the new chat. `Debug` of the pane shows no text.
     pub chat_find: String,
+    /// The find bar of this pane is open (#535). In the pane, so each
+    /// pane of the split view has its own bar and its own text.
+    pub find_open: bool,
+    /// The highlighted result of the find, as an index in
+    /// [`Snapshot::chat_find`]. A new text sets it to 0.
+    pub chat_find_highlight: usize,
     pub compose: String,
     /// Keyboard highlight, as a row key ([`Snapshot::row_key`]). Arrows move
     /// this. Enter and a click open the chat.
@@ -677,6 +683,8 @@ impl Pane {
             topic: None,
             search: String::new(),
             chat_find: String::new(),
+            find_open: false,
+            chat_find_highlight: 0,
             compose: String::new(),
             focused_row: None,
             editing: None,
@@ -4433,6 +4441,22 @@ impl Snapshot {
     /// retargets the chat search there.
     pub fn set_chat_find(&mut self, text: String) {
         self.pane.chat_find = text;
+        self.pane.chat_find_highlight = 0;
+    }
+
+    /// Open or close the find bar of this pane (#535). A close clears
+    /// the text, so no search of this pane runs with the bar closed.
+    pub fn set_chat_find_open(&mut self, open: bool) {
+        self.pane.find_open = open;
+        if !open {
+            self.pane.chat_find.clear();
+            self.pane.chat_find_highlight = 0;
+        }
+    }
+
+    /// The highlighted result of the find of this pane (#535).
+    pub fn set_chat_find_highlight(&mut self, highlight: usize) {
+        self.pane.chat_find_highlight = highlight;
     }
 
     /// Make the message search and the in-chat find of each pane follow
@@ -14642,6 +14666,15 @@ mod tests {
         assert_eq!(hits.len(), 1, "another chat does not show");
         assert_eq!(hits[0].message_id, "telegram:1:7");
         assert_eq!(hits[0].text, "Tea?");
+        // A new text resets the highlight, and a close clears the text.
+        snapshot.set_chat_find_highlight(1);
+        snapshot.set_chat_find("teas".into());
+        assert_eq!(snapshot.pane.chat_find_highlight, 0);
+        snapshot.set_chat_find_open(true);
+        snapshot.set_chat_find_open(false);
+        assert!(!snapshot.pane.find_open);
+        assert_eq!(snapshot.pane.chat_find, "");
+        snapshot.set_chat_find("tea".into());
         // A change of chat retargets: the old answer shows nowhere.
         snapshot.open_chat(ProtocolId::Telegram, "telegram:2".into());
         snapshot.sync_message_search(Instant::now());
