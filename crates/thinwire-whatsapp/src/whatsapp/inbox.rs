@@ -1715,10 +1715,14 @@ impl Inbox {
         let mut hits = Vec::new();
         for record in records {
             for message in record.messages.iter().rev() {
-                if !message.body.to_lowercase().contains(&needle) {
+                // The stored body holds a mention as its numeric JID. The
+                // row holds the name the user sees. Either text answers.
+                let row = self.chat_message(message, Arrival::History);
+                if !message.body.to_lowercase().contains(&needle)
+                    && !row.body.to_lowercase().contains(&needle)
+                {
                     continue;
                 }
-                let row = self.chat_message(message, Arrival::History);
                 hits.push(FoundMessage {
                     conversation_id: row.conversation_id,
                     message_id: row.id.clone(),
@@ -2807,6 +2811,23 @@ pub(super) mod tests {
                 .search(Some("nobody@s.whatsapp.net"), "tea")
                 .is_empty()
         );
+        // A mention searches by the name it shows, not by its JID.
+        let _ = inbox.apply_contacts(vec![WaContact {
+            jid: ANA_PHONE.into(),
+            name: Some("Ana Contact".into()),
+            lid: None,
+            phone: None,
+        }]);
+        let _ = inbox.apply_messages(vec![mention_message(
+            "m9",
+            "@223853863252019 hi",
+            &[ANA_LID],
+        )]);
+        let _ = inbox.apply_phones(vec![(ANA_LID.into(), ANA_PHONE.into())]);
+        let named = inbox.search(None, "Ana Contact");
+        let named_ids: Vec<&str> = named.iter().map(|hit| hit.message_id.as_str()).collect();
+        assert_eq!(named_ids, ["m9"]);
+        assert!(named[0].text.contains("Ana Contact"), "{}", named[0].text);
     }
     /// The mentions stay in the disk cache. A row saved before mentions
     /// loads with none.
