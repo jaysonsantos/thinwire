@@ -1718,11 +1718,14 @@ impl Inbox {
                 // The stored body holds a mention as its numeric JID. The
                 // row holds the name the user sees. Either text answers.
                 let row = self.chat_message(message, Arrival::History);
-                if !message.body.to_lowercase().contains(&needle)
-                    && !row.body.to_lowercase().contains(&needle)
-                {
+                let shown = row.body.to_lowercase().contains(&needle);
+                if !shown && !message.body.to_lowercase().contains(&needle) {
                     continue;
                 }
+                // The snippet comes from the text that matched. A document
+                // with no caption keeps its file name only in the stored
+                // body: its row shows the file and clears the body.
+                let source = if shown { &row.body } else { &message.body };
                 hits.push(FoundMessage {
                     conversation_id: row.conversation_id,
                     message_id: row.id.clone(),
@@ -1730,7 +1733,7 @@ impl Inbox {
                     sender: row.sender,
                     outbound: row.outbound,
                     sent_at: row.sent_at,
-                    text: FoundMessage::cut_text(&row.body, query),
+                    text: FoundMessage::cut_text(source, query),
                 });
             }
         }
@@ -2828,6 +2831,20 @@ pub(super) mod tests {
         let named_ids: Vec<&str> = named.iter().map(|hit| hit.message_id.as_str()).collect();
         assert_eq!(named_ids, ["m9"]);
         assert!(named[0].text.contains("Ana Contact"), "{}", named[0].text);
+        // A document with no caption searches by its file name, and the
+        // snippet keeps the name: its row clears that body.
+        let mut document = message(ANA_PHONE, "d9", "report-final.pdf", 400);
+        document.document = Some(Document {
+            name: "report-final.pdf".into(),
+            mime: "application/pdf".into(),
+            size: 12,
+            media: None,
+        });
+        let _ = inbox.apply_messages(vec![document]);
+        let filed = inbox.search(None, "final");
+        assert_eq!(filed.len(), 1);
+        assert_eq!(filed[0].message_id, "d9");
+        assert_eq!(filed[0].text, "report-final.pdf");
     }
     /// The mentions stay in the disk cache. A row saved before mentions
     /// loads with none.
