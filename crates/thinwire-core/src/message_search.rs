@@ -22,11 +22,14 @@ pub(crate) const SEARCH_DELAY: Duration = Duration::from_millis(300);
 pub const SEARCH_MIN_CHARS: usize = 2;
 
 /// What one pane searches: the text with no space at its ends, and the
-/// accounts, in sidebar order.
+/// accounts, in sidebar order. `conversation` is the chat of the in-chat
+/// find (#514, #535): a search of one chat only. `None` searches every
+/// chat of the accounts (the search field of the chat list).
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SearchTarget {
     pub(crate) query: String,
     pub(crate) accounts: Vec<ProtocolId>,
+    pub(crate) conversation: Option<String>,
 }
 
 /// The message search of one pane.
@@ -149,7 +152,26 @@ mod tests {
         Some(SearchTarget {
             query: query.to_owned(),
             accounts: vec![ProtocolId::Telegram],
+            conversation: None,
         })
+    }
+
+    /// A search of one chat is another target than a search of every
+    /// chat: its results and its requests do not mix with the other one.
+    #[test]
+    fn a_chat_target_differs_from_an_account_target() {
+        let start = Instant::now();
+        let mut search = MessageSearch::default();
+        search.retarget(target("tea"), start);
+        search.take_due(start + SEARCH_DELAY);
+        search.asked(ProtocolId::Telegram, 1);
+        let chat = Some(SearchTarget {
+            query: "tea".to_owned(),
+            accounts: vec![ProtocolId::Telegram],
+            conversation: Some("telegram:1".to_owned()),
+        });
+        assert!(search.retarget(chat, start), "the chat is a new target");
+        assert!(!search.answer(ProtocolId::Telegram, 1, vec![found("a", 10)]));
     }
 
     fn found(id: &str, sent_at: i64) -> FoundMessage {

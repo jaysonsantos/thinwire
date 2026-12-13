@@ -178,6 +178,7 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
                 .snapshot
                 .open_forward(protocol, &conversation_id, message_id.as_deref()),
             Intent::SetForwardQuery(query) => state.snapshot.set_forward_query(query.into_inner()),
+            Intent::SetChatFind(text) => state.snapshot.set_chat_find(text.into_inner()),
             Intent::ForwardTo { conversation_id } => state.snapshot.forward_to(&conversation_id),
             Intent::CancelForward => state.snapshot.cancel_forward(),
             Intent::ForwardToTopic { topic } => {
@@ -3552,6 +3553,90 @@ fn a_search_text_lists_the_found_messages_and_a_click_opens_the_chat() {
         .sync_message_search(std::time::Instant::now());
     harness.run();
     assert!(harness.query_by_label("Messages").is_none());
+}
+
+/// Ctrl+F opens the in-chat find (#514, #535). The text asks the server
+/// for the open chat only, the matches show under the header, and Enter
+/// jumps to the next match without sending the draft. Esc closes it.
+#[test]
+fn ctrl_f_finds_in_the_open_chat_and_enter_jumps() {
+    use std::time::{Duration, Instant};
+    use thinwire_protocol::FoundMessage;
+
+    let mut state = InboxUi::ready();
+    state.apply_hints = true;
+    let mut harness = harness(state);
+    harness.run();
+    assert!(
+        harness
+            .query_by_label(super::chat_find::FIELD_NAME)
+            .is_none(),
+        "no bar without Ctrl+F"
+    );
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    harness.run();
+    assert!(super::chat_find::is_open(&harness.ctx));
+    harness
+        .get_by_label(super::chat_find::FIELD_NAME)
+        .type_text("tea");
+    harness.run();
+    assert_eq!(harness.state().snapshot.pane.chat_find, "tea");
+
+    // The request goes to the open chat only.
+    let snapshot = &mut harness.state_mut().snapshot;
+    let now = Instant::now();
+    snapshot.sync_message_search(now);
+    snapshot.send_due_searches(now + Duration::from_secs(1));
+    let request = snapshot
+        .take_commands()
+        .into_iter()
+        .find_map(|command| match command {
+            thinwire_protocol::AdapterCommand::SearchMessages {
+                conversation_id,
+                request,
+                ..
+            } => {
+                assert_eq!(conversation_id.as_deref(), Some("telegram:1"));
+                Some(request)
+            }
+            _ => None,
+        })
+        .expect("a search request for the open chat");
+    snapshot.apply(AdapterEvent::MessagesFound {
+        protocol: ProtocolId::Telegram,
+        request,
+        results: vec![FoundMessage {
+            conversation_id: "telegram:1".into(),
+            message_id: "telegram:1:4".into(),
+            topic: None,
+            sender: "Ada".into(),
+            outbound: false,
+            sent_at: 1_700_000_000,
+            text: "More tea".into(),
+        }],
+    });
+    let mut message = chat_message("telegram:1:4", "More tea", 1_700_000_000);
+    message.sender = "Ada".into();
+    snapshot.apply(AdapterEvent::MessageReceived { message });
+    snapshot.apply(AdapterEvent::HistoryLoaded {
+        protocol: ProtocolId::Telegram,
+        conversation_id: "telegram:1".into(),
+        store_cursor: None,
+    });
+    harness.run();
+    harness.get_by_label("1 match");
+
+    // Enter in the field jumps to the match and sends nothing.
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(12);
+    assert_eq!(harness.state().sends, 0, "Enter in the find sends nothing");
+    assert_eq!(harness.state().scrolled_to, ["telegram:1:4".to_owned()]);
+
+    // Esc closes the bar and clears the text.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(!super::chat_find::is_open(&harness.ctx));
+    assert_eq!(harness.state().snapshot.pane.chat_find, "");
 }
 
 fn keyboard_button(

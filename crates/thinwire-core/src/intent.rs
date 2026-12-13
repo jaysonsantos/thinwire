@@ -70,6 +70,11 @@ pub enum Intent {
     /// Inbox search text. Matches chat title and participant only.
     /// `SecretText` keeps the typed text out of `Debug`.
     SetSearch(SecretText),
+    /// The text of the in-chat find (Ctrl+F) of the open thread (#514,
+    /// #535). On an account with `message_search` it searches that chat
+    /// on the server; on the others it searches the loaded messages.
+    /// `SecretText` keeps the typed text out of `Debug`.
+    SetChatFind(SecretText),
     /// Reload the chat lists of the visible protocols.
     Refresh,
     /// Close the error block ("What happened / Why / What to do").
@@ -481,6 +486,7 @@ mod tests {
                 text: SecretText::new("draft-fixture-3b7"),
             },
             Intent::SetSearch(SecretText::new("search-fixture-6e5")),
+            Intent::SetChatFind(SecretText::new("find-fixture-8f2")),
         ];
         for intent in intents {
             let shown = format!("{intent:?}");
@@ -490,6 +496,7 @@ mod tests {
                 "5550100",
                 "draft-fixture-3b7",
                 "search-fixture-6e5",
+                "find-fixture-8f2",
             ] {
                 assert!(!shown.contains(secret), "{shown}");
             }
