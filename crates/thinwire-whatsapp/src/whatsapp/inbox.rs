@@ -9,8 +9,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use thinwire_protocol::{
-    AdapterEvent, Arrival, ChatMessage, Conversation, Delivery, ImageBytes, MessageAudio,
-    MessageFile, MessagePhoto, MessageVideo, PhotoSize, ProtocolId, mention_links,
+    AdapterEvent, Arrival, ChatMessage, Conversation, Delivery, FOUND_MESSAGES_LIMIT, FoundMessage,
+    ImageBytes, MessageAudio, MessageFile, MessagePhoto, MessageVideo, PhotoSize, ProtocolId,
+    mention_links,
 };
 
 /// Prefix on every WhatsApp conversation id. The rest is the chat JID.
@@ -1695,6 +1696,46 @@ impl Inbox {
         self.chats.contains_key(jid)
     }
 
+    /// The cached messages whose body holds `query`, upper and lower case
+    /// equal (#536): one chat when `jid` names it, every chat otherwise.
+    /// WhatsApp has no server search, so only the cache answers: the
+    /// newest messages of each chat, and the pages the user fetched. The
+    /// hits are newest first, at most [`FOUND_MESSAGES_LIMIT`]. Sender
+    /// names and ids are those of the rows in a thread. The text is cut
+    /// around the match. No log line has the query.
+    pub(super) fn search(&self, jid: Option<&str>, query: &str) -> Vec<FoundMessage> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let records: Vec<&ChatRecord> = match jid {
+            Some(jid) => self.chats.get(jid).into_iter().collect(),
+            None => self.chats.values().collect(),
+        };
+        let mut hits = Vec::new();
+        for record in records {
+            for message in record.messages.iter().rev() {
+                if !message.body.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let row = self.chat_message(message, Arrival::History);
+                hits.push(FoundMessage {
+                    conversation_id: row.conversation_id,
+                    message_id: row.id.clone(),
+                    topic: None,
+                    sender: row.sender,
+                    outbound: row.outbound,
+                    sent_at: row.sent_at,
+                    text: FoundMessage::cut_text(&row.body, query),
+                });
+            }
+        }
+        // A stable sort: the hits of one chat keep their newest-first order.
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.sent_at));
+        hits.truncate(FOUND_MESSAGES_LIMIT);
+        hits
+    }
+
     /// Show an outgoing message at once under a local id. The send result
     /// replaces it with [`Self::confirm_send`] or marks it failed with
     /// [`Self::fail_send`].
@@ -2739,6 +2780,34 @@ pub(super) mod tests {
         );
     }
 
+    /// The cache search (#536) finds the cached messages, in one chat or
+    /// in every chat, newest first and with the sender of the row. A
+    /// message older than the loaded page of its chat still answers.
+    #[test]
+    fn a_search_finds_the_cached_messages() {
+        let mut inbox = Inbox::default();
+        let _ = inbox.apply_messages(vec![
+            message(ANA_PHONE, "a1", "Tea at five?", 100),
+            message(ANA_PHONE, "a2", "coffee", 200),
+            message(GROUP, "g1", "more TEA please", 300),
+        ]);
+        let all = inbox.search(None, "tea");
+        let ids: Vec<&str> = all.iter().map(|hit| hit.message_id.as_str()).collect();
+        assert_eq!(ids, ["g1", "a1"], "newest first");
+        assert_eq!(all[0].sender, "Ana");
+        assert_eq!(all[0].conversation_id, conversation_id(GROUP));
+        assert!(all[0].text.contains("TEA"), "{}", all[0].text);
+        let one = inbox.search(Some(ANA_PHONE), "TEA");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].message_id, "a1");
+        assert!(inbox.search(None, "zzz").is_empty());
+        assert!(inbox.search(None, "  ").is_empty(), "empty text");
+        assert!(
+            inbox
+                .search(Some("nobody@s.whatsapp.net"), "tea")
+                .is_empty()
+        );
+    }
     /// The mentions stay in the disk cache. A row saved before mentions
     /// loads with none.
     #[test]

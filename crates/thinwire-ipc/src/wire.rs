@@ -32,9 +32,10 @@ use crate::SecretText;
 /// [`WireCommand::MarkRead`]. Version 12 adds
 /// [`WireCommand::SetAutoDownload`]. Version 13 adds
 /// [`WireReaction::names`]. Version 14 adds [`WireMessage::reply_quote`].
-/// Version 15 adds [`WireMessage::link_preview`]. An older peer cannot read
-/// those lines.
-pub const PROTOCOL_VERSION: u32 = 15;
+/// Version 15 adds [`WireMessage::link_preview`]. Version 16 adds
+/// [`WireCommand::SearchMessages`] and [`WireEvent::MessagesFound`]. An
+/// older peer cannot read those lines.
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// One unreadable stretch on a history page.
 ///
@@ -200,6 +201,16 @@ pub enum WireCommand {
     SetAutoDownload {
         on: bool,
     },
+    /// Search the cached message text (#536). `conversation_id` names one
+    /// chat, or is `None` for every chat. The helper answers
+    /// [`WireEvent::MessagesFound`] with the same `request` number. The
+    /// query text crosses the pipe like a message body. No log line has it.
+    SearchMessages {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+        query: String,
+        request: u64,
+    },
     /// Download the audio `file_id` of [`WireMessage::audio`]. The helper
     /// answers [`WireEvent::VoiceReady`] or [`WireEvent::VoiceFailed`].
     DownloadVoice {
@@ -249,6 +260,7 @@ impl WireCommand {
             Self::ViewChat { .. } => "view_chat",
             Self::MarkRead { .. } => "mark_read",
             Self::SetAutoDownload { .. } => "set_auto_download",
+            Self::SearchMessages { .. } => "search_messages",
             Self::DownloadVoice { .. } => "download_voice",
             Self::DownloadVideo { .. } => "download_video",
             Self::DownloadDocument { .. } => "download_document",
@@ -745,6 +757,34 @@ pub enum WireEvent {
         message_id: String,
         reactions: Vec<WireReaction>,
     },
+    /// The answer to [`WireCommand::SearchMessages`]: the cached messages
+    /// that hold the text, newest first (version 16).
+    MessagesFound {
+        request: u64,
+        results: Vec<WireFoundMessage>,
+    },
+}
+
+/// One message that a search found. `Debug` shows no sender and no text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireFoundMessage {
+    pub conversation_id: String,
+    pub message_id: String,
+    pub sender: String,
+    pub outbound: bool,
+    /// Unix seconds when the message was sent. Zero when unknown.
+    pub sent_at: i64,
+    /// The text or the caption of the message, around the match.
+    pub text: String,
+}
+
+impl fmt::Debug for WireFoundMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireFoundMessage")
+            .field("outbound", &self.outbound)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why the helper could not use the session key.
@@ -790,6 +830,7 @@ impl WireEvent {
             Self::FileFailed { .. } => "file_failed",
             Self::Avatar { .. } => "avatar",
             Self::Reactions { .. } => "reactions",
+            Self::MessagesFound { .. } => "messages_found",
         }
     }
 }
@@ -875,6 +916,65 @@ mod tests {
         );
     }
 
+    /// The lines of wire version 16: a search command and its answer. A
+    /// search of every chat has no chat key. `Debug` shows no query, no
+    /// sender, and no text.
+    #[test]
+    fn a_search_round_trips_the_wire() {
+        let one_chat = AppLine::Request {
+            id: 3,
+            protocol: WireProtocol::WhatsApp,
+            command: WireCommand::SearchMessages {
+                conversation_id: Some(CHAT.into()),
+                query: "needle-fixture".into(),
+                request: 9,
+            },
+        };
+        let text = encode(&one_chat).expect("encode");
+        assert!(text.contains("\"search_messages\""), "{text}");
+        assert_eq!(
+            decode::<AppLine>(text.trim_end()).expect("decode"),
+            one_chat
+        );
+        let shown = format!("{one_chat:?}");
+        assert!(!shown.contains("needle-fixture"), "{shown}");
+        let every_chat = AppLine::Request {
+            id: 4,
+            protocol: WireProtocol::WhatsApp,
+            command: WireCommand::SearchMessages {
+                conversation_id: None,
+                query: "needle-fixture".into(),
+                request: 10,
+            },
+        };
+        let text = encode(&every_chat).expect("encode");
+        assert!(!text.contains("conversation_id"), "{text}");
+        assert_eq!(
+            decode::<AppLine>(text.trim_end()).expect("decode"),
+            every_chat
+        );
+        let answer = HelperLine::Event {
+            protocol: WireProtocol::WhatsApp,
+            event: WireEvent::MessagesFound {
+                request: 9,
+                results: vec![WireFoundMessage {
+                    conversation_id: CHAT.into(),
+                    message_id: "m1".into(),
+                    sender: "Ana".into(),
+                    outbound: false,
+                    sent_at: 1_790_000_000,
+                    text: BODY.into(),
+                }],
+            },
+        };
+        let text = encode(&answer).expect("encode");
+        assert_eq!(
+            decode::<HelperLine>(text.trim_end()).expect("decode"),
+            answer
+        );
+        let shown = format!("{answer:?}");
+        assert!(!shown.contains("Ana") && !shown.contains(BODY), "{shown}");
+    }
     /// The lines of wire version 9. A video crosses as a handle with its
     /// length and its size. A message with no video has no key for it, and
     /// a clip that is not a video message has no `note` key. The download

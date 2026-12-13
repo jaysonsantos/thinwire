@@ -735,6 +735,15 @@ impl Supervisor {
             WireCommand::Unlink => {
                 emit_command_failed(events, protocol, None, self.unlink_needs_helper());
             }
+            // No helper, no cache: the search answers with no message,
+            // as the Telegram adapter answers after an error (#536).
+            WireCommand::SearchMessages { request, .. } => {
+                let _ = self.events.send(AdapterEvent::MessagesFound {
+                    protocol,
+                    request: *request,
+                    results: Vec::new(),
+                });
+            }
             WireCommand::ViewChat { .. }
             | WireCommand::MarkRead { .. }
             | WireCommand::SetAutoDownload { .. } => {}
