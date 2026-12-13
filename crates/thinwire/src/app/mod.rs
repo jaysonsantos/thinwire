@@ -6,6 +6,7 @@ mod audio;
 mod auth;
 mod bot_keyboard;
 mod chat_details;
+mod chat_find;
 mod control;
 mod dock;
 mod emoji_picker;

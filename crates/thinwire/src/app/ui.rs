@@ -222,6 +222,7 @@ pub(crate) fn draw(
         return;
     }
     super::switcher::shortcut(ui.ctx());
+    super::chat_find::shortcut(ui.ctx(), snapshot, out);
     super::switcher::note_open_chat(ui.ctx(), snapshot);
     status_strip(ui, snapshot, out);
     account_rail(ui, snapshot, out);
@@ -2769,6 +2770,7 @@ fn center_panel(
                 || super::photos::take_escape(ui.ctx())
                 || super::links::take_escape(ui.ctx())
                 || super::mention::take_escape(ui.ctx())
+                || super::chat_find::take_escape(snapshot, out)
                 || super::forward::take_escape(snapshot, out)
                 || (snapshot.edit_target().is_some() && {
                     out.push(Intent::CancelEdit);
@@ -2783,6 +2785,7 @@ fn center_panel(
             }
         } else if enter
             && !super::switcher::is_open(ui.ctx())
+            && !super::chat_find::is_open(snapshot)
             && !super::links::take_enter(ui.ctx())
         {
             out.push(Intent::Key(AuthKey::Enter));
@@ -3005,6 +3008,9 @@ fn thread(
         return;
     }
 
+    // The in-chat find (Ctrl+F, #514, #535): under the header, over
+    // the messages. It draws only in the pane with the focus.
+    super::chat_find::bar(ui, snapshot, hints.passive, out);
     let is_group = snapshot
         .selected_conversation_row()
         .is_some_and(|row| row.is_group);

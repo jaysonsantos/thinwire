@@ -633,6 +633,16 @@ pub struct Pane {
     /// chat that has no topics.
     pub topic: Option<MessageTopic>,
     pub search: String,
+    /// The text of the in-chat find (Ctrl+F) of the open thread (#514,
+    /// #535). The pane keeps it when the chat changes: the find then
+    /// searches the new chat. `Debug` of the pane shows no text.
+    pub chat_find: String,
+    /// The find bar of this pane is open (#535). In the pane, so each
+    /// pane of the split view has its own bar and its own text.
+    pub find_open: bool,
+    /// The highlighted result of the find, as an index in
+    /// [`Snapshot::chat_find`]. A new text sets it to 0.
+    pub chat_find_highlight: usize,
     pub compose: String,
     /// Keyboard highlight, as a row key ([`Snapshot::row_key`]). Arrows move
     /// this. Enter and a click open the chat.
@@ -643,6 +653,10 @@ pub struct Pane {
     editing: Option<EditTarget>,
     /// The search of message text for the chat list of this pane (#514).
     message_search: MessageSearch,
+    /// The search of message text of the open chat only (#514, #535).
+    /// It has a request only on an account with `message_search`; the
+    /// other accounts search their loaded messages in [`Snapshot::chat_find`].
+    chat_search: MessageSearch,
     /// The first live message that came into the open thread while the
     /// user did not look at it (2026-12-10). While it is set, the thread is
     /// not viewed, so no adapter marks it read. The user must scroll to the
@@ -668,10 +682,14 @@ impl Pane {
             conversation: None,
             topic: None,
             search: String::new(),
+            chat_find: String::new(),
+            find_open: false,
+            chat_find_highlight: 0,
             compose: String::new(),
             focused_row: None,
             editing: None,
             message_search: MessageSearch::default(),
+            chat_search: MessageSearch::default(),
             unseen: None,
         }
     }
@@ -1201,6 +1219,43 @@ pub enum MessageSearchView<'a> {
     Found(Vec<MessageHit<'a>>),
 }
 
+/// What the in-chat find (Ctrl+F) of the open thread shows (#514, #535).
+pub enum ChatFindView {
+    /// No find: the text is shorter than [`SEARCH_MIN_CHARS`], or no chat
+    /// is open.
+    Off,
+    /// The request of the chat waits for its time or for its answer.
+    Searching,
+    /// The find ended with no message.
+    Empty,
+    /// The found messages of the open chat, newest first.
+    Found(Vec<ChatFindHit>),
+}
+
+/// One message that the in-chat find found. The ids, the sender, and the
+/// text are user data: `Debug` shows none.
+pub struct ChatFindHit {
+    pub protocol: ProtocolId,
+    pub conversation_id: String,
+    pub topic: Option<MessageTopic>,
+    pub message_id: String,
+    pub sender: String,
+    pub outbound: bool,
+    /// Unix seconds when the message was sent. Zero when unknown.
+    pub sent_at: i64,
+    /// One line of the text around the match.
+    pub text: String,
+}
+
+impl std::fmt::Debug for ChatFindHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatFindHit")
+            .field("outbound", &self.outbound)
+            .field("has_topic", &self.topic.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// One found message and its chat.
 pub struct MessageHit<'a> {
     /// The account of the chat.
@@ -1211,6 +1266,30 @@ pub struct MessageHit<'a> {
     pub message: &'a FoundMessage,
     /// One line of the text around the match.
     pub snippet: String,
+}
+
+/// The loaded messages of the open thread whose body has `query`
+/// (upper and lower case equal), newest first, at most
+/// `FOUND_MESSAGES_LIMIT`. The search of a protocol with no server
+/// search (#514); the text around the match stays.
+fn loaded_find_hits(messages: &[ChatMessage], query: &str) -> Vec<ChatFindHit> {
+    let needle = query.to_lowercase();
+    messages
+        .iter()
+        .rev()
+        .filter(|message| message.body.to_lowercase().contains(&needle))
+        .take(thinwire_protocol::FOUND_MESSAGES_LIMIT)
+        .map(|message| ChatFindHit {
+            protocol: message.protocol,
+            conversation_id: message.conversation_id.clone(),
+            topic: message.topic,
+            message_id: message.id.clone(),
+            sender: message.sender.clone(),
+            outbound: message.outbound,
+            sent_at: message.sent_at,
+            text: FoundMessage::cut_text(&message.body, query),
+        })
+        .collect()
 }
 
 fn older_key(
@@ -1816,15 +1895,20 @@ impl Snapshot {
                 results,
             } => {
                 // An answer for an older text matches no open request.
-                let search = if self.pane.message_search.waits_for(protocol, request) {
-                    Some(&mut self.pane.message_search)
-                } else {
-                    self.split
-                        .as_mut()
-                        .map(|split| &mut split.other.message_search)
-                };
-                if let Some(search) = search {
-                    let _ = search.answer(protocol, request, results);
+                // The in-chat find has its own requests, in each pane.
+                if self.pane.message_search.waits_for(protocol, request) {
+                    let _ = self.pane.message_search.answer(protocol, request, results);
+                } else if self.pane.chat_search.waits_for(protocol, request) {
+                    let _ = self.pane.chat_search.answer(protocol, request, results);
+                } else if let Some(split) = self.split.as_mut() {
+                    if split.other.message_search.waits_for(protocol, request) {
+                        let _ = split
+                            .other
+                            .message_search
+                            .answer(protocol, request, results);
+                    } else if split.other.chat_search.waits_for(protocol, request) {
+                        let _ = split.other.chat_search.answer(protocol, request, results);
+                    }
                 }
             }
             AdapterEvent::Typing {
@@ -4281,26 +4365,34 @@ impl Snapshot {
     /// them: its adapter would answer with no message. The search starts
     /// when the account is linked. A previous Signal number has none.
     fn visible_search_accounts(&self, pane: &Pane) -> Vec<ProtocolId> {
-        let searches = |account: &ProtocolId| {
-            self.protocol_linked(*account)
-                && self
-                    .accounts
-                    .iter()
-                    .any(|row| row.caps.id == *account && row.caps.message_search)
-        };
         if pane.all {
-            return self.all_accounts().filter(searches).collect();
+            return self
+                .all_accounts()
+                .filter(|account| self.account_searches(*account))
+                .collect();
         }
         let account = pane.protocol;
         if pane.signal_retained.is_none()
             && self.account_surface_visible(account)
             && self.has_session(account)
-            && searches(&account)
+            && self.account_searches(account)
         {
             vec![account]
         } else {
             Vec::new()
         }
+    }
+
+    /// This account is linked now and its adapter searches message text
+    /// (`ProtocolCapabilities::message_search`, #514). An account that
+    /// connects again is not one of them: its adapter would answer with
+    /// no message.
+    fn account_searches(&self, account: ProtocolId) -> bool {
+        self.protocol_linked(account)
+            && self
+                .accounts
+                .iter()
+                .any(|row| row.caps.id == account && row.caps.message_search)
     }
 
     /// What the message search of `pane` looks for now. `None` for a text
@@ -4315,49 +4407,118 @@ impl Snapshot {
         (!accounts.is_empty()).then(|| SearchTarget {
             query: query.to_owned(),
             accounts,
+            conversation: None,
         })
     }
 
-    /// Make the message search of each pane follow its search field and
-    /// its accounts. A change drops the results and starts the wait before
-    /// the request. The core calls it after every dispatch and pump.
+    /// What the in-chat find of `pane` searches on the server (#535):
+    /// the open chat only, and only on an account that searches message
+    /// text. `None` searches the loaded messages instead
+    /// ([`Snapshot::chat_find`]).
+    fn chat_find_target(&self, pane: &Pane) -> Option<SearchTarget> {
+        let query = pane.chat_find.trim();
+        if query.chars().count() < SEARCH_MIN_CHARS {
+            return None;
+        }
+        let conversation = pane.conversation.clone()?;
+        let account = pane.protocol;
+        if pane.signal_retained.is_some()
+            || !self.account_surface_visible(account)
+            || !self.has_session(account)
+            || !self.account_searches(account)
+        {
+            return None;
+        }
+        Some(SearchTarget {
+            query: query.to_owned(),
+            accounts: vec![account],
+            conversation: Some(conversation),
+        })
+    }
+
+    /// The text of the in-chat find of this pane (#514, #535). The core
+    /// calls [`Snapshot::sync_message_search`] after the dispatch, which
+    /// retargets the chat search there.
+    pub fn set_chat_find(&mut self, text: String) {
+        self.pane.chat_find = text;
+        self.pane.chat_find_highlight = 0;
+    }
+
+    /// Open or close the find bar of this pane (#535). A close clears
+    /// the text, so no search of this pane runs with the bar closed.
+    pub fn set_chat_find_open(&mut self, open: bool) {
+        self.pane.find_open = open;
+        if !open {
+            self.pane.chat_find.clear();
+            self.pane.chat_find_highlight = 0;
+        }
+    }
+
+    /// The highlighted result of the find of this pane (#535).
+    pub fn set_chat_find_highlight(&mut self, highlight: usize) {
+        self.pane.chat_find_highlight = highlight;
+    }
+
+    /// Make the message search and the in-chat find of each pane follow
+    /// their texts and their accounts. A change drops the results and
+    /// starts the wait before the request. The core calls it after every
+    /// dispatch and pump.
     pub fn sync_message_search(&mut self, now: Instant) {
         let target = self.search_target(&self.pane);
+        let find = self.chat_find_target(&self.pane);
         self.pane.message_search.retarget(target, now);
-        let other = self
-            .split
-            .as_ref()
-            .map(|split| self.search_target(&split.other));
-        if let (Some(target), Some(split)) = (other, self.split.as_mut()) {
+        self.pane.chat_search.retarget(find, now);
+        let other = self.split.as_ref().map(|split| {
+            (
+                self.search_target(&split.other),
+                self.chat_find_target(&split.other),
+            )
+        });
+        if let (Some((target, find)), Some(split)) = (other, self.split.as_mut()) {
             split.other.message_search.retarget(target, now);
+            split.other.chat_search.retarget(find, now);
         }
     }
 
     /// Queue the `SearchMessages` commands of each pane whose wait ended at
     /// `now`: one for each account. `true` when a command was queued.
     pub fn send_due_searches(&mut self, now: Instant) -> bool {
+        // (other pane, in-chat find, target)
         let mut due = Vec::new();
         if let Some(target) = self.pane.message_search.take_due(now) {
-            due.push((false, target));
+            due.push((false, false, target));
         }
-        if let Some(split) = self.split.as_mut()
-            && let Some(target) = split.other.message_search.take_due(now)
-        {
-            due.push((true, target));
+        if let Some(target) = self.pane.chat_search.take_due(now) {
+            due.push((false, true, target));
+        }
+        if let Some(split) = self.split.as_mut() {
+            if let Some(target) = split.other.message_search.take_due(now) {
+                due.push((true, false, target));
+            }
+            if let Some(target) = split.other.chat_search.take_due(now) {
+                due.push((true, true, target));
+            }
         }
         let sent = !due.is_empty();
-        for (other, target) in due {
+        for (other, find, target) in due {
             for account in target.accounts {
                 self.search_requests += 1;
                 let request = self.search_requests;
                 let search = match self.split.as_mut() {
-                    Some(split) if other => &mut split.other.message_search,
+                    Some(split) if other => {
+                        if find {
+                            &mut split.other.chat_search
+                        } else {
+                            &mut split.other.message_search
+                        }
+                    }
+                    _ if find => &mut self.pane.chat_search,
                     _ => &mut self.pane.message_search,
                 };
                 search.asked(account, request);
                 self.push(AdapterCommand::SearchMessages {
                     protocol: account,
-                    conversation_id: None,
+                    conversation_id: target.conversation.clone(),
                     query: thinwire_protocol::SearchQuery::new(target.query.clone()),
                     request,
                 });
@@ -4368,16 +4529,23 @@ impl Snapshot {
 
     /// The earliest time at which a message search sends its request.
     pub(crate) fn next_search_deadline(&self) -> Option<Instant> {
-        let other = self
-            .split
-            .as_ref()
-            .and_then(|split| split.other.message_search.due());
-        self.pane
-            .message_search
-            .due()
+        let other = self.split.as_ref().map(|split| {
+            [
+                split.other.message_search.due(),
+                split.other.chat_search.due(),
+            ]
             .into_iter()
-            .chain(other)
+            .flatten()
             .min()
+        });
+        [
+            self.pane.message_search.due(),
+            self.pane.chat_search.due(),
+            other.flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// The "Messages" section of the chat list of this pane (#514). A found
@@ -4411,6 +4579,54 @@ impl Snapshot {
             MessageSearchView::Searching
         } else {
             MessageSearchView::Empty
+        }
+    }
+
+    /// The in-chat find of this pane (#514, #535). An account with
+    /// `message_search` finds the messages of the open chat on the
+    /// server, also older than the loaded pages; the other accounts
+    /// find their loaded messages here. A hit of another chat does not
+    /// show: the adapter answers for one chat, and a late answer of the
+    /// previous chat matches no open request.
+    #[must_use]
+    pub fn chat_find(&self) -> ChatFindView {
+        let query = self.pane.chat_find.trim();
+        if query.chars().count() < SEARCH_MIN_CHARS {
+            return ChatFindView::Off;
+        }
+        let Some(conversation) = self.pane.conversation.as_deref() else {
+            return ChatFindView::Off;
+        };
+        if self.chat_find_target(&self.pane).is_some() {
+            let search = &self.pane.chat_search;
+            let hits: Vec<ChatFindHit> = search
+                .results()
+                .iter()
+                .filter(|(protocol, message)| {
+                    *protocol == self.pane.protocol && message.conversation_id == conversation
+                })
+                .map(|(protocol, message)| ChatFindHit {
+                    protocol: *protocol,
+                    conversation_id: message.conversation_id.clone(),
+                    topic: message.topic,
+                    message_id: message.message_id.clone(),
+                    sender: message.sender.clone(),
+                    outbound: message.outbound,
+                    sent_at: message.sent_at,
+                    text: message.snippet(query),
+                })
+                .collect();
+            if !hits.is_empty() {
+                return ChatFindView::Found(hits);
+            }
+            if search.busy() || search.query().is_none() {
+                return ChatFindView::Searching;
+            }
+            return ChatFindView::Empty;
+        }
+        match loaded_find_hits(self.selected_messages(), query) {
+            hits if hits.is_empty() => ChatFindView::Empty,
+            hits => ChatFindView::Found(hits),
         }
     }
 
@@ -5050,16 +5266,20 @@ impl Snapshot {
         if !self.pane.all && !same_account {
             return;
         }
-        let listed = self.visible_search_accounts(&self.pane).contains(&protocol)
-            && self
-                .conversation(protocol, chat)
-                .is_some_and(|row| !row.placeholder);
-        if !listed {
-            return;
-        }
         let open = same_account
             && self.pane.conversation.as_deref() == Some(chat)
             && self.pane.topic == topic;
+        // A hit of the chat that is already open needs no account search:
+        // the in-chat find of a protocol with no server search finds its
+        // loaded messages here (#535).
+        let listed = open
+            || (self.visible_search_accounts(&self.pane).contains(&protocol)
+                && self
+                    .conversation(protocol, chat)
+                    .is_some_and(|row| !row.placeholder));
+        if !listed {
+            return;
+        }
         if !open {
             if !same_account {
                 self.enter_account(protocol);
@@ -7358,8 +7578,10 @@ impl Snapshot {
         self.chat_status.retain(|(owner, _), _| *owner != protocol);
         // A request to this session gets no answer: the search stops.
         self.pane.message_search.forget_account(protocol);
+        self.pane.chat_search.forget_account(protocol);
         if let Some(split) = self.split.as_mut() {
             split.other.message_search.forget_account(protocol);
+            split.other.chat_search.forget_account(protocol);
         }
         // A new session asks for the people of a chat again.
         self.chat_members.retain(|(owner, _), _| *owner != protocol);
@@ -14391,6 +14613,97 @@ mod tests {
         assert_eq!(shown_hits(&snapshot), Err("empty"));
         snapshot.apply(messages_found(second, vec![found(1, 8, 300, "tea")]));
         assert_eq!(shown_hits(&snapshot), Err("empty"), "one answer for each");
+    }
+
+    /// The in-chat find asks the server for the open chat only (#535):
+    /// the command names that chat, a hit of another chat does not show,
+    /// and a change of chat retargets the find.
+    #[test]
+    fn a_chat_find_asks_the_open_chat_only() {
+        use crate::message_search::SEARCH_DELAY;
+        let store = SecretStore::memory();
+        let mut snapshot = chat_with_recent_page(&store);
+        assert!(matches!(snapshot.chat_find(), ChatFindView::Off));
+        let start = Instant::now();
+        snapshot.set_chat_find("tea".into());
+        snapshot.sync_message_search(start);
+        assert!(
+            matches!(snapshot.chat_find(), ChatFindView::Searching),
+            "the wait shows as searching"
+        );
+        assert!(
+            !snapshot.send_due_searches(start + SEARCH_DELAY / 2),
+            "no request while the text can still change"
+        );
+        snapshot.send_due_searches(start + SEARCH_DELAY);
+        let asked: Vec<(Option<String>, String, u64)> = snapshot
+            .take_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                AdapterCommand::SearchMessages {
+                    conversation_id,
+                    query,
+                    request,
+                    ..
+                } => Some((conversation_id, query.as_str().to_owned(), request)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked.len(), 1, "one request: {asked:?}");
+        assert_eq!(asked[0].0.as_deref(), Some("telegram:1"), "the open chat");
+        assert_eq!(asked[0].1, "tea");
+        let request = asked[0].2;
+        snapshot.apply(messages_found(
+            request,
+            vec![
+                found(1, 7, 300, "Tea?"),
+                found(2, 9, 400, "tea in another chat"),
+            ],
+        ));
+        let ChatFindView::Found(hits) = snapshot.chat_find() else {
+            panic!("found");
+        };
+        assert_eq!(hits.len(), 1, "another chat does not show");
+        assert_eq!(hits[0].message_id, "telegram:1:7");
+        assert_eq!(hits[0].text, "Tea?");
+        // A new text resets the highlight, and a close clears the text.
+        snapshot.set_chat_find_highlight(1);
+        snapshot.set_chat_find("teas".into());
+        assert_eq!(snapshot.pane.chat_find_highlight, 0);
+        snapshot.set_chat_find_open(true);
+        snapshot.set_chat_find_open(false);
+        assert!(!snapshot.pane.find_open);
+        assert_eq!(snapshot.pane.chat_find, "");
+        snapshot.set_chat_find("tea".into());
+        // A change of chat retargets: the old answer shows nowhere.
+        snapshot.open_chat(ProtocolId::Telegram, "telegram:2".into());
+        snapshot.sync_message_search(Instant::now());
+        assert!(
+            matches!(snapshot.chat_find(), ChatFindView::Searching),
+            "the new chat searches again"
+        );
+        // A short text turns the find off.
+        snapshot.set_chat_find("t".into());
+        snapshot.sync_message_search(Instant::now());
+        assert!(matches!(snapshot.chat_find(), ChatFindView::Off));
+    }
+
+    /// Without a server search, the find searches the loaded messages:
+    /// upper and lower case equal, newest first (#514).
+    #[test]
+    fn loaded_find_hits_match_the_loaded_messages() {
+        let messages = vec![
+            outgoing(1, 1, "Tea at five?", Delivery::Sent),
+            outgoing(1, 2, "coffee first", Delivery::Sent),
+            outgoing(1, 3, "more TEA please", Delivery::Sent),
+        ];
+        let hits = loaded_find_hits(&messages, "tea");
+        let ids: Vec<&str> = hits.iter().map(|hit| hit.message_id.as_str()).collect();
+        assert_eq!(ids, ["telegram:1:3", "telegram:1:1"], "newest first");
+        assert!(hits[0].text.contains("TEA"));
+        assert!(loaded_find_hits(&messages, "zzz").is_empty());
+        let shown = format!("{:?}", hits[0]);
+        assert!(!shown.contains("TEA"), "no text in Debug: {shown}");
     }
 
     /// The search state is in the pane: the other pane of the split view

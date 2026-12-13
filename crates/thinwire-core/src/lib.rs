@@ -51,7 +51,8 @@ pub use message_search::SEARCH_MIN_CHARS;
 pub use secret_text::SecretText;
 pub use signal::{ChangeNotifier, ChangeSignal, change_channel};
 pub use state::{
-    AuthKey, ButtonNotice, ForwardPicker, MessageHit, MessageSearchView, Pane, SplitSide,
+    AuthKey, ButtonNotice, ChatFindHit, ChatFindView, ForwardPicker, MessageHit, MessageSearchView,
+    Pane, SplitSide,
 };
 pub use store_key::{
     CreateStoreKeyError, LoadStoreKey, SIGNAL_STORE_KEY_ACCOUNT, SessionKey, StoreKey,
