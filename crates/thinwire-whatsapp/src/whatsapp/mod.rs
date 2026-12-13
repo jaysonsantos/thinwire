@@ -1095,12 +1095,19 @@ impl ProtocolAdapter for WhatsAppAdapter {
                 query,
                 request,
             } => {
-                let jid = conversation_id
-                    .as_deref()
-                    .and_then(inbox::parse_conversation_id);
-                let results = self
-                    .session
-                    .with_inbox(|inbox| inbox.search(jid, query.as_str()));
+                // A chat id that does not parse answers with no hit. It
+                // must not widen to a search of every chat.
+                let results = match &conversation_id {
+                    None => self
+                        .session
+                        .with_inbox(|inbox| inbox.search(None, query.as_str())),
+                    Some(id) => match inbox::parse_conversation_id(id) {
+                        Some(jid) => self
+                            .session
+                            .with_inbox(|inbox| inbox.search(Some(jid), query.as_str())),
+                        None => Vec::new(),
+                    },
+                };
                 let _ = events.send(AdapterEvent::MessagesFound {
                     protocol: ProtocolId::WhatsApp,
                     request,
@@ -3395,8 +3402,14 @@ mod tests {
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].message_id, "a1");
         assert_eq!(one[0].conversation_id, format!("whatsapp:{CHAT}"));
-        let none = search(&mut adapter, Some("whatsapp:999@s.whatsapp.net".into()), 3);
-        assert_eq!(none.len(), 1, "the named chat has its hit");
+        let named = search(&mut adapter, Some("whatsapp:999@s.whatsapp.net".into()), 3);
+        assert_eq!(named.len(), 1, "the named chat has its hit");
+        // A chat id that does not parse answers with no hit. It must not
+        // widen to a search of every chat.
+        let bad = search(&mut adapter, Some("whatsapp:bad".into()), 4);
+        assert!(bad.is_empty(), "a bad chat id finds nothing");
+        let foreign = search(&mut adapter, Some("telegram:1".into()), 5);
+        assert!(foreign.is_empty(), "a foreign chat id finds nothing");
     }
     /// Codex r4101563631: a send that shows a revoked device (Unlinked) with
     /// no LoggedOut callback still stops the client and deletes the store.

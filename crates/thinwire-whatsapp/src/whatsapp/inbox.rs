@@ -1704,7 +1704,8 @@ impl Inbox {
     /// names and ids are those of the rows in a thread. The text is cut
     /// around the match. No log line has the query.
     pub(super) fn search(&self, jid: Option<&str>, query: &str) -> Vec<FoundMessage> {
-        let needle = query.trim().to_lowercase();
+        let text = query.trim();
+        let needle = text.to_lowercase();
         if needle.is_empty() {
             return Vec::new();
         }
@@ -1733,7 +1734,7 @@ impl Inbox {
                     sender: row.sender,
                     outbound: row.outbound,
                     sent_at: row.sent_at,
-                    text: FoundMessage::cut_text(source, query),
+                    text: FoundMessage::cut_text(source, text),
                 });
             }
         }
