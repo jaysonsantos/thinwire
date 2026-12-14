@@ -975,6 +975,7 @@ mod tests {
         let shown = format!("{answer:?}");
         assert!(!shown.contains("Ana") && !shown.contains(BODY), "{shown}");
     }
+
     /// The lines of wire version 9. A video crosses as a handle with its
     /// length and its size. A message with no video has no key for it, and
     /// a clip that is not a video message has no `note` key. The download

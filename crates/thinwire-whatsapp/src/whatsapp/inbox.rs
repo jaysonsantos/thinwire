@@ -2847,6 +2847,7 @@ pub(super) mod tests {
         assert_eq!(filed[0].message_id, "d9");
         assert_eq!(filed[0].text, "report-final.pdf");
     }
+
     /// The mentions stay in the disk cache. A row saved before mentions
     /// loads with none.
     #[test]

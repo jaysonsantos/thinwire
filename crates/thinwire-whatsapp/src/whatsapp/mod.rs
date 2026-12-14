@@ -3411,6 +3411,7 @@ mod tests {
         let foreign = search(&mut adapter, Some("telegram:1".into()), 5);
         assert!(foreign.is_empty(), "a foreign chat id finds nothing");
     }
+
     /// Codex r4101563631: a send that shows a revoked device (Unlinked) with
     /// no LoggedOut callback still stops the client and deletes the store.
     #[tokio::test]
