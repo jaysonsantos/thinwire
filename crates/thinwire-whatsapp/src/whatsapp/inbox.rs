@@ -1718,9 +1718,15 @@ impl Inbox {
             for message in record.messages.iter().rev() {
                 // The stored body holds a mention as its numeric JID. The
                 // row holds the name the user sees. Either text answers.
+                // A row costs work, so build it only for a hit, or for a
+                // miss that a mention could still resolve into a hit.
+                let stored = message.body.to_lowercase().contains(&needle);
+                if !stored && message.mentions.is_empty() && !message.body.contains('@') {
+                    continue;
+                }
                 let row = self.chat_message(message, Arrival::History);
                 let shown = row.body.to_lowercase().contains(&needle);
-                if !shown && !message.body.to_lowercase().contains(&needle) {
+                if !shown && !stored {
                     continue;
                 }
                 // The snippet comes from the text that matched. A document
