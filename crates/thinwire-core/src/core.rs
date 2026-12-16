@@ -20,6 +20,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::clock::Clock;
+use crate::control::{Replier, Reply};
 use crate::intent::{
     AuthField, DiscordIntent, Intent, SignalIntent, SlackIntent, TelegramIntent, WhatsAppIntent,
 };
@@ -712,6 +713,22 @@ impl Core {
         Some(drawn)
     }
 
+    /// Answer a send request of the control endpoint (ADR 0018). The answer
+    /// comes when the account takes or refuses the message, so `replier`
+    /// can stay open after this returns.
+    ///
+    /// Frontend thread only. See [`Core`] "Threads".
+    pub fn control_send(&mut self, account: &str, chat: &str, text: &str, replier: Replier) {
+        if !self.view().local_control() {
+            replier.send(Reply::off());
+        } else if !self.view().local_control_send() {
+            replier.send(Reply::send_off());
+        } else {
+            self.state.control_send(account, chat, text, replier);
+            self.flush();
+        }
+    }
+
     /// Apply the adapter events that arrived and run time-based checks.
     /// Returns true when the state changed: an event was applied, a send
     /// with no answer expired, a forum notice that waited for its topic
@@ -1122,6 +1139,7 @@ impl Core {
             Intent::SetUnreadBadge(on) => self.settings.set_unread_badge(on),
             Intent::SetLocalControl(on) => self.settings.set_local_control(on),
             Intent::SetLocalControlUi(on) => self.settings.set_local_control_ui(on),
+            Intent::SetLocalControlSend(on) => self.settings.set_local_control_send(on),
             Intent::SetPersonColors(on) => self.settings.set_person_colors(on),
             Intent::SetLinkPreviews(on) => self.settings.set_link_previews(on),
             Intent::SetMediaDownload(value) => {

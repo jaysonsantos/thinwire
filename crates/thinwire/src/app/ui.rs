@@ -543,13 +543,28 @@ fn local_control(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) 
     {
         out.push(Intent::SetLocalControlUi(window));
     }
+    // The third switch (ADR 0018): a program can then send messages.
+    let mut send = snapshot.local_control_send_switch();
+    if ui
+        .add_enabled(
+            snapshot.local_control(),
+            egui::Checkbox::new(&mut send, "Let the CLI and MCP send messages"),
+        )
+        .on_hover_text(LOCAL_CONTROL_SEND_HINT)
+        .changed()
+    {
+        out.push(Intent::SetLocalControlSend(send));
+    }
 }
 
 /// What the switch of [`local_control`] permits.
-const LOCAL_CONTROL_HINT: &str = "Programs that run as you on this computer can then read your chats and take a picture of this window, with the thinwire command line or its MCP server. They cannot send a message.";
+const LOCAL_CONTROL_HINT: &str = "Programs that run as you on this computer can then read your chats and take a picture of this window, with the thinwire command line or its MCP server. This switch does not let them send a message.";
 
 /// What the window switch of [`local_control`] permits.
 const LOCAL_CONTROL_UI_HINT: &str = "Programs that run as you on this computer can then click, type, and press keys in this window. They can open chats, mark them as read, and send messages as you.";
+
+/// What the send switch of [`local_control`] permits.
+const LOCAL_CONTROL_SEND_HINT: &str = "Programs that run as you on this computer can then send text messages as you to any chat, with no question in this window.";
 
 /// About Thinwire and Check for Updates. On Linux and Windows this is the
 /// only place for them. On macOS the menu bar has them too.

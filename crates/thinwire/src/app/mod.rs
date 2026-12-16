@@ -773,7 +773,7 @@ impl eframe::App for ThinwireApp {
             self.core.dispatch(Intent::SetNetworkCost(cost));
         }
         self.raise_for_show(ctx, frame);
-        control::serve(&self.core, ctx, self.close_gate != CloseGate::Open);
+        control::serve(&mut self.core, ctx, self.close_gate != CloseGate::Open);
         if theme_mode::follow_os_live(ctx, self.core.view().theme(), &mut self.last_os_theme) {
             ctx.request_repaint();
         }

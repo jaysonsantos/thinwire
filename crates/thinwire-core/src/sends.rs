@@ -28,12 +28,18 @@ pub(crate) enum Pending {
     },
     /// A failed message sent again.
     Retry { request: u64, message_id: String },
+    /// Text that a program sent through the control endpoint (ADR 0018).
+    /// It is not from the compose field, so its answer changes no compose
+    /// text and no draft.
+    Control { request: u64 },
 }
 
 impl Pending {
     pub(crate) const fn request(&self) -> u64 {
         match self {
-            Self::Send { request, .. } | Self::Retry { request, .. } => *request,
+            Self::Send { request, .. }
+            | Self::Retry { request, .. }
+            | Self::Control { request } => *request,
         }
     }
 }
@@ -120,6 +126,16 @@ impl SendTracker {
             topic,
             files,
         })
+    }
+
+    /// Start a send of the control endpoint.
+    pub(crate) fn begin_control(
+        &mut self,
+        protocol: ProtocolId,
+        chat: &str,
+        now: Instant,
+    ) -> Option<u64> {
+        self.begin(protocol, chat, now, |request| Pending::Control { request })
     }
 
     /// Start a retry. `None` while this chat already has a send or a retry.

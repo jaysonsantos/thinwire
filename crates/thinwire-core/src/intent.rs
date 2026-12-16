@@ -177,6 +177,9 @@ pub enum Intent {
     /// Settings switch: programs of this user can use the window: click,
     /// type, and press keys (ADR 0017).
     SetLocalControlUi(bool),
+    /// Settings switch: programs of this user can send messages with a
+    /// request of the control endpoint (ADR 0018).
+    SetLocalControlSend(bool),
     /// Settings: one bubble color for each other person of a chat (#581),
     /// or one color for all of them. Disk I/O runs off the caller thread.
     SetPersonColors(bool),

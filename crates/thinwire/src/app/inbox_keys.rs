@@ -201,6 +201,7 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
             Intent::SetUnreadBadge(on) => state.settings.set_unread_badge(on),
             Intent::SetLocalControl(on) => state.settings.set_local_control(on),
             Intent::SetLocalControlUi(on) => state.settings.set_local_control_ui(on),
+            Intent::SetLocalControlSend(on) => state.settings.set_local_control_send(on),
             Intent::SetPersonColors(on) => state.settings.set_person_colors(on),
             Intent::SetLinkPreviews(on) => state.settings.set_link_previews(on),
             Intent::SetMediaDownload(value) => state.settings.set_media_download(value),

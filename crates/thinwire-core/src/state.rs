@@ -15,6 +15,7 @@ use thinwire_protocol::{
     ordered_topics, telegram_api_available, topic_mute_id, with_outbox_read,
 };
 
+use crate::control::{ErrorCode, Replier, Reply};
 use crate::message_search::{MessageSearch, SEARCH_MIN_CHARS, SearchTarget};
 use crate::mutes::{ChatMute, ChatMutes};
 use crate::paging::{Paging, StorePage};
@@ -887,6 +888,9 @@ pub struct Snapshot {
     /// until the adapter accepts it; only the request's own `SendAccepted` /
     /// `SendRejected` ends an entry (PR #40 review, shell plan items 4, 10).
     sends: SendTracker,
+    /// The control requests that wait for the answer to their send, by
+    /// request id, with the account of each (ADR 0018).
+    control_replies: HashMap<u64, (ProtocolId, Replier)>,
     /// The pairing that runs now, for each helper account (WhatsApp or
     /// Signal). A QR or pair code of any other pairing is dropped (shell
     /// plan 12).
@@ -1387,6 +1391,7 @@ impl Snapshot {
             open_url: None,
             stopped: HashSet::new(),
             sends: SendTracker::default(),
+            control_replies: HashMap::new(),
             #[cfg(any(feature = "whatsapp-web", feature = "signal-local"))]
             pairings: crate::pairing::Pairings::default(),
             data_reset: None,
@@ -4226,6 +4231,85 @@ impl Snapshot {
         }
     }
 
+    /// Send `text` to one chat for the control endpoint (ADR 0018). The pane,
+    /// the drafts, the typing state, and the read state stay. `replier` gets
+    /// [`Reply::Done`] when the account takes the message, or why it did not.
+    /// The caller checks the switches.
+    pub(crate) fn control_send(&mut self, account: &str, chat: &str, text: &str, replier: Replier) {
+        match self.begin_control_send(account, chat, text) {
+            Ok((protocol, request)) => {
+                self.control_replies.insert(request, (protocol, replier));
+            }
+            Err(reply) => replier.send(reply),
+        }
+    }
+
+    fn begin_control_send(
+        &mut self,
+        account: &str,
+        chat: &str,
+        text: &str,
+    ) -> Result<(ProtocolId, u64), Reply> {
+        let not_sent = |why: &str| Reply::error(ErrorCode::NotSent, why);
+        let body = text.trim();
+        if body.is_empty() {
+            return Err(not_sent("The message has no text."));
+        }
+        let protocol = ProtocolId::from_key(account).ok_or_else(|| {
+            Reply::error(
+                ErrorCode::NotFound,
+                "No such account. The status command lists the accounts.",
+            )
+        })?;
+        let row = self
+            .control_chats()
+            .into_iter()
+            .find(|row| row.protocol == protocol && row.id == chat)
+            .ok_or_else(|| {
+                Reply::error(
+                    ErrorCode::NotFound,
+                    "No such chat. The chats command lists the chats.",
+                )
+            })?;
+        if row.has_topics {
+            return Err(Reply::error(
+                ErrorCode::Unsupported,
+                "This chat has topics. This version sends to no topic.",
+            ));
+        }
+        if !row.writable {
+            return Err(not_sent("This chat is read-only."));
+        }
+        let sends_text = self
+            .accounts
+            .iter()
+            .any(|row| row.caps.id == protocol && row.linked() && row.caps.sends_text);
+        if !sends_text {
+            return Err(not_sent("This account cannot send now."));
+        }
+        let request = self
+            .sends
+            .begin_control(protocol, chat, Instant::now())
+            .ok_or_else(|| {
+                not_sent("A message to this chat is still on its way. Try again after it ends.")
+            })?;
+        self.push(AdapterCommand::SendText {
+            protocol,
+            conversation_id: chat.to_owned(),
+            body: body.to_owned(),
+            request,
+            reply_to: None,
+        });
+        Ok((protocol, request))
+    }
+
+    /// Answer the control request of `request`, if one waits.
+    fn answer_control_send(&mut self, request: u64, reply: Reply) {
+        if let Some((_, replier)) = self.control_replies.remove(&request) {
+            replier.send(reply);
+        }
+    }
+
     /// Close the answer of a bot.
     pub fn close_button_notice(&mut self) {
         self.button_notice = None;
@@ -5645,6 +5729,10 @@ impl Snapshot {
                 self.drop_rejected_body(protocol, chat);
                 self.hold_telegram_send_line(protocol, chat, request, true);
             }
+            Some(Pending::Control { .. }) => {
+                self.hold_telegram_send_line(protocol, chat, request, false);
+                self.answer_control_send(request, Reply::Done);
+            }
             None => self.note_late_accept(protocol, chat, request),
         }
     }
@@ -5671,6 +5759,8 @@ impl Snapshot {
                 // A new retry of the same row must not fail it again.
                 self.sends.drop_retry_of(protocol, chat, &message_id);
             }
+            // Its request already got "no answer yet".
+            Pending::Control { .. } => {}
         }
         // Only this send's part of the timeout error goes.
         let shown = self.error.is_some() && self.error == self.timeout_error;
@@ -5855,10 +5945,20 @@ impl Snapshot {
         let before = self.telegram_send_unconfirmed.len();
         self.end_telegram_send(ProtocolId::Telegram, TelegramSendEnd::Expired(now));
         let telegram_ended = self.telegram_send_unconfirmed.len() != before;
-        let expired = self.sends.expire(now);
+        let mut expired = self.sends.expire(now);
+        let any = !expired.is_empty();
+        // The window shows no error for the send of a program: the program
+        // gets the answer.
+        expired.retain(|(_, _, pending)| {
+            let Pending::Control { request } = pending else {
+                return true;
+            };
+            self.answer_control_send(*request, Reply::send_unknown());
+            false
+        });
         if expired.is_empty() {
             self.prune_unbound_telegram_messages();
-            return telegram_ended;
+            return telegram_ended || any;
         }
         if self.error != self.timeout_error {
             self.timed_out.clear();
@@ -5874,6 +5974,7 @@ impl Snapshot {
                         .unwrap_or(None);
                     (true, topic)
                 }
+                Pending::Control { .. } => continue,
             };
             self.timed_out.push(TimedOut {
                 protocol,
@@ -5934,6 +6035,9 @@ impl Snapshot {
                 let next = self.resend_hint(protocol, chat, topic, true);
                 self.set_error("Message not sent.", &why, &next);
             }
+            Some(Pending::Control { request }) => {
+                self.answer_control_send(request, Reply::error(ErrorCode::NotSent, why));
+            }
             None => {}
         }
         self.prune_unbound_telegram_messages();
@@ -5983,6 +6087,7 @@ impl Snapshot {
                             .unwrap_or(None);
                         (topic, self.message_body(protocol, &chat, &message_id)?)
                     }
+                    Pending::Control { .. } => return None,
                 };
                 let current = self.current_text(protocol, &chat, topic);
                 (!text.is_empty() && (current.is_empty() || current == text))
@@ -7630,6 +7735,15 @@ impl Snapshot {
         });
         self.notices.remove(&protocol);
         self.sends.drop_protocol(protocol);
+        let ended: Vec<u64> = self
+            .control_replies
+            .iter()
+            .filter(|(_, (owner, _))| *owner == protocol)
+            .map(|(request, _)| *request)
+            .collect();
+        for request in ended {
+            self.answer_control_send(request, Reply::send_unknown());
+        }
         // Its timed-out sends leave the timeout error too (#90).
         let shown = self.error.is_some() && self.error == self.timeout_error;
         self.timed_out.retain(|entry| entry.protocol != protocol);
@@ -11687,6 +11801,149 @@ mod tests {
                 .map(thinwire_protocol::ImageBytes::as_slice),
             Some([1, 2, 3].as_slice())
         );
+    }
+
+    /// ADR 0018: a send of the control endpoint goes to its chat, and the
+    /// window stays as it is.
+    #[test]
+    fn a_control_send_leaves_the_window_and_the_draft_alone() {
+        use crate::control::Replier;
+
+        let mut snapshot = telegram_chat_with_rows(&[(1, false)]);
+        snapshot.apply(AdapterEvent::ConversationUpsert {
+            conversation: test_support::telegram_chat(2, "Bea", 2),
+        });
+        // The draft of the open chat has the same text as the send.
+        snapshot.pane.compose = "hi".into();
+        snapshot.take_commands();
+
+        let (replier, reply) = Replier::channel();
+        snapshot.control_send("telegram", "telegram:1", " hi ", replier);
+        let commands = snapshot.take_commands();
+        let [
+            AdapterCommand::SendText {
+                conversation_id,
+                body,
+                request,
+                reply_to: None,
+                ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("one send: {commands:?}");
+        };
+        assert_eq!(
+            (conversation_id.as_str(), body.as_str()),
+            ("telegram:1", "hi")
+        );
+        let request = *request;
+        assert!(reply.try_recv().is_err(), "no answer before the account");
+
+        let (replier, busy) = Replier::channel();
+        snapshot.control_send("telegram", "telegram:1", "again", replier);
+        assert!(matches!(
+            busy.try_recv(),
+            Ok(Reply::Error {
+                code: ErrorCode::NotSent,
+                ..
+            })
+        ));
+
+        snapshot.apply(AdapterEvent::SendAccepted {
+            protocol: ProtocolId::Telegram,
+            conversation_id: "telegram:1".into(),
+            request,
+        });
+        assert_eq!(reply.try_recv(), Ok(Reply::Done));
+        assert_eq!(snapshot.pane.compose, "hi");
+
+        // A chat that is not open: the pane does not move.
+        let (replier, _reply) = Replier::channel();
+        snapshot.control_send("telegram", "telegram:2", "hello", replier);
+        assert_eq!(snapshot.pane.conversation.as_deref(), Some("telegram:1"));
+    }
+
+    #[test]
+    fn a_control_send_answers_a_refusal_a_timeout_and_a_session_end() {
+        use crate::control::Replier;
+
+        let mut snapshot = telegram_chat_with_rows(&[]);
+        let send = |snapshot: &mut Snapshot| {
+            let (replier, reply) = Replier::channel();
+            snapshot.control_send("telegram", "telegram:1", "hi", replier);
+            let request = send_request(snapshot);
+            (request, reply)
+        };
+
+        let (request, reply) = send(&mut snapshot);
+        snapshot.apply(AdapterEvent::SendRejected {
+            protocol: ProtocolId::Telegram,
+            conversation_id: "telegram:1".into(),
+            request,
+        });
+        assert!(matches!(
+            reply.try_recv(),
+            Ok(Reply::Error {
+                code: ErrorCode::NotSent,
+                ..
+            })
+        ));
+        assert!(snapshot.error.is_none(), "the program gets the error");
+        assert!(snapshot.rejected_bodies.is_empty());
+
+        // An error of the window stays when the send of a program expires.
+        snapshot.set_error("Other.", "Why.", "Next.");
+        let shown = snapshot.error.clone();
+        let (_, reply) = send(&mut snapshot);
+        snapshot.age_sends_for_test(crate::sends::SEND_TIMEOUT);
+        assert!(snapshot.expire_sends());
+        assert_eq!(reply.try_recv(), Ok(Reply::send_unknown()));
+        assert_eq!(snapshot.error, shown);
+
+        let (_, reply) = send(&mut snapshot);
+        snapshot.apply(AdapterEvent::Account {
+            protocol: ProtocolId::Telegram,
+            state: AccountState::Unlinked,
+        });
+        assert_eq!(reply.try_recv(), Ok(Reply::send_unknown()));
+    }
+
+    fn send_request(snapshot: &mut Snapshot) -> u64 {
+        snapshot
+            .take_commands()
+            .into_iter()
+            .find_map(|command| match command {
+                AdapterCommand::SendText { request, .. } => Some(request),
+                _ => None,
+            })
+            .expect("a SendText")
+    }
+
+    #[test]
+    fn a_control_send_refuses_what_the_window_refuses() {
+        use crate::control::Replier;
+
+        let mut snapshot = telegram_chat_with_rows(&[]);
+        let mut read_only = test_support::telegram_chat(3, "News", 3);
+        read_only.writable = false;
+        snapshot.apply(AdapterEvent::ConversationUpsert {
+            conversation: read_only,
+        });
+        snapshot.take_commands();
+        for (account, chat, text, code) in [
+            ("nope", "telegram:1", "hi", ErrorCode::NotFound),
+            ("telegram", "telegram:9", "hi", ErrorCode::NotFound),
+            ("telegram", "telegram:3", "hi", ErrorCode::NotSent),
+            ("telegram", "telegram:1", "  ", ErrorCode::NotSent),
+        ] {
+            let (replier, reply) = Replier::channel();
+            snapshot.control_send(account, chat, text, replier);
+            assert!(
+                matches!(reply.try_recv(), Ok(Reply::Error { code: got, .. }) if got == code),
+                "{account} {chat}"
+            );
+        }
+        assert!(snapshot.take_commands().is_empty());
     }
 
     fn telegram_chat_with_rows(rows: &[(i64, bool)]) -> Snapshot {
@@ -20761,17 +21018,6 @@ mod tests {
         );
         finish_telegram_send(&mut snapshot, 7, 1, "from telegram");
         assert_eq!(snapshot.status_line(), "Message sent.");
-    }
-
-    fn send_request(snapshot: &mut Snapshot) -> u64 {
-        snapshot
-            .take_commands()
-            .into_iter()
-            .find_map(|command| match command {
-                AdapterCommand::SendText { request, .. } => Some(request),
-                _ => None,
-            })
-            .expect("send")
     }
 
     #[test]

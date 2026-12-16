@@ -118,6 +118,9 @@ pub struct Settings {
     /// press keys (ADR 0017). Default off. It acts only with
     /// `local_control` on.
     local_control_ui: bool,
+    /// Programs of this user can send messages with the `send` request
+    /// (ADR 0018). Default off. It acts only with `local_control` on.
+    local_control_send: bool,
     /// Each other person of a chat has a bubble color (#581). Default off:
     /// one color for the user and one for the other people.
     person_colors: bool,
@@ -185,6 +188,7 @@ const LINK_PREVIEWS_KEY: &str = "link_previews";
 const UNREAD_BADGE_KEY: &str = "unread_badge";
 const LOCAL_CONTROL_KEY: &str = "local_control";
 const LOCAL_CONTROL_UI_KEY: &str = "local_control_ui";
+const LOCAL_CONTROL_SEND_KEY: &str = "local_control_send";
 
 /// Settings key of the bubble color for each person.
 const PERSON_COLORS_KEY: &str = "person_colors";
@@ -238,6 +242,7 @@ impl Settings {
             unread_badge: read_bool(&path, UNREAD_BADGE_KEY).unwrap_or(true),
             local_control: read_bool(&path, LOCAL_CONTROL_KEY).unwrap_or(false),
             local_control_ui: read_bool(&path, LOCAL_CONTROL_UI_KEY).unwrap_or(false),
+            local_control_send: read_bool(&path, LOCAL_CONTROL_SEND_KEY).unwrap_or(false),
             person_colors: read_bool(&path, PERSON_COLORS_KEY).unwrap_or(false),
             media_download: read_word(&path, MEDIA_DOWNLOAD_KEY)
                 .and_then(|word| crate::MediaDownload::parse(&word))
@@ -274,6 +279,7 @@ impl Settings {
             unread_badge: true,
             local_control: false,
             local_control_ui: false,
+            local_control_send: false,
             person_colors: false,
             media_download: crate::MediaDownload::default(),
             path: PathBuf::new(),
@@ -515,6 +521,21 @@ impl Settings {
         }
     }
 
+    /// Programs of this user can send messages (ADR 0018). This is the
+    /// stored switch: it acts only with [`Self::local_control`] on.
+    #[must_use]
+    pub const fn local_control_send(&self) -> bool {
+        self.local_control_send
+    }
+
+    /// Turn sends of programs on or off. Disk persist is queued.
+    pub fn set_local_control_send(&mut self, on: bool) {
+        if self.local_control_send != on {
+            self.local_control_send = on;
+            self.persist_pending = true;
+        }
+    }
+
     /// Each other person of a chat has a bubble color.
     #[must_use]
     pub const fn person_colors(&self) -> bool {
@@ -659,6 +680,9 @@ impl Settings {
         }
         if self.local_control_ui {
             text.push_str(&format!("{LOCAL_CONTROL_UI_KEY} = true\n"));
+        }
+        if self.local_control_send {
+            text.push_str(&format!("{LOCAL_CONTROL_SEND_KEY} = true\n"));
         }
         if self.person_colors {
             text.push_str(&format!("{PERSON_COLORS_KEY} = true\n"));
@@ -1187,6 +1211,24 @@ mod tests {
         let text = fs::read_to_string(&path).expect("read");
         assert!(
             !text.contains(LOCAL_CONTROL_UI_KEY),
+            "the default writes no key"
+        );
+    }
+
+    #[test]
+    fn send_control_persists_and_defaults_off() {
+        let path = temp_settings_path();
+        let mut settings = Settings::load_from(path.clone());
+        assert!(!settings.local_control_send());
+        assert!(!Settings::in_memory().local_control_send());
+        settings.set_local_control_send(true);
+        settings.persist_now().expect("save");
+        assert!(Settings::load_from(path.clone()).local_control_send());
+        settings.set_local_control_send(false);
+        settings.persist_now().expect("save");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(
+            !text.contains(LOCAL_CONTROL_SEND_KEY),
             "the default writes no key"
         );
     }

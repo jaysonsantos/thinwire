@@ -321,15 +321,17 @@ thinwire screenshot window.png                # a PNG of the window
 thinwire ui tree                              # the widgets of the window (needs the second switch)
 thinwire ui type "hello" --into Message       # type into the compose field
 thinwire ui key Enter                         # press a key
+thinwire send "see you" --account telegram --chat <id>   # (needs the send switch)
 thinwire mcp                                  # an MCP server on stdin and stdout
 ```
 
-- The commands other than `thinwire ui` read. They send no message, open no chat, and mark no chat as read.
+- `thinwire send` sends a text message to one chat (ADR `0018-send-request`). It needs its own switch: Settings > Local control > "Let the CLI and MCP send messages". It is off by default. With it on, each program that runs as you can send messages as you, with no question in the window. It opens no chat and marks no chat as read. A chat with topics does not work yet.
+- The commands other than `thinwire ui` and `thinwire send` read. They send no message, open no chat, and mark no chat as read.
 - The `thinwire ui` commands use the window as you do (ADR `0017-window-control`): `tree`, `click`, `type`, `key`, and `scroll`. They need a second switch: Settings > Local control > "Let the CLI and MCP use the window". It is off by default. With it on, each program that runs as you can open chats, mark them as read, and send messages as you.
 - `thinwire messages` shows the messages that the app has loaded. For a chat that is not loaded, open the chat in the window first.
 - `thinwire screenshot` gives a tool a picture of the window with no accessibility permission of the OS. The picture has everything in the window, also a pairing QR code. The window must be on the screen: a minimized window can give no picture, and the command then says so.
 - With the switch on, each program that runs as you on this computer can read your chats through these commands. The endpoint is a local socket of your user. It has no network port.
-- An MCP client starts the server with the command `thinwire` and the argument `mcp`. The tools are `thinwire_status`, `thinwire_chats`, `thinwire_messages`, `thinwire_screenshot`, and the window tools `thinwire_ui_tree`, `thinwire_ui_click`, `thinwire_ui_type`, `thinwire_ui_key`, and `thinwire_ui_scroll`.
+- An MCP client starts the server with the command `thinwire` and the argument `mcp`. The tools are `thinwire_status`, `thinwire_chats`, `thinwire_messages`, `thinwire_screenshot`, and the window tools `thinwire_ui_tree`, `thinwire_ui_click`, `thinwire_ui_type`, `thinwire_ui_key`, and `thinwire_ui_scroll`. The send tool is `thinwire_send`.
 
 ## Design rules
 
