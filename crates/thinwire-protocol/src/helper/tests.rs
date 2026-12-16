@@ -123,6 +123,8 @@ struct Lab {
     mode: Mutex<Mode>,
     /// The fake adapter keeps a send open: no answer.
     hold_sends: AtomicBool,
+    /// The fake adapter keeps a search open: no answer.
+    hold_searches: AtomicBool,
     /// The fake process ends when a cancel comes, with no answer.
     die_on_cancel: AtomicBool,
     /// A pairing start fails: the fake adapter reports `Unlinked`.
@@ -151,6 +153,7 @@ impl Lab {
             installed: AtomicBool::new(true),
             mode: Mutex::new(mode),
             hold_sends: AtomicBool::new(false),
+            hold_searches: AtomicBool::new(false),
             die_on_cancel: AtomicBool::new(false),
             fail_pairing: AtomicBool::new(false),
             end_account: AtomicBool::new(false),
@@ -492,6 +495,15 @@ impl ProtocolAdapter for GatedFake {
                 request,
                 ..
             } => emit_send_rejected(events, PROTOCOL, conversation_id, request),
+            AdapterCommand::SearchMessages { request, .. } => {
+                if !self.lab.hold_searches.load(Ordering::SeqCst) {
+                    let _ = events.send(AdapterEvent::MessagesFound {
+                        protocol: PROTOCOL,
+                        request,
+                        results: Vec::new(),
+                    });
+                }
+            }
             AdapterCommand::LoadOlderMessages {
                 conversation_id,
                 before_message_id,
@@ -1044,6 +1056,34 @@ async fn open_sends_are_rejected_when_the_helper_dies() {
     }
 }
 
+/// A search that the helper never answers gets an empty answer when the
+/// helper dies: the core must not wait for a helper that no longer runs.
+#[tokio::test]
+async fn open_searches_get_an_empty_answer_when_the_helper_dies() {
+    let mut probe = Probe::start(Mode::Serve);
+    probe.lab.hold_searches.store(true, Ordering::SeqCst);
+    probe.pair(1);
+    probe.until_account(AccountState::Linked).await;
+    probe.send(AdapterCommand::SearchMessages {
+        protocol: PROTOCOL,
+        conversation_id: None,
+        query: crate::SearchQuery::new("needle"),
+        request: 51,
+    });
+    probe.settle().await;
+    probe.lab.crash.notify_one();
+    probe.until_helper(HelperState::Restarting).await;
+    probe.settle().await;
+    assert!(
+        probe.saw(|event| *event
+            == AdapterEvent::MessagesFound {
+                protocol: PROTOCOL,
+                request: 51,
+                results: Vec::new(),
+            }),
+        "the open search has an empty answer"
+    );
+}
 /// ADR 0013 decision 4: after the last failed start the supervisor stops.
 /// The row gets `Stopped`, the account unlinks, and no helper starts until
 /// the user clicks Restart. Restart starts the helper. The pairing did not

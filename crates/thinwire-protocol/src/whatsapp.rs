@@ -68,7 +68,8 @@ const HELPER_CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     // The helper has no typing yet (#524).
     typing: false,
     mentions: false,
-    message_search: false,
+    // The helper searches its cache (#536).
+    message_search: true,
     mark_read: true,
 };
 

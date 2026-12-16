@@ -6,9 +6,9 @@
 
 use thinwire_ipc::{
     SecretText, WireAccountState, WireArrival, WireAudio, WireCommand, WireConversation,
-    WireDelivery, WireDocument, WireEvent, WireFile, WireHistoryCursor, WireHistorySkip,
-    WireLinkPreview, WireMediaKind, WireMention, WireMessage, WirePhoto, WireProtocol, WireQuote,
-    WireStatus, WireStoreAccess, WireVideo,
+    WireDelivery, WireDocument, WireEvent, WireFile, WireFoundMessage, WireHistoryCursor,
+    WireHistorySkip, WireLinkPreview, WireMediaKind, WireMention, WireMessage, WirePhoto,
+    WireProtocol, WireQuote, WireStatus, WireStoreAccess, WireVideo,
 };
 
 use crate::media::{
@@ -143,6 +143,16 @@ pub(crate) fn command_to_wire(
         } => WireCommand::MarkRead {
             conversation_id: conversation_id.clone(),
         },
+        AdapterCommand::SearchMessages {
+            conversation_id,
+            query,
+            request,
+            ..
+        } => WireCommand::SearchMessages {
+            conversation_id: conversation_id.clone(),
+            query: query.as_str().to_owned(),
+            request: *request,
+        },
         AdapterCommand::SetAutoDownload { on, .. } => WireCommand::SetAutoDownload { on: *on },
         AdapterCommand::WhatsAppAcknowledgeRisk | AdapterCommand::SignalAcknowledgeNotice => {
             WireCommand::AcknowledgeGate
@@ -188,9 +198,7 @@ pub(crate) fn command_to_wire(
         // A helper sends no typing state yet (#524, #525).
         | AdapterCommand::SetTyping { .. }
         | AdapterCommand::LoadMembers { .. }
-        // A helper searches no message text yet (#514).
-        | AdapterCommand::PressButton { .. }
-        | AdapterCommand::SearchMessages { .. } => return None,
+        | AdapterCommand::PressButton { .. } => return None,
     })
 }
 
@@ -292,6 +300,16 @@ pub(crate) fn command_from_wire(
         WireCommand::MarkRead { conversation_id } => AdapterCommand::MarkRead {
             protocol,
             conversation_id,
+        },
+        WireCommand::SearchMessages {
+            conversation_id,
+            query,
+            request,
+        } => AdapterCommand::SearchMessages {
+            protocol,
+            conversation_id,
+            query: crate::SearchQuery::new(query),
+            request,
         },
         WireCommand::SetAutoDownload { on } => AdapterCommand::SetAutoDownload { protocol, on },
         WireCommand::AcknowledgeGate => match protocol {
@@ -504,6 +522,14 @@ pub(crate) fn event_to_wire(protocol: ProtocolId, event: AdapterEvent) -> Option
             conversation_id,
             message_id,
             reactions: reactions_to_wire(&reactions),
+        },
+        AdapterEvent::MessagesFound {
+            protocol: seen,
+            request,
+            results,
+        } if own(seen) => WireEvent::MessagesFound {
+            request,
+            results: results.iter().map(found_to_wire).collect(),
         },
         AdapterEvent::ChatListLoaded { protocol: seen } if own(seen) => WireEvent::ChatListLoaded,
         AdapterEvent::HistoryLoaded {
@@ -747,9 +773,38 @@ pub(crate) fn event_from_wire(protocol: ProtocolId, event: WireEvent) -> Option<
             message_id,
             reactions: reactions_from_wire(reactions),
         },
+        WireEvent::MessagesFound { request, results } => AdapterEvent::MessagesFound {
+            protocol,
+            request,
+            results: results.into_iter().map(found_from_wire).collect(),
+        },
     })
 }
 
+/// The wire copy of one found message (#536). Text already cut around
+/// the match crosses as it is: the core cuts again for its snippet.
+fn found_to_wire(found: &crate::FoundMessage) -> WireFoundMessage {
+    WireFoundMessage {
+        conversation_id: found.conversation_id.clone(),
+        message_id: found.message_id.clone(),
+        sender: found.sender.clone(),
+        outbound: found.outbound,
+        sent_at: found.sent_at,
+        text: found.text.clone(),
+    }
+}
+
+fn found_from_wire(found: WireFoundMessage) -> crate::FoundMessage {
+    crate::FoundMessage {
+        conversation_id: found.conversation_id,
+        message_id: found.message_id,
+        topic: None,
+        sender: found.sender,
+        outbound: found.outbound,
+        sent_at: found.sent_at,
+        text: found.text,
+    }
+}
 fn reactions_to_wire(reactions: &[crate::Reaction]) -> Vec<thinwire_ipc::WireReaction> {
     reactions
         .iter()
@@ -1738,6 +1793,19 @@ mod tests {
                 protocol,
                 text: "note".into(),
             },
+            AdapterEvent::MessagesFound {
+                protocol,
+                request: 11,
+                results: vec![crate::FoundMessage {
+                    conversation_id: CHAT.into(),
+                    message_id: "m1".into(),
+                    topic: None,
+                    sender: "Ana".into(),
+                    outbound: false,
+                    sent_at: 1_790_000_000,
+                    text: "needle here".into(),
+                }],
+            },
             AdapterEvent::ChatListLoaded { protocol },
             AdapterEvent::HistoryLoaded {
                 protocol,
@@ -1874,6 +1942,18 @@ mod tests {
             AdapterCommand::MarkRead {
                 protocol,
                 conversation_id: CHAT.into(),
+            },
+            AdapterCommand::SearchMessages {
+                protocol,
+                conversation_id: Some(CHAT.into()),
+                query: crate::SearchQuery::new("needle"),
+                request: 11,
+            },
+            AdapterCommand::SearchMessages {
+                protocol,
+                conversation_id: None,
+                query: crate::SearchQuery::new("needle"),
+                request: 12,
             },
             AdapterCommand::SetAutoDownload { protocol, on: true },
             AdapterCommand::WhatsAppAcknowledgeRisk,

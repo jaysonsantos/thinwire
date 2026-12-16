@@ -52,7 +52,7 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: thinwire_protocol::MessageActions::NONE,
     typing: false,
     mentions: false,
-    message_search: false,
+    message_search: true,
     mark_read: true,
 };
 
@@ -1084,6 +1084,35 @@ impl ProtocolAdapter for WhatsAppAdapter {
                 {
                     let _ = events.send(upsert);
                 }
+                Ok(())
+            }
+            // The cache search (#536): WhatsApp has no server search. The
+            // adapter always answers, with no hit while no inbox exists.
+            // No log line has the query.
+            AdapterCommand::SearchMessages {
+                protocol: ProtocolId::WhatsApp,
+                conversation_id,
+                query,
+                request,
+            } => {
+                // A chat id that does not parse answers with no hit. It
+                // must not widen to a search of every chat.
+                let results = match &conversation_id {
+                    None => self
+                        .session
+                        .with_inbox(|inbox| inbox.search(None, query.as_str())),
+                    Some(id) => match inbox::parse_conversation_id(id) {
+                        Some(jid) => self
+                            .session
+                            .with_inbox(|inbox| inbox.search(Some(jid), query.as_str())),
+                        None => Vec::new(),
+                    },
+                };
+                let _ = events.send(AdapterEvent::MessagesFound {
+                    protocol: ProtocolId::WhatsApp,
+                    request,
+                    results,
+                });
                 Ok(())
             }
             AdapterCommand::Disconnect {
@@ -3324,6 +3353,63 @@ mod tests {
             )
             .expect("handled");
         assert!(drain(&mut rx).is_empty());
+    }
+
+    /// The search answers from the cache (#536): one chat only when the
+    /// command names it, every chat otherwise, and an empty answer while
+    /// the cache has no hit.
+    #[test]
+    fn a_search_answers_from_the_cache() {
+        let (mut adapter, mut rx, tx) = connected(Arc::new(FakeSender::default()));
+        adapter.session.apply(
+            LinkEvent::Messages(vec![
+                message(CHAT, "a1", "Tea at five?", 50),
+                message("999@s.whatsapp.net", "b1", "more tea", 60),
+            ]),
+            1,
+            &tx,
+        );
+        drain(&mut rx);
+        let mut search =
+            |adapter: &mut WhatsAppAdapter, conversation_id: Option<String>, request: u64| {
+                adapter
+                    .handle(
+                        AdapterCommand::SearchMessages {
+                            protocol: ProtocolId::WhatsApp,
+                            conversation_id,
+                            query: thinwire_protocol::SearchQuery::new("tea"),
+                            request,
+                        },
+                        &tx,
+                    )
+                    .expect("handled");
+                drain(&mut rx)
+                    .into_iter()
+                    .find_map(|event| match event {
+                        AdapterEvent::MessagesFound {
+                            request: seen,
+                            results,
+                            ..
+                        } if seen == request => Some(results),
+                        _ => None,
+                    })
+                    .expect("an answer")
+            };
+        let all = search(&mut adapter, None, 1);
+        let ids: Vec<&str> = all.iter().map(|hit| hit.message_id.as_str()).collect();
+        assert_eq!(ids, ["b1", "a1"], "every chat, newest first");
+        let one = search(&mut adapter, Some(format!("whatsapp:{CHAT}")), 2);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].message_id, "a1");
+        assert_eq!(one[0].conversation_id, format!("whatsapp:{CHAT}"));
+        let named = search(&mut adapter, Some("whatsapp:999@s.whatsapp.net".into()), 3);
+        assert_eq!(named.len(), 1, "the named chat has its hit");
+        // A chat id that does not parse answers with no hit. It must not
+        // widen to a search of every chat.
+        let bad = search(&mut adapter, Some("whatsapp:bad".into()), 4);
+        assert!(bad.is_empty(), "a bad chat id finds nothing");
+        let foreign = search(&mut adapter, Some("telegram:1".into()), 5);
+        assert!(foreign.is_empty(), "a foreign chat id finds nothing");
     }
 
     /// Codex r4101563631: a send that shows a revoked device (Unlinked) with
