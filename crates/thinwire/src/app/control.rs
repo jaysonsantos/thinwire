@@ -61,7 +61,7 @@ fn expire(waiting: &mut Vec<(Instant, Slot)>, now: Instant) {
 
 /// Answer every request that waits. `closing`: the app shuts down, and the
 /// window is hidden.
-pub(crate) fn serve(core: &Core, ctx: &egui::Context, closing: bool) {
+pub(crate) fn serve(core: &mut Core, ctx: &egui::Context, closing: bool) {
     expire(
         &mut WAITING.lock().unwrap_or_else(PoisonError::into_inner),
         Instant::now(),
@@ -71,6 +71,16 @@ pub(crate) fn serve(core: &Core, ctx: &egui::Context, closing: bool) {
             pending
                 .replier
                 .send(Reply::error(ErrorCode::Closing, "thinwire is closing."));
+            continue;
+        }
+        if let Command::Send {
+            account,
+            chat,
+            text,
+        } = &pending.command
+        {
+            // The core answers later, when the account took the message.
+            core.control_send(account, chat, text, pending.replier);
             continue;
         }
         let view = core.view();

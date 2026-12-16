@@ -29,6 +29,11 @@
 //! also off until the user turns it on. Its answer for a frontend with
 //! no window is [`ErrorCode::Unsupported`].
 //!
+//! [`Command::Send`] sends a text message to one chat (ADR 0018). It opens
+//! no chat and marks nothing as read. It needs a switch of its own
+//! (`local_control_send`), also off until the user turns it on. The
+//! frontend gives it to [`crate::Core::control_send`].
+//!
 //! The lines carry message text. `Debug` of a request or a reply shows no
 //! user data, and no log line has a body.
 
@@ -102,6 +107,13 @@ pub enum Command {
     },
     /// A picture of the window, as it is now.
     Screenshot,
+    /// Send a text message to one chat (ADR 0018). It needs a switch of its
+    /// own.
+    Send {
+        account: String,
+        chat: String,
+        text: String,
+    },
     /// The widgets of the window, from its accessibility tree.
     UiTree,
     /// Click a widget.
@@ -172,6 +184,7 @@ impl Command {
             Self::Chats { .. } => "chats",
             Self::Messages { .. } => "messages",
             Self::Screenshot => "screenshot",
+            Self::Send { .. } => "send",
             Self::UiTree => "ui_tree",
             Self::UiClick { .. } => "ui_click",
             Self::UiType { .. } => "ui_type",
@@ -232,6 +245,10 @@ pub enum ErrorCode {
     Unsupported,
     /// The window switch is off: Settings > Local control.
     WindowOff,
+    /// The send switch is off: Settings > Local control.
+    SendOff,
+    /// The message did not go out.
+    NotSent,
 }
 
 /// One account of the sidebar.
@@ -342,7 +359,9 @@ pub enum Reply {
     UiTree {
         widgets: Vec<WidgetInfo>,
     },
-    /// The window took the input. The window draws the result in the next
+    /// [`Command::Send`]: the account took the message.
+    /// [`Command::UiClick`] and the other window requests: the window took
+    /// the input. The window draws the result in the next
     /// frame: a [`Command::UiTree`] or a picture after this shows it.
     Done,
     Error {
@@ -367,6 +386,25 @@ impl Reply {
         Self::error(
             ErrorCode::WindowOff,
             "Window control is off. Turn it on in thinwire: Settings > Local control > Let the CLI and MCP use the window.",
+        )
+    }
+
+    /// The reply while the send switch is off.
+    #[must_use]
+    pub fn send_off() -> Self {
+        Self::error(
+            ErrorCode::SendOff,
+            "Sending is off. Turn it on in thinwire: Settings > Local control > Let the CLI and MCP send messages.",
+        )
+    }
+
+    /// The reply to a send with no answer from the account. The message can
+    /// still go out, so a program must not send it again blindly.
+    #[must_use]
+    pub fn send_unknown() -> Self {
+        Self::error(
+            ErrorCode::Timeout,
+            "No answer yet. The message can still go out. Read the chat before you send it again.",
         )
     }
 
@@ -436,6 +474,9 @@ pub fn answer(view: &View<'_>, command: &Command) -> Reply {
             limit,
         } => messages(view, account, chat, *limit),
         Command::Screenshot => Reply::error(ErrorCode::Unsupported, "This frontend has no window."),
+        // A send changes the core: the frontend calls
+        // [`crate::Core::control_send`].
+        Command::Send { .. } => Reply::error(ErrorCode::Unsupported, "A view cannot send."),
         _ if !view.local_control_ui() => Reply::window_off(),
         Command::UiTree
         | Command::UiClick { .. }
@@ -734,10 +775,14 @@ fn serve_one(stream: &mut (impl Read + Write), queue: &Queue) {
     let reply = match parse_request(&line) {
         Ok(command) => {
             tracing::debug!(command = command.name(), "control request");
+            let sends = matches!(command, Command::Send { .. });
             let (replier, receive) = Replier::channel();
             queue.push(Pending { command, replier });
             match receive.recv_timeout(ANSWER_TIME) {
                 Ok(reply) => reply,
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) if sends => {
+                    Reply::send_unknown()
+                }
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
                     Reply::error(ErrorCode::Timeout, "thinwire did not answer in time.")
                 }
@@ -888,6 +933,77 @@ mod tests {
             Reply::Error { code, .. } => Some(*code),
             _ => None,
         }
+    }
+
+    /// ADR 0018: a send needs the endpoint and the send switch. The window
+    /// switch does not give it.
+    #[test]
+    fn a_send_needs_its_own_switch() {
+        let runtime = runtime();
+        let mut core = Scenario::LongChat.build(runtime.handle());
+        let ask = |core: &mut Core| {
+            let (replier, reply) = Replier::channel();
+            core.control_send("telegram", "no-such-chat", "hi", replier);
+            code_of(&reply.try_recv().expect("a reply"))
+        };
+        core.dispatch(Intent::SetLocalControlSend(true));
+        assert_eq!(ask(&mut core), Some(ErrorCode::Off));
+        core.dispatch(Intent::SetLocalControl(true));
+        core.dispatch(Intent::SetLocalControlUi(true));
+        core.dispatch(Intent::SetLocalControlSend(false));
+        assert_eq!(ask(&mut core), Some(ErrorCode::SendOff));
+        core.dispatch(Intent::SetLocalControlSend(true));
+        assert_eq!(
+            ask(&mut core),
+            Some(ErrorCode::NotFound),
+            "the core took it"
+        );
+    }
+
+    /// The whole way through the core: the request goes to the adapter, and
+    /// its answer comes back as the reply.
+    #[test]
+    fn a_send_reaches_the_adapter_and_gets_its_answer() {
+        let runtime = runtime();
+        let mut core = demo(&runtime, Scenario::LongChat);
+        core.dispatch(Intent::SetLocalControlSend(true));
+        let chat = chats_of(answer(
+            &core.view(),
+            &Command::Chats {
+                account: Some("telegram".into()),
+                limit: None,
+            },
+        ))
+        .into_iter()
+        .next()
+        .expect("a chat");
+        let (replier, reply) = Replier::channel();
+        core.control_send(&chat.account, &chat.id, "hello", replier);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reply = loop {
+            core.pump();
+            if let Ok(reply) = reply.try_recv() {
+                break reply;
+            }
+            assert!(Instant::now() < deadline, "no answer");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(reply, Reply::Done);
+    }
+
+    #[test]
+    fn a_send_line_parses_and_its_debug_has_no_text() {
+        let line = br#"{"version":1,"command":"send","account":"telegram","chat":"42","text":"secret words"}"#;
+        let command = parse_request(line).expect("parsed");
+        assert_eq!(
+            command,
+            Command::Send {
+                account: "telegram".into(),
+                chat: "42".into(),
+                text: "secret words".into(),
+            }
+        );
+        assert!(!format!("{command:?}").contains("secret"));
     }
 
     #[test]

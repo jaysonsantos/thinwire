@@ -27,6 +27,10 @@ thinwire messages             Show the loaded messages of one chat.
     --chat <id>               The chat id, from `thinwire chats --json`.
     --limit <n>               The most messages, from the newest.
 thinwire screenshot [<file>]  Save a PNG of the window (default thinwire.png).
+thinwire send <text>          Send a text message to one chat.
+    --account <key>           The account of the chat.
+    --chat <id>               The chat id, from `thinwire chats --json`.
+    Put -- before a text that starts with a dash.
 thinwire ui tree              List the widgets of the window: id, role, name.
 thinwire ui click <name>      Click the widget with this name.
     --button <b>              primary (default), secondary, or double.
@@ -47,6 +51,7 @@ Options of every command:
 The app must run, and Settings > Local control must be on.
 The ui commands also need \"Let the CLI and MCP use the window\" on.
 They act as you: a click or Enter can open a chat or send a message.
+The send command needs \"Let the CLI and MCP send messages\" on.
 The other commands read. They cannot send a message.
 ";
 
@@ -88,7 +93,16 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Invocati
     let name = name.to_string_lossy().into_owned();
     if !matches!(
         name.as_str(),
-        "status" | "chats" | "messages" | "screenshot" | "ui" | "mcp" | "help" | "--help" | "-h"
+        "status"
+            | "chats"
+            | "messages"
+            | "screenshot"
+            | "send"
+            | "ui"
+            | "mcp"
+            | "help"
+            | "--help"
+            | "-h"
     ) {
         // An option is for the app: `--apply-update` of the updater, or an
         // argument that the OS adds. A word that is no command is a typing
@@ -107,8 +121,24 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Invocati
     let mut chat = None;
     let mut limit = None;
     let mut file = None;
+    let mut body = None;
+    let mut options = true;
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy().into_owned();
+        if name == "send" && body.is_none() {
+            if options && text == "--" {
+                options = false;
+                continue;
+            }
+            if !options || !text.starts_with('-') {
+                // A message must go out as it was written.
+                body = Some(
+                    arg.into_string()
+                        .map_err(|_| format!("The text is not valid UTF-8.\n\n{USAGE}"))?,
+                );
+                continue;
+            }
+        }
         let mut value = |flag: &str| {
             args.next()
                 .ok_or_else(|| format!("{flag} needs a value.\n\n{USAGE}"))
@@ -116,10 +146,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Invocati
         match text.as_str() {
             "--json" => json = true,
             "--instance" => instance = Some(PathBuf::from(value("--instance")?)),
-            "--account" if matches!(name.as_str(), "chats" | "messages") => {
+            "--account" if matches!(name.as_str(), "chats" | "messages" | "send") => {
                 account = Some(value("--account")?.to_string_lossy().into_owned());
             }
-            "--chat" if name == "messages" => {
+            "--chat" if matches!(name.as_str(), "messages" | "send") => {
                 chat = Some(value("--chat")?.to_string_lossy().into_owned());
             }
             "--limit" if matches!(name.as_str(), "chats" | "messages") => {
@@ -146,6 +176,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Invocati
                 account,
                 chat,
                 limit,
+            })
+        }
+        "send" => {
+            let (Some(account), Some(chat), Some(text)) = (account, chat, body) else {
+                return Err(format!(
+                    "send needs --account, --chat, and the text.\n\n{USAGE}"
+                ));
+            };
+            ask(Command::Send {
+                account,
+                chat,
+                text,
             })
         }
         "screenshot" => Action::Ask {
@@ -609,12 +651,56 @@ mod tests {
     }
 
     #[test]
-    fn no_command_sends_a_message_and_an_unknown_word_does_not_start_the_app() {
-        for name in ["send", "type", "click", "reply", "chat"] {
+    fn an_unknown_word_does_not_start_the_app() {
+        for name in ["type", "click", "reply", "chat"] {
             let error = parsed(&[name, "x"]).expect_err("not a command");
             assert!(error.starts_with("Unknown command"), "{error}");
         }
         assert!(USAGE.contains("They cannot send a message."));
+    }
+
+    #[test]
+    fn send_takes_the_account_the_chat_and_the_text() {
+        let send = |args: &[&str]| parsed(args).expect("ok").expect("command").action;
+        let expected = |text: &str| {
+            ask(Command::Send {
+                account: "telegram".into(),
+                chat: "-42".into(),
+                text: text.into(),
+            })
+        };
+        assert_eq!(
+            send(&["send", "see you", "--account", "telegram", "--chat", "-42"]),
+            expected("see you")
+        );
+        // A text that looks like an option goes after "--".
+        assert_eq!(
+            send(&[
+                "send",
+                "--account",
+                "telegram",
+                "--chat",
+                "-42",
+                "--",
+                "--json"
+            ]),
+            expected("--json")
+        );
+        for args in [
+            &["send", "--account", "telegram", "--chat", "-42"][..],
+            &["send", "hi", "--account", "telegram"][..],
+            &[
+                "send",
+                "two",
+                "words",
+                "--account",
+                "telegram",
+                "--chat",
+                "-42",
+            ][..],
+        ] {
+            assert!(parsed(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

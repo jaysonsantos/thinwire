@@ -148,6 +148,20 @@ impl View<'_> {
         self.settings.local_control() && self.settings.local_control_ui()
     }
 
+    /// Settings switch, stored: programs can send messages (ADR 0018). It
+    /// shows in Settings also while the endpoint is off.
+    #[must_use]
+    pub fn local_control_send_switch(&self) -> bool {
+        self.settings.local_control_send()
+    }
+
+    /// The send request is allowed: the endpoint and the send switch are
+    /// both on (ADR 0018).
+    #[must_use]
+    pub fn local_control_send(&self) -> bool {
+        self.settings.local_control() && self.settings.local_control_send()
+    }
+
     /// The count for the Dock or the launcher (#513):
     /// [`Self::unread_total`], or 0 when the switch is off. 0 shows no
     /// badge.
