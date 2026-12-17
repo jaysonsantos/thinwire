@@ -235,22 +235,35 @@ pub(crate) fn reactions(
 /// paints its fill ([`Quote::paint`]) when its width is known, and makes the
 /// block a click target. A message that is not in the thread shows the
 /// quote that the reply carries (`carried`), else "An older message".
+///
+/// In a bubble of another person in a group chat, the bar and the name of
+/// the quote have the color of the quoted sender ([`theme::sender_ink`]),
+/// as the name over a bubble of that sender has. A quote of an own message
+/// keeps the accent.
 pub(crate) fn quote(
     ui: &mut egui::Ui,
     replied: Option<&ChatMessage>,
     carried: Option<&thinwire_protocol::ReplyQuote>,
     outbound: bool,
+    group: bool,
 ) -> Quote {
     let palette = theme::palette(ui);
+    let (sender, snippet, own) = match (replied, carried) {
+        (Some(message), _) => (
+            message.sender.as_str(),
+            snippet(&message.body),
+            message.outbound,
+        ),
+        (None, Some(quote)) => (quote.sender.as_str(), snippet(&quote.text), false),
+        (None, None) => ("", "An older message".to_owned(), false),
+    };
     let (bar, name, text) = if outbound {
         (palette.on_out, palette.on_out, palette.out_meta)
+    } else if group && !own && !sender.is_empty() {
+        let ink = theme::sender_ink(sender, ui.visuals().dark_mode);
+        (ink, ink, palette.text2)
     } else {
         (palette.accent, palette.accent, palette.text2)
-    };
-    let (sender, snippet) = match (replied, carried) {
-        (Some(message), _) => (message.sender.as_str(), snippet(&message.body)),
-        (None, Some(quote)) => (quote.sender.as_str(), snippet(&quote.text)),
-        (None, None) => ("", "An older message".to_owned()),
     };
     // The fill goes under the quote: its shape is added first and set when
     // the width of the bubble is known (`Quote::paint`).

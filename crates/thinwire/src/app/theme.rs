@@ -1112,6 +1112,31 @@ mod tests {
         }
     }
 
+    /// In a group chat, the bar and the name of a quote in a bubble of
+    /// another person have the color of the quoted sender. Each of those
+    /// colors stays readable on the quote fill, over the plain bubble and
+    /// over each fill of "One color for each person".
+    #[test]
+    fn every_sender_color_is_readable_in_a_quote() {
+        for (theme, dark, palette, people) in [
+            ("dark", true, Palette::DARK, DARK_PERSON),
+            ("light", false, Palette::LIGHT, LIGHT_PERSON),
+        ] {
+            let bubbles = std::iter::once(palette.surface).chain(people);
+            for bubble in bubbles {
+                let fill = over(bubble, quote_fill(dark, false));
+                for index in 0..7u8 {
+                    let ink = avatar_ink(index, dark).text;
+                    let ratio = contrast(ink, fill);
+                    assert!(
+                        ratio >= TEXT_AA,
+                        "{theme} ink {index} on {bubble:?}: {ratio:.2} < {TEXT_AA}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_protocol_tile_keeps_its_mark_at_3_to_1() {
         for protocol in thinwire_protocol::ProtocolId::ALL {

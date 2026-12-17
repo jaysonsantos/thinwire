@@ -4235,6 +4235,7 @@ fn bubble(
                             replied,
                             message.reply_quote,
                             message.outbound,
+                            message.group,
                         ));
                     }
                     // A tap on the thumbnail of a video plays the video, not
