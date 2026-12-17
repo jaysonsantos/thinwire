@@ -743,6 +743,10 @@ impl Supervisor {
             }
             | WireCommand::React {
                 conversation_id, ..
+            }
+            | WireCommand::ForwardMessages {
+                from_conversation_id: conversation_id,
+                ..
             } => {
                 emit_command_failed(
                     events,

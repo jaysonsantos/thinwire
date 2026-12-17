@@ -98,6 +98,10 @@ pub(super) struct MediaRef {
     pub file_enc_sha256: Vec<u8>,
     /// Zero when the message does not say.
     pub file_length: u64,
+    /// The MIME type from the message. Empty when the message does not
+    /// say, and in a cache from before 2026-12-17. A forward sends it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mime: String,
 }
 
 impl MediaRef {
@@ -111,6 +115,7 @@ impl MediaRef {
             file_sha256: vec![2; 32],
             file_enc_sha256: vec![3; 32],
             file_length: 3,
+            mime: String::new(),
         }
     }
 }
@@ -422,6 +427,10 @@ pub(super) struct WaMessage {
     pub mentions: Vec<String>,
     /// The preview card of a web link in the body, as the sender made it.
     pub link: Option<Link>,
+    /// The message has media that the cache keeps no reference for: a
+    /// view-once file, or a file larger than the helper keeps. The body is
+    /// then only its caption or its label, so the row does not forward.
+    pub lost_media: bool,
 }
 
 /// The preview card of a web link that the sender of a text made: the
@@ -847,6 +856,9 @@ pub(super) struct SavedMessage {
     /// The card of a web link in the body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<Link>,
+    /// See [`WaMessage::lost_media`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost_media: bool,
     /// The download references of the media. A row from before a restart
     /// thus shows its sticker or its photo again, and plays its audio or
     /// its video.
@@ -978,6 +990,7 @@ fn saved_message(message: &WaMessage) -> SavedMessage {
         video: message.video.clone(),
         document: message.document.clone(),
         link: message.link.clone(),
+        lost_media: message.lost_media,
     }
 }
 
@@ -1093,6 +1106,7 @@ impl Inbox {
                     .messages
                     .into_iter()
                     .map(|message| WaMessage {
+                        lost_media: message.lost_media,
                         chat_jid: jid.clone(),
                         id: message.id,
                         from_me: message.from_me,
@@ -1430,6 +1444,52 @@ impl Inbox {
         })
     }
 
+    /// A copy of a cached message that the server has, for a forward. A
+    /// pending send has no server id yet.
+    pub(super) fn message(&self, jid: &str, id: &str) -> Option<WaMessage> {
+        if id.starts_with(PENDING_PREFIX) {
+            return None;
+        }
+        self.chats
+            .get(jid)?
+            .messages
+            .iter()
+            .find(|row| row.id == id)
+            .cloned()
+    }
+
+    /// Add the forward `id` of `source` to the chat `jid` as an own
+    /// message, with the media of the source and no reaction, reply, or
+    /// quote. The row keeps the local clock until the server copy comes.
+    /// Returns the row and the chat upsert.
+    pub(super) fn record_forward(
+        &mut self,
+        jid: &str,
+        source: &WaMessage,
+        id: String,
+        now: i64,
+    ) -> Vec<AdapterEvent> {
+        let row = WaMessage {
+            lost_media: false,
+            chat_jid: jid.to_string(),
+            id: id.clone(),
+            from_me: true,
+            sender_name: None,
+            sender_jid: None,
+            sender_alt: None,
+            timestamp: now,
+            reactions: Vec::new(),
+            reply_to: None,
+            quote: None,
+            ..source.clone()
+        };
+        let events = self.apply_messages(vec![row]);
+        if let Some(record) = self.chats.get_mut(jid) {
+            record.optimistic.insert(id);
+        }
+        events
+    }
+
     /// Mark the cached message `id` as a reply to `reply_to`. Returns the new
     /// row.
     pub(super) fn set_reply(
@@ -1709,6 +1769,7 @@ impl Inbox {
         self.next_pending += 1;
         let pending = format!("{PENDING_PREFIX}{}", self.next_pending);
         let message = WaMessage {
+            lost_media: false,
             chat_jid: jid.to_string(),
             id: pending.clone(),
             from_me: true,
@@ -2595,6 +2656,7 @@ pub(super) mod tests {
 
     fn mention_message(id: &str, body: &str, mentions: &[&str]) -> WaMessage {
         WaMessage {
+            lost_media: false,
             sender_jid: Some("99@lid".into()),
             mentions: mentions.iter().map(|jid| (*jid).to_string()).collect(),
             ..message(GROUP, id, body, 10)
@@ -2791,6 +2853,7 @@ pub(super) mod tests {
 
     pub(in crate::whatsapp) fn message(chat: &str, id: &str, body: &str, ts: i64) -> WaMessage {
         WaMessage {
+            lost_media: false,
             chat_jid: chat.into(),
             id: id.into(),
             from_me: false,
@@ -2813,6 +2876,7 @@ pub(super) mod tests {
 
     pub(in crate::whatsapp) fn sticker_message(chat: &str, id: &str, ts: i64) -> WaMessage {
         WaMessage {
+            lost_media: false,
             sticker: Some(Sticker {
                 width: 512,
                 height: 256,
@@ -2841,6 +2905,7 @@ pub(super) mod tests {
 
     fn photo_message(chat: &str, id: &str, body: &str) -> WaMessage {
         WaMessage {
+            lost_media: false,
             sticker: Some(Sticker {
                 width: 0,
                 height: 0,
@@ -2919,6 +2984,7 @@ pub(super) mod tests {
 
     pub(in crate::whatsapp) fn video_message(chat: &str, id: &str, note: bool) -> WaMessage {
         WaMessage {
+            lost_media: false,
             video: Some(Video {
                 seconds: 12,
                 width: 640,
@@ -2986,6 +3052,7 @@ pub(super) mod tests {
 
     pub(in crate::whatsapp) fn document_message(chat: &str, id: &str, body: &str) -> WaMessage {
         WaMessage {
+            lost_media: false,
             document: Some(Document {
                 name: "notes.pdf".into(),
                 mime: "application/pdf".into(),
@@ -3103,6 +3170,7 @@ pub(super) mod tests {
         let chat = "111@s.whatsapp.net";
         let mut inbox = Inbox::default();
         let voice = WaMessage {
+            lost_media: false,
             voice: Some(Voice {
                 seconds: 7,
                 media: MediaRef::fake(MediaClass::Audio, "a1"),
@@ -3434,6 +3502,7 @@ pub(super) mod tests {
     /// A live message: the push name, the sender, and its other JID.
     fn live_from(chat: &str, id: &str, name: Option<&str>, alt: Option<&str>) -> WaMessage {
         WaMessage {
+            lost_media: false,
             sender_name: name.map(str::to_owned),
             sender_alt: alt.map(str::to_owned),
             ..message(chat, id, "hi", 10)
@@ -3496,6 +3565,7 @@ pub(super) mod tests {
         let mut inbox = Inbox::default();
         let _ = inbox.apply_messages(vec![live_from(ANA_LID, "l1", Some("Bia"), None)]);
         let _ = inbox.apply_messages(vec![WaMessage {
+            lost_media: false,
             sender_name: None,
             ..message(ANA_PHONE, "p0", "old", 1)
         }]);
@@ -3532,6 +3602,7 @@ pub(super) mod tests {
         }]);
         assert_eq!(upserts(&rows)[0].title, "Ana Maria");
         let group = inbox.apply_messages(vec![WaMessage {
+            lost_media: false,
             sender_jid: Some(ANA_LID.into()),
             ..message(GROUP, "g1", "hi all", 11)
         }]);
@@ -3595,6 +3666,7 @@ pub(super) mod tests {
         let events = inbox.apply_messages(vec![row]);
         assert_eq!(upserts(&events)[0].title, "+333");
         let lid = inbox.apply_messages(vec![WaMessage {
+            lost_media: false,
             sender_name: None,
             ..message("abc@lid", "y", "yo", 1)
         }]);
@@ -3893,6 +3965,7 @@ pub(super) mod tests {
 
     fn own(chat: &str, id: &str, timestamp: i64) -> WaMessage {
         WaMessage {
+            lost_media: false,
             from_me: true,
             ..message(chat, id, "mine", timestamp)
         }

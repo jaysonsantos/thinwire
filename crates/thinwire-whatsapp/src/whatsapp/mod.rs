@@ -86,6 +86,7 @@ const UNKNOWN_MESSAGE: &str = "That WhatsApp message is not in this chat any mor
 const NOT_OWN_MESSAGE: &str = "Only your own WhatsApp messages can be deleted for everyone.";
 const DELETE_FAILED: &str = "WhatsApp did not delete the message.";
 const REACT_FAILED: &str = "WhatsApp did not take the reaction.";
+const FORWARD_FAILED: &str = "WhatsApp did not forward the message.";
 const EMPTY_BODY: &str = "the message is empty";
 
 const RISK_GATE_REQUIRED: &str =
@@ -550,6 +551,84 @@ impl WhatsAppAdapter {
         });
     }
 
+    /// Forward cached messages of one chat to another chat, oldest first,
+    /// one message each. Each forward that the server takes gets its row
+    /// in the other chat. The end is a notice with the count, or
+    /// `CommandFailed` when nothing went out.
+    fn forward_messages(
+        &self,
+        from_conversation_id: &str,
+        message_ids: &[String],
+        to_conversation_id: &str,
+        events: &EventTx,
+    ) {
+        let (Some(from), Some(to)) = (
+            inbox::parse_conversation_id(from_conversation_id).map(str::to_string),
+            inbox::parse_conversation_id(to_conversation_id).map(str::to_string),
+        ) else {
+            command_failed(
+                events,
+                Some(from_conversation_id),
+                &unavailable(BAD_CHAT_ID),
+            );
+            return;
+        };
+        let Some((_, sender)) = self.session.sender() else {
+            command_failed(
+                events,
+                Some(from_conversation_id),
+                &unavailable(NOT_CONNECTED),
+            );
+            return;
+        };
+        let mut sources: Vec<inbox::WaMessage> = self.session.with_inbox(|inbox| {
+            message_ids
+                .iter()
+                .filter_map(|id| inbox.message(&from, id))
+                .collect()
+        });
+        if sources.is_empty() {
+            command_failed(
+                events,
+                Some(from_conversation_id),
+                &unavailable(UNKNOWN_MESSAGE),
+            );
+            return;
+        }
+        sources.sort_by_key(|message| message.timestamp);
+        let total = message_ids.len();
+        let session = self.session.clone();
+        let events = events.clone();
+        let from_conversation_id = from_conversation_id.to_string();
+        tokio::spawn(async move {
+            let mut sent = 0;
+            for source in &sources {
+                let Ok(id) = sender.forward(&to, source).await else {
+                    continue;
+                };
+                sent += 1;
+                let rows =
+                    session.with_inbox(|inbox| inbox.record_forward(&to, source, id, unix_now()));
+                for row in rows {
+                    let _ = events.send(row);
+                }
+            }
+            match forward_notice(sent, total) {
+                Some(text) => {
+                    let _ = events.send(AdapterEvent::Notice {
+                        protocol: ProtocolId::WhatsApp,
+                        text,
+                    });
+                }
+                None => command_failed(
+                    &events,
+                    Some(&from_conversation_id),
+                    &unavailable(FORWARD_FAILED),
+                ),
+            }
+        });
+    }
+
     /// Set or remove the reaction of this account. The row changes at once.
     fn react(
         &self,
@@ -876,6 +955,18 @@ fn command_failed(events: &EventTx, conversation_id: Option<&str>, error: &Adapt
     });
 }
 
+/// The notice after a forward. `None`: nothing was forwarded.
+fn forward_notice(sent: usize, total: usize) -> Option<String> {
+    match sent {
+        0 => None,
+        1 if total == 1 => Some("Message forwarded.".into()),
+        n if n == total => Some(format!("{n} messages forwarded.")),
+        n => Some(format!(
+            "{n} of {total} messages forwarded. WhatsApp did not take the others, or this computer does not keep them."
+        )),
+    }
+}
+
 const fn unavailable(reason: &'static str) -> AdapterError {
     AdapterError::Unavailable {
         protocol: ProtocolId::WhatsApp,
@@ -1015,6 +1106,21 @@ impl ProtocolAdapter for WhatsAppAdapter {
                 add,
             } => {
                 self.react(&conversation_id, &message_id, &emoji, add, events);
+                Ok(())
+            }
+            AdapterCommand::ForwardMessages {
+                protocol: ProtocolId::WhatsApp,
+                from_conversation_id,
+                message_ids,
+                to_conversation_id,
+                to_topic: thinwire_protocol::ForwardTopic::Chat,
+            } => {
+                self.forward_messages(
+                    &from_conversation_id,
+                    &message_ids,
+                    &to_conversation_id,
+                    events,
+                );
                 Ok(())
             }
             AdapterCommand::SendMedia {
@@ -1654,6 +1760,103 @@ mod tests {
         let mut actions = sender.actions.lock().expect("fake lock").clone();
         actions.sort();
         assert_eq!(actions, vec!["delete_for_me h1", "react h1 👍", "reply h2"]);
+    }
+
+    /// A forward sends each message to the other chat, oldest first. Each
+    /// forward that WhatsApp takes gets an own row there, and a notice
+    /// counts them. A forward that WhatsApp refuses for every message ends
+    /// with `CommandFailed`.
+    #[tokio::test]
+    async fn a_forward_sends_each_message_and_adds_its_row() {
+        const OTHER: &str = "333@s.whatsapp.net";
+        let (tx, mut rx) = unbounded_channel();
+        let sender = Arc::new(FakeSender::default());
+        let mut adapter = with_sender(Arc::clone(&sender));
+        let LinkEvent::History {
+            mut chats,
+            push_names,
+            request_id,
+            ended,
+        } = history()
+        else {
+            unreachable!("history");
+        };
+        chats[0].messages.push(message(CHAT, "h3", "refused", 11));
+        chats.push(inbox::HistoryChat {
+            mute: Default::default(),
+            jid: OTHER.into(),
+            name: Some("Bia".into()),
+            unread: 0,
+            timestamp: 5,
+            messages: vec![message(OTHER, "o1", "hello", 5)],
+        });
+        adapter.session.apply(
+            LinkEvent::History {
+                chats,
+                push_names,
+                request_id,
+                ended,
+            },
+            1,
+            &tx,
+        );
+        adapter.session.apply(LinkEvent::Connected, 1, &tx);
+        drain(&mut rx);
+        let forward = |ids: &[&str]| AdapterCommand::ForwardMessages {
+            protocol: ProtocolId::WhatsApp,
+            from_conversation_id: inbox::conversation_id(CHAT),
+            message_ids: ids.iter().map(|id| (*id).to_string()).collect(),
+            to_conversation_id: inbox::conversation_id(OTHER),
+            to_topic: thinwire_protocol::ForwardTopic::Chat,
+        };
+        adapter
+            .handle(forward(&["h2", "h1"]), &tx)
+            .expect("forward");
+        let mut rows = Vec::new();
+        let mut notice = None;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            for event in drain(&mut rx) {
+                match event {
+                    AdapterEvent::MessageReceived { message }
+                        if message.conversation_id == inbox::conversation_id(OTHER) =>
+                    {
+                        assert!(message.outbound, "a forward is an own message");
+                        rows.push((message.id, message.body));
+                    }
+                    AdapterEvent::Notice { text, .. } => notice = Some(text),
+                    _ => {}
+                }
+            }
+            if notice.is_some() {
+                break;
+            }
+        }
+        assert_eq!(notice.as_deref(), Some("2 messages forwarded."));
+        assert_eq!(
+            rows,
+            vec![
+                ("fwd-h1".to_string(), "first".to_string()),
+                ("fwd-h2".to_string(), "second".to_string()),
+            ]
+        );
+        assert_eq!(
+            *sender.actions.lock().expect("fake lock"),
+            vec![format!("forward h1 {OTHER}"), format!("forward h2 {OTHER}")]
+        );
+
+        adapter.handle(forward(&["h3"]), &tx).expect("forward");
+        let mut failed = false;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            failed |= drain(&mut rx)
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::CommandFailed { .. }));
+            if failed {
+                break;
+            }
+        }
+        assert!(failed, "a refused forward says so");
     }
 
     #[test]

@@ -98,6 +98,18 @@ pub(super) trait WhatsAppSender: Send + Sync {
         Box::pin(async { Err(SendFailure::Rejected) })
     }
 
+    /// Send a copy of the cached `message` to `chat_jid`, marked as
+    /// forwarded. Media goes out from the same file on the server, with no
+    /// new upload. Resolves to the server message id. A sender with no
+    /// client refuses.
+    fn forward<'a>(
+        &'a self,
+        _chat_jid: &'a str,
+        _message: &'a super::inbox::WaMessage,
+    ) -> SendFuture<'a> {
+        Box::pin(async { Err(SendFailure::Rejected) })
+    }
+
     /// Download and decrypt one media file. A sender with no client has
     /// nothing to download.
     fn download<'a>(&'a self, _media: &'a MediaRef) -> DownloadFuture<'a> {
@@ -1680,6 +1692,27 @@ pub(super) mod fake {
             self.act(format!("revoke {}", target.id))
         }
 
+        /// A message with the body "refused" does not go out.
+        fn forward<'a>(
+            &'a self,
+            chat_jid: &'a str,
+            message: &'a crate::whatsapp::inbox::WaMessage,
+        ) -> SendFuture<'a> {
+            self.actions
+                .lock()
+                .expect("fake lock")
+                .push(format!("forward {} {chat_jid}", message.id));
+            let refused = message.body == "refused";
+            let id = format!("fwd-{}", message.id);
+            Box::pin(async move {
+                if refused {
+                    Err(SendFailure::Rejected)
+                } else {
+                    Ok(id)
+                }
+            })
+        }
+
         fn delete_for_me<'a>(
             &'a self,
             _chat_jid: &'a str,
@@ -1792,6 +1825,7 @@ mod tests {
         });
         assert!(session.attach_sender(1, sender.clone()));
         let voice = WaMessage {
+            lost_media: false,
             voice: Some(crate::whatsapp::inbox::Voice {
                 seconds: 7,
                 media: MediaRef::fake(crate::whatsapp::inbox::MediaClass::Audio, "audio"),

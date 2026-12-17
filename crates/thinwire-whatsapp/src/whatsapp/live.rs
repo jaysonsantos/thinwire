@@ -325,6 +325,7 @@ fn map_event(event: &Event) -> Option<LinkEvent> {
                 .filter_map(|inbound| {
                     let info = &inbound.info;
                     Some(WaMessage {
+                        lost_media: lost_media(&inbound.message),
                         chat_jid: info.source.chat.to_string(),
                         id: info.id.to_string(),
                         from_me: info.source.is_from_me,
@@ -456,7 +457,9 @@ fn map_history_message(chat_jid: &str, info: &wa::WebMessageInfo) -> Option<WaMe
         .clone()
         .or_else(|| info.participant.clone())
         .or_else(|| (!from_me).then(|| chat_jid.to_string()));
+    let message = info.message.as_option()?;
     Some(WaMessage {
+        lost_media: lost_media(message),
         chat_jid: chat_jid.to_string(),
         id: key.id.clone()?,
         from_me,
@@ -482,6 +485,24 @@ fn map_history_message(chat_jid: &str, info: &wa::WebMessageInfo) -> Option<WaMe
             .unwrap_or_default(),
         link: info.message.as_option().and_then(link_of),
     })
+}
+
+/// `true` when `message` has media that the cache keeps no reference
+/// for: a view-once file, or a file larger than the helper keeps.
+fn lost_media(message: &wa::Message) -> bool {
+    let base = message.get_base_message();
+    let has_media = base.image_message.is_set()
+        || base.video_message.is_set()
+        || base.ptv_message.is_set()
+        || base.audio_message.is_set()
+        || base.document_message.is_set()
+        || base.sticker_message.is_set()
+        || base.lottie_sticker_message.is_set();
+    let kept = picture_of(message).is_some()
+        || voice_of(message).is_some()
+        || video_of(message).is_some()
+        || document_of(message).is_some_and(|document| document.media.is_some());
+    has_media && !kept
 }
 
 /// The id of the message that `message` replies to.
@@ -615,7 +636,7 @@ fn map_reactions(event: &Event) -> Option<Vec<WaReaction>> {
 /// The download reference of an encrypted media file. `None` when the
 /// message has no path, no key of 32 bytes, or no hashes of 32 bytes: such
 /// a file does not download.
-fn media_ref(class: MediaClass, media: &dyn Downloadable) -> Option<MediaRef> {
+fn media_ref(class: MediaClass, media: &dyn Downloadable, mime: Option<&str>) -> Option<MediaRef> {
     const HASH: usize = 32;
     let direct_path = media.direct_path().filter(|path| !path.is_empty())?;
     let media_key = media.media_key().filter(|key| key.len() == HASH)?;
@@ -628,6 +649,7 @@ fn media_ref(class: MediaClass, media: &dyn Downloadable) -> Option<MediaRef> {
         file_sha256: file_sha256.to_vec(),
         file_enc_sha256: file_enc_sha256.to_vec(),
         file_length: media.file_length().unwrap_or(0),
+        mime: mime.unwrap_or_default().to_owned(),
     })
 }
 
@@ -656,7 +678,7 @@ fn sticker_of(message: &wa::Message) -> Option<Sticker> {
     Some(Sticker {
         width: sticker.width.unwrap_or(0),
         height: sticker.height.unwrap_or(0),
-        media: media_ref(MediaClass::Sticker, sticker)?,
+        media: media_ref(MediaClass::Sticker, sticker, sticker.mimetype.as_deref())?,
         photo: false,
     })
 }
@@ -682,7 +704,7 @@ fn photo_of(message: &wa::Message) -> Option<Sticker> {
     Some(Sticker {
         width: image.width.unwrap_or(0),
         height: image.height.unwrap_or(0),
-        media: media_ref(MediaClass::Image, image)?,
+        media: media_ref(MediaClass::Image, image, image.mimetype.as_deref())?,
         photo: true,
     })
 }
@@ -702,7 +724,7 @@ fn voice_of(message: &wa::Message) -> Option<Voice> {
     }
     Some(Voice {
         seconds: audio.seconds.unwrap_or(0),
-        media: media_ref(MediaClass::Audio, audio)?,
+        media: media_ref(MediaClass::Audio, audio, audio.mimetype.as_deref())?,
     })
 }
 
@@ -731,7 +753,7 @@ fn video_of(message: &wa::Message) -> Option<Video> {
         seconds: video.seconds.unwrap_or(0),
         width: video.width.unwrap_or(0),
         height: video.height.unwrap_or(0),
-        media: media_ref(MediaClass::Video, video)?,
+        media: media_ref(MediaClass::Video, video, video.mimetype.as_deref())?,
         note,
         thumbnail: video
             .jpeg_thumbnail
@@ -750,7 +772,7 @@ fn document_of(message: &wa::Message) -> Option<Document> {
             document.file_length,
             thinwire_protocol::voice_files::DOCUMENT_MAX_BYTES as u64,
         ))
-    .then(|| media_ref(MediaClass::Document, document))
+    .then(|| media_ref(MediaClass::Document, document, document.mimetype.as_deref()))
     .flatten();
     Some(Document {
         name: document
@@ -804,6 +826,130 @@ fn body_of(message: &wa::Message) -> Option<String> {
         return None;
     };
     Some(label.to_string())
+}
+
+/// The rows that are only a label. A label row with no media that the
+/// cache keeps (a contact, a place, a view-once file, a file larger than
+/// the helper keeps) does not forward: its text is not the message.
+const LABELS: [&str; 9] = [
+    PHOTO_LABEL,
+    "[GIF]",
+    "[video]",
+    "[video message]",
+    "[voice message]",
+    "[audio]",
+    "[sticker]",
+    "[contact]",
+    "[location]",
+];
+
+/// The caption of a media row: its body, when the body is not the label
+/// that the helper gave a media message with no caption.
+fn caption_of(body: &str, label: &str) -> Option<String> {
+    let body = body.trim();
+    (!body.is_empty() && body != label && !LABELS.contains(&body)).then(|| body.to_owned())
+}
+
+/// The MIME type of a file: the type that the message gave, else the
+/// common type of its kind.
+fn mime_of(media: &MediaRef, fallback: &str) -> String {
+    if media.mime.is_empty() {
+        fallback.to_owned()
+    } else {
+        media.mime.clone()
+    }
+}
+
+/// The message to forward, made again from a cached row: the text, or the
+/// media with its download reference and its caption. whatsapp-rust marks
+/// it as forwarded and sends the file from the same place on the server.
+/// `None`: the cache does not keep what the message was.
+fn forward_source(message: &WaMessage) -> Option<wa::Message> {
+    use whatsapp_rust::waproto::protobuf::MessageField;
+    if message.lost_media {
+        return None;
+    }
+    let body = message.body.as_str();
+    let mut out = wa::Message::default();
+    // The proto structs are non-exhaustive: set the fields one by one.
+    macro_rules! file {
+        ($proto:ident, $media:expr, $mime:expr) => {{
+            let media: &MediaRef = $media;
+            $proto.mimetype = Some(mime_of(media, $mime));
+            $proto.direct_path = Some(media.direct_path.clone());
+            $proto.media_key = Some(media.media_key.clone());
+            $proto.file_sha256 = Some(media.file_sha256.clone());
+            $proto.file_enc_sha256 = Some(media.file_enc_sha256.clone());
+            $proto.file_length = (media.file_length > 0).then_some(media.file_length);
+        }};
+    }
+    if let Some(video) = &message.video {
+        let mut clip = wa::message::VideoMessage::default();
+        file!(clip, &video.media, "video/mp4");
+        clip.seconds = (video.seconds > 0).then_some(video.seconds);
+        clip.width = (video.width > 0).then_some(video.width);
+        clip.height = (video.height > 0).then_some(video.height);
+        clip.jpeg_thumbnail.clone_from(&video.thumbnail);
+        if video.note {
+            out.ptv_message = MessageField::some(clip);
+        } else {
+            let gif = body == "[GIF]";
+            clip.gif_playback = gif.then_some(true);
+            clip.caption = caption_of(body, if gif { "[GIF]" } else { "[video]" });
+            out.video_message = MessageField::some(clip);
+        }
+    } else if let Some(picture) = &message.sticker {
+        if picture.photo {
+            let mut image = wa::message::ImageMessage::default();
+            file!(image, &picture.media, "image/jpeg");
+            image.width = (picture.width > 0).then_some(picture.width);
+            image.height = (picture.height > 0).then_some(picture.height);
+            image.caption = caption_of(body, PHOTO_LABEL);
+            out.image_message = MessageField::some(image);
+        } else {
+            let mut sticker = wa::message::StickerMessage::default();
+            file!(sticker, &picture.media, "image/webp");
+            sticker.width = (picture.width > 0).then_some(picture.width);
+            sticker.height = (picture.height > 0).then_some(picture.height);
+            out.sticker_message = MessageField::some(sticker);
+        }
+    } else if let Some(voice) = &message.voice {
+        let mut audio = wa::message::AudioMessage::default();
+        let note = body == "[voice message]";
+        file!(
+            audio,
+            &voice.media,
+            if note {
+                "audio/ogg; codecs=opus"
+            } else {
+                "audio/mpeg"
+            }
+        );
+        audio.seconds = (voice.seconds > 0).then_some(voice.seconds);
+        audio.ptt = note.then_some(true);
+        out.audio_message = MessageField::some(audio);
+    } else if let Some(document) = &message.document {
+        let media = document.media.as_ref()?;
+        let mut file = wa::message::DocumentMessage::default();
+        file!(file, media, "application/octet-stream");
+        if !document.mime.is_empty() {
+            file.mimetype = Some(document.mime.clone());
+        }
+        let name = document.name.trim();
+        if !name.is_empty() {
+            file.file_name = Some(name.to_owned());
+            file.title = Some(name.to_owned());
+        }
+        file.caption = caption_of(body, document.label());
+        out.document_message = MessageField::some(file);
+    } else {
+        let text = body.trim();
+        if text.is_empty() || LABELS.contains(&text) {
+            return None;
+        }
+        return Some(wa::Message::text(text));
+    }
+    Some(out)
 }
 
 fn non_empty(value: &str) -> Option<String> {
@@ -984,6 +1130,18 @@ impl WhatsAppSender for LiveSender {
         })
     }
 
+    fn forward<'a>(&'a self, chat_jid: &'a str, message: &'a WaMessage) -> SendFuture<'a> {
+        Box::pin(async move {
+            let jid: Jid = chat_jid.parse().map_err(|_| SendFailure::Rejected)?;
+            let source = forward_source(message).ok_or(SendFailure::Rejected)?;
+            self.client
+                .forward_message(jid, &source)
+                .await
+                .map(|sent| sent.message_id.to_string())
+                .map_err(|error| classify_send_error(&error))
+        })
+    }
+
     fn group_names(&self) -> NamesFuture<'_> {
         Box::pin(async move {
             // The error can name a group. It stays out of the log.
@@ -1140,6 +1298,7 @@ impl WhatsAppSender for LiveSender {
                 file_sha256: upload.file_sha256.to_vec(),
                 file_enc_sha256: upload.file_enc_sha256.to_vec(),
                 file_length: upload.file_length,
+                mime: file.mime().to_string(),
             };
             let (sticker, video) = match file.kind {
                 thinwire_protocol::MediaKind::Photo => (
@@ -1560,6 +1719,122 @@ mod tests {
         message
     }
 
+    /// The row that the cache keeps for `message`.
+    fn cached(message: wa::Message) -> WaMessage {
+        let mut info = wa::WebMessageInfo::default();
+        let mut key = wa::MessageKey::default();
+        key.id = Some("m1".into());
+        info.key = whatsapp_rust::waproto::protobuf::MessageField::some(key);
+        info.message = whatsapp_rust::waproto::protobuf::MessageField::some(message);
+        map_history_message("111@s.whatsapp.net", &info).expect("a row")
+    }
+
+    /// A forward of a cached video sends the same file: the reference, the
+    /// type, the length, the size, the thumbnail, and the caption. A label
+    /// is not a caption, and a GIF stays a GIF.
+    #[test]
+    fn a_forward_of_a_video_sends_the_same_file() {
+        let source = cached(video_message(video_with(|video| {
+            video.caption = Some("look".into());
+        })));
+        let out = forward_source(&source).expect("a forward");
+        let video = out.video_message.as_option().expect("a video");
+        assert_eq!(video.direct_path.as_deref(), Some("/v/t62/fixture.enc"));
+        assert_eq!(video.media_key.as_deref(), Some(&[7; 32][..]));
+        assert_eq!(video.file_sha256.as_deref(), Some(&[8; 32][..]));
+        assert_eq!(video.file_enc_sha256.as_deref(), Some(&[9; 32][..]));
+        assert_eq!(video.mimetype.as_deref(), Some("video/mp4"));
+        assert_eq!(video.file_length, Some(2_000_000));
+        assert_eq!(
+            (video.seconds, video.width, video.height),
+            (Some(12), Some(640), Some(360))
+        );
+        assert_eq!(
+            video.jpeg_thumbnail.as_deref(),
+            Some(&[0xFF, 0xD8, 0xFF, 0xD9][..])
+        );
+        assert_eq!(video.caption.as_deref(), Some("look"));
+        assert_eq!(video.gif_playback, None);
+
+        let plain = forward_source(&cached(video_message(video_with(|_| {})))).expect("a forward");
+        assert_eq!(
+            plain.video_message.as_option().expect("a video").caption,
+            None
+        );
+        let gif = forward_source(&cached(video_message(video_with(|video| {
+            video.gif_playback = Some(true);
+        }))))
+        .expect("a forward");
+        let gif = gif.video_message.as_option().expect("a video");
+        assert_eq!(
+            (gif.gif_playback, gif.caption.as_deref()),
+            (Some(true), None)
+        );
+
+        let mut note = wa::Message::default();
+        note.ptv_message = whatsapp_rust::waproto::protobuf::MessageField::some(video_with(|_| {}));
+        let note = forward_source(&cached(note)).expect("a forward");
+        assert!(note.ptv_message.is_set() && !note.video_message.is_set());
+    }
+
+    /// A photo, a voice note, a document, and a text forward as what they
+    /// were. A row that is only a label, such as a contact, does not.
+    #[test]
+    fn a_forward_keeps_the_kind_of_each_message() {
+        let mut image = wa::message::ImageMessage::default();
+        downloadable!(image);
+        image.mimetype = Some("image/png".into());
+        image.file_length = Some(1000);
+        let mut photo = wa::Message::default();
+        photo.image_message = whatsapp_rust::waproto::protobuf::MessageField::some(image);
+        let out = forward_source(&cached(photo)).expect("a forward");
+        let image = out.image_message.as_option().expect("a photo");
+        assert_eq!(image.mimetype.as_deref(), Some("image/png"));
+        assert_eq!(image.caption, None, "the label is not a caption");
+
+        let mut audio = wa::message::AudioMessage::default();
+        downloadable!(audio);
+        audio.ptt = Some(true);
+        audio.seconds = Some(4);
+        let mut voice = wa::Message::default();
+        voice.audio_message = whatsapp_rust::waproto::protobuf::MessageField::some(audio);
+        let out = forward_source(&cached(voice)).expect("a forward");
+        let audio = out.audio_message.as_option().expect("a voice note");
+        assert_eq!((audio.ptt, audio.seconds), (Some(true), Some(4)));
+        assert_eq!(audio.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
+
+        let mut file = wa::message::DocumentMessage::default();
+        downloadable!(file);
+        file.mimetype = Some("application/pdf".into());
+        file.file_name = Some("plan.pdf".into());
+        file.file_length = Some(5000);
+        let mut document = wa::Message::default();
+        document.document_message = whatsapp_rust::waproto::protobuf::MessageField::some(file);
+        let out = forward_source(&cached(document)).expect("a forward");
+        let file = out.document_message.as_option().expect("a document");
+        assert_eq!(file.file_name.as_deref(), Some("plan.pdf"));
+        assert_eq!(file.mimetype.as_deref(), Some("application/pdf"));
+        assert_eq!(file.caption, None, "the name is not a caption");
+
+        let out = forward_source(&cached(wa::Message::text("hi"))).expect("a forward");
+        assert_eq!(out.text_content(), Some("hi"));
+
+        // A video larger than the helper keeps, with a caption, does not
+        // go out as its caption only.
+        let huge = cached(video_message(video_with(|video| {
+            video.caption = Some("look".into());
+            video.file_length = Some(u64::MAX);
+        })));
+        assert_eq!(huge.body, "look");
+        assert!(forward_source(&huge).is_none());
+
+        let mut contact = wa::Message::default();
+        contact.contact_message = whatsapp_rust::waproto::protobuf::MessageField::some(
+            wa::message::ContactMessage::default(),
+        );
+        assert!(forward_source(&cached(contact)).is_none());
+    }
+
     /// A video message has a download reference, its length, its size, and
     /// its thumbnail. A GIF is a normal clip with its own label. A caption
     /// is the body.
@@ -1732,7 +2007,7 @@ mod tests {
         let mut sticker = wa::message::StickerMessage::default();
         downloadable!(sticker);
         sticker.file_length = Some(40_000);
-        let reference = media_ref(MediaClass::Sticker, &sticker).expect("a reference");
+        let reference = media_ref(MediaClass::Sticker, &sticker, None).expect("a reference");
         let params = download_params(&reference).expect("values");
         assert_eq!(params.direct_path(), Some("/v/t62/fixture.enc"));
         assert_eq!(params.media_key(), Some(&[7; 32][..]));

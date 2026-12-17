@@ -32,9 +32,9 @@ use crate::SecretText;
 /// [`WireCommand::MarkRead`]. Version 12 adds
 /// [`WireCommand::SetAutoDownload`]. Version 13 adds
 /// [`WireReaction::names`]. Version 14 adds [`WireMessage::reply_quote`].
-/// Version 15 adds [`WireMessage::link_preview`]. An older peer cannot read
-/// those lines.
-pub const PROTOCOL_VERSION: u32 = 15;
+/// Version 15 adds [`WireMessage::link_preview`]. Version 16 adds
+/// [`WireCommand::ForwardMessages`]. An older peer cannot read those lines.
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// One unreadable stretch on a history page.
 ///
@@ -194,6 +194,14 @@ pub enum WireCommand {
     MarkRead {
         conversation_id: String,
     },
+    /// Send copies of messages of one chat to another chat of the same
+    /// account, with their media. The helper sends a notice when it is
+    /// done, or `CommandFailed`.
+    ForwardMessages {
+        from_conversation_id: String,
+        message_ids: Vec<String>,
+        to_conversation_id: String,
+    },
     /// Photos download by themselves also for a chat that is not open
     /// (`on`), or only for the open chat. The app sends it again after a
     /// restart of the helper.
@@ -248,6 +256,7 @@ impl WireCommand {
             Self::SendMedia { .. } => "send_media",
             Self::ViewChat { .. } => "view_chat",
             Self::MarkRead { .. } => "mark_read",
+            Self::ForwardMessages { .. } => "forward_messages",
             Self::SetAutoDownload { .. } => "set_auto_download",
             Self::DownloadVoice { .. } => "download_voice",
             Self::DownloadVideo { .. } => "download_video",

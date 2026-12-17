@@ -143,6 +143,18 @@ pub(crate) fn command_to_wire(
         } => WireCommand::MarkRead {
             conversation_id: conversation_id.clone(),
         },
+        // A helper chat has no topics.
+        AdapterCommand::ForwardMessages {
+            from_conversation_id,
+            message_ids,
+            to_conversation_id,
+            to_topic: crate::ForwardTopic::Chat,
+            ..
+        } => WireCommand::ForwardMessages {
+            from_conversation_id: from_conversation_id.clone(),
+            message_ids: message_ids.clone(),
+            to_conversation_id: to_conversation_id.clone(),
+        },
         AdapterCommand::SetAutoDownload { on, .. } => WireCommand::SetAutoDownload { on: *on },
         AdapterCommand::WhatsAppAcknowledgeRisk | AdapterCommand::SignalAcknowledgeNotice => {
             WireCommand::AcknowledgeGate
@@ -183,7 +195,6 @@ pub(crate) fn command_to_wire(
         | AdapterCommand::DownloadFile { .. }
         // A helper has no edit yet (#519, #520).
         | AdapterCommand::EditMessage { .. }
-        // A helper has no forward yet (#533, #534).
         | AdapterCommand::ForwardMessages { .. }
         // A helper sends no typing state yet (#524, #525).
         | AdapterCommand::SetTyping { .. }
@@ -292,6 +303,17 @@ pub(crate) fn command_from_wire(
         WireCommand::MarkRead { conversation_id } => AdapterCommand::MarkRead {
             protocol,
             conversation_id,
+        },
+        WireCommand::ForwardMessages {
+            from_conversation_id,
+            message_ids,
+            to_conversation_id,
+        } => AdapterCommand::ForwardMessages {
+            protocol,
+            from_conversation_id,
+            message_ids,
+            to_conversation_id,
+            to_topic: crate::ForwardTopic::Chat,
         },
         WireCommand::SetAutoDownload { on } => AdapterCommand::SetAutoDownload { protocol, on },
         WireCommand::AcknowledgeGate => match protocol {
@@ -1874,6 +1896,13 @@ mod tests {
             AdapterCommand::MarkRead {
                 protocol,
                 conversation_id: CHAT.into(),
+            },
+            AdapterCommand::ForwardMessages {
+                protocol,
+                from_conversation_id: CHAT.into(),
+                message_ids: vec!["m1".into(), "m2".into()],
+                to_conversation_id: "wa:other@s.whatsapp.net".into(),
+                to_topic: crate::ForwardTopic::Chat,
             },
             AdapterCommand::SetAutoDownload { protocol, on: true },
             AdapterCommand::WhatsAppAcknowledgeRisk,
