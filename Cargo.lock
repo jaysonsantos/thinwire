@@ -4468,6 +4468,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "libsignal-service"
+version = "0.1.0"
+source = "git+https://github.com/whisperfish/libsignal-service-rs?rev=e4b545d588102fb21782c88cfef8e2e9f29d45d4#e4b545d588102fb21782c88cfef8e2e9f29d45d4"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "async-trait",
+ "base64 0.22.1",
+ "bincode",
+ "bytes",
+ "cbc",
+ "chrono",
+ "ctr",
+ "derive_more",
+ "futures",
+ "hex",
+ "hkdf",
+ "hmac",
+ "libsignal-account-keys",
+ "libsignal-core",
+ "libsignal-net-grpc",
+ "libsignal-protocol",
+ "phonenumber",
+ "prost",
+ "prost-build",
+ "rand 0.9.5",
+ "reqwest",
+ "reqwest-websocket",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "signal-crypto",
+ "thiserror 2.0.20",
+ "tokio",
+ "tonic",
+ "tracing",
+ "tracing-futures",
+ "url",
+ "usernames",
+ "uuid",
+ "zkgroup",
+]
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6047,7 +6092,34 @@ dependencies = [
  "derive_more",
  "futures",
  "hex",
- "libsignal-service",
+ "libsignal-service 0.1.0 (git+https://github.com/whisperfish/libsignal-service-rs?rev=bd40cb49a66c770c27f9f41fd3df029d068de025)",
+ "mime",
+ "percent-encoding",
+ "rand 0.9.5",
+ "regex",
+ "reqwest",
+ "scraper",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "presage"
+version = "0.8.0-dev"
+source = "git+https://github.com/whisperfish/presage?rev=81815abf15f7c7efe476f7476481a86171cd2e40#81815abf15f7c7efe476f7476481a86171cd2e40"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "derive_more",
+ "futures",
+ "hex",
+ "libsignal-service 0.1.0 (git+https://github.com/whisperfish/libsignal-service-rs?rev=e4b545d588102fb21782c88cfef8e2e9f29d45d4)",
  "mime",
  "percent-encoding",
  "rand 0.9.5",
@@ -6072,7 +6144,7 @@ dependencies = [
  "bytes",
  "chrono",
  "libsqlite3-sys",
- "presage",
+ "presage 0.8.0-dev (git+https://github.com/whisperfish/presage?rev=529da9b18d96e3b7880bf66db45fa460d546dde3)",
  "prost",
  "serde_json",
  "sqlx",
@@ -8365,7 +8437,7 @@ dependencies = [
  "futures",
  "libsqlite3-sys",
  "log",
- "presage",
+ "presage 0.8.0-dev (git+https://github.com/whisperfish/presage?rev=81815abf15f7c7efe476f7476481a86171cd2e40)",
  "presage-store-sqlite",
  "rusqlite",
  "sha2 0.11.1",
