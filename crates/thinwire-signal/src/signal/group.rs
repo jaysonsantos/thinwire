@@ -82,7 +82,7 @@ pub(crate) fn group_id(master_key: &[u8]) -> String {
     format!("{GROUP_PREFIX}{}", hex(&digest[..16]))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

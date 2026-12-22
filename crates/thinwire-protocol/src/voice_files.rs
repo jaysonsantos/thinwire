@@ -271,6 +271,25 @@ fn absolute(path: &Path) -> Result<AudioPath, StoreError> {
     AudioPath::new(absolute.to_string_lossy().into_owned()).ok_or(StoreError)
 }
 
+/// Delete the audio file and the video file of `file_id` in `dir`. A file
+/// that is not there is fine.
+///
+/// # Errors
+///
+/// [`StoreError`] when a file stays, for example on Windows while a program
+/// plays it.
+pub fn remove(dir: &Path, file_id: i32) -> Result<(), StoreError> {
+    let mut stays = false;
+    for suffix in [AUDIO_SUFFIX, VIDEO_SUFFIX] {
+        match std::fs::remove_file(dir.join(format!("{file_id}.{suffix}"))) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => stays = true,
+        }
+    }
+    if stays { Err(StoreError) } else { Ok(()) }
+}
+
 /// Delete every file in `dir`. A missing folder is fine. A file that cannot
 /// be deleted stays: the log line has no path.
 pub fn clear(dir: &Path) {
@@ -323,6 +342,23 @@ mod tests {
             .join(format!("{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn a_remove_deletes_only_the_files_of_its_handle() {
+        let dir = folder("remove");
+        store(&dir, 7, b"audio").expect("audio");
+        store_video(&dir, 7, b"video").expect("video");
+        store(&dir, 8, b"other").expect("other");
+        remove(&dir, 7).expect("removed");
+        remove(&dir, 7).expect("a missing file is fine");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .expect("folder")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("8.audio")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The name of a document comes from another person. The file name

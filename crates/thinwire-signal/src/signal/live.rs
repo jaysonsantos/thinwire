@@ -1637,7 +1637,11 @@ async fn run_linked(
     // The messages whose timer ended while the app was closed go first.
     let mut expiry = Expiry::default();
     if let Some(now) = unix_now_millis() {
-        sweep_expired(manager.store(), &mut expiry, now).await;
+        load_expiry(manager.store(), &store_url, &mut expiry, now).await;
+        // A chat that opened before this link has no job in the queue.
+        if let Some(viewed) = session.viewed() {
+            expiry.read_chat(&viewed, u64::MAX, now);
+        }
     }
     let marks_before = marks.clone();
     let (mut known, mut group_titles) = match publish_chats(
@@ -1664,6 +1668,11 @@ async fn run_linked(
     let mut names = contact_names(&manager, &session).await;
     // The ACI of this account names its own messages in reactions and quotes.
     let own_aci = manager.registration_data().service_ids.aci.to_string();
+    let own_number = manager.registration_data().phone_number.to_string();
+    let own = Own {
+        aci: &own_aci,
+        number: &own_number,
+    };
     session.set_own_aci(own_aci.clone());
     emit_status(
         &events,
@@ -1739,6 +1748,8 @@ async fn run_linked(
         {
             let mut incoming = std::pin::pin!(stream);
             loop {
+                // The changes of the last message or command.
+                save_timers(&store_url, &mut expiry, false).await;
                 if !session.is_current(token) {
                     break;
                 }
@@ -1752,7 +1763,7 @@ async fn run_linked(
                         break;
                     }
                     () = until_due(expiry.next_due()) => {
-                        expire_due(
+                        let gone = expire_due(
                             manager.store(),
                             &events,
                             &mut expiry,
@@ -1760,9 +1771,11 @@ async fn run_linked(
                             &group_titles,
                             &mut rows,
                             &unread,
+                            &own_aci,
                             unix_now_millis().unwrap_or(0),
                         )
                         .await;
+                        drop_media(&session, &gone);
                     }
                     item = incoming.next() => {
                         // `receive_messages` yields `Received`, not `Result`.
@@ -1820,7 +1833,7 @@ async fn run_linked(
                                         &events,
                                         content.as_ref(),
                                         &mut marks,
-                                        &own_aci,
+                                        own,
                                         now,
                                     )
                                     .await;
@@ -1829,7 +1842,9 @@ async fn run_linked(
                                         content.as_ref(),
                                         &own_aci,
                                     ));
+                                    let mut gone = std::mem::take(&mut deleted.gone);
                                     for removed in &deleted.removed {
+                                        gone.extend(rows_of(&removed.messages, &own_aci));
                                         after_removed(
                                             manager.store(),
                                             &events,
@@ -1842,6 +1857,10 @@ async fn run_linked(
                                         )
                                         .await;
                                     }
+                                    for id in &gone {
+                                        expiry.forget(id);
+                                    }
+                                    drop_media(&session, &gone);
                                     for chat in &deleted.chats {
                                         forget_chat(
                                             &session,
@@ -1856,15 +1875,14 @@ async fn run_linked(
                                     if deleted.marks_changed {
                                         write_deleted_chats(&store_url, &marks).await;
                                     }
-                                    for chat in apply_read_sync(
+                                    start_read_timers(&mut expiry, content.as_ref(), &read_book, now);
+                                    apply_read_sync(
                                         &events,
                                         content.as_ref(),
                                         &mut read_book,
                                         &mut unread,
                                         &mut rows,
-                                    ) {
-                                        expiry.read_chat(&chat, now);
-                                    }
+                                    );
                                     let chat = live_chat_id(content.as_ref());
                                     let before = chat
                                         .as_deref()
@@ -1969,7 +1987,15 @@ async fn run_linked(
                 )
                 .await;
                 if let Ok(millis) = sent {
-                    track_own_send(&manager, &session, &mut expiry, &conversation_id, millis).await;
+                    track_own_send(
+                        &manager,
+                        &session,
+                        &mut expiry,
+                        &conversation_id,
+                        &own_aci,
+                        millis,
+                    )
+                    .await;
                     if marks.unmark(&conversation_id) {
                         write_deleted_chats(&store_url, &marks).await;
                     }
@@ -2041,13 +2067,13 @@ async fn run_linked(
                 }
                 if let Some(id) = conversation_id.as_deref() {
                     read_book.clear(id);
-                    expiry.read_chat(id, unix_now_millis().unwrap_or(0));
+                    expiry.read_chat(id, u64::MAX, unix_now_millis().unwrap_or(0));
                 }
                 clear_viewed(&events, &mut unread, &mut rows, conversation_id);
             }
             Some(WorkerJob::MarkRead(conversation_id)) => {
                 read_book.clear(&conversation_id);
-                expiry.read_chat(&conversation_id, unix_now_millis().unwrap_or(0));
+                expiry.read_chat(&conversation_id, u64::MAX, unix_now_millis().unwrap_or(0));
                 clear_viewed(&events, &mut unread, &mut rows, Some(conversation_id));
             }
             Some(WorkerJob::React {
@@ -2136,6 +2162,10 @@ async fn run_linked(
             }
             None => {}
         }
+    }
+    // An unlink deletes the store, so nothing goes into it now.
+    if !matches!(ended, LinkedEnd::Superseded) {
+        save_timers(&store_url, &mut expiry, false).await;
     }
     session.active.store(false, Ordering::SeqCst);
     *session.outbound.lock().expect("outbound") = None;
@@ -3665,10 +3695,9 @@ fn apply_read_sync(
     book: &mut super::read_sync::ReadBook,
     unread: &mut HashMap<String, u32>,
     rows: &mut HashMap<String, Conversation>,
-) -> Vec<String> {
-    let mut read_chats = Vec::new();
+) {
     let ContentBody::SynchronizeMessage(sync) = &content.body else {
-        return read_chats;
+        return;
     };
     for read in &sync.read {
         let (Some(sender), Some(millis)) = (read_sender(read), read.timestamp) else {
@@ -3685,11 +3714,37 @@ fn apply_read_sync(
             row.unread = count;
             emit_conversation(events, row.clone());
         }
-        if !read_chats.contains(&chat) {
-            read_chats.push(chat);
+    }
+}
+
+/// Another device of the account read messages: the timers of these messages
+/// and of the older ones of their chats start. The start is the time of the
+/// sync message, because the read can be from a time when the app was closed.
+/// Call it before [`apply_read_sync`]: that takes the read messages out of
+/// `unread`.
+fn start_read_timers(
+    book: &mut Expiry,
+    content: &Content,
+    unread: &super::read_sync::ReadBook,
+    now: u64,
+) {
+    let ContentBody::SynchronizeMessage(sync) = &content.body else {
+        return;
+    };
+    let at = match content_millis(content) {
+        0 => now,
+        at => at.min(now),
+    };
+    for read in &sync.read {
+        let (Some(sender), Some(millis)) = (read_sender(read), read.timestamp) else {
+            continue;
+        };
+        book.read_message(&signal_message_id(millis, &sender), at);
+        // A message with no timer can stand after older ones that have one.
+        if let Some(chat) = unread.chat_of(&sender, millis) {
+            book.read_chat(chat, millis, at);
         }
     }
-    read_chats
 }
 
 fn remember_row(rows: &mut HashMap<String, Conversation>, conversation: &Conversation) {
@@ -4764,6 +4819,20 @@ fn download_clip<Refused>(
         if video {
             session.media().end_video(clip.file_id);
         }
+        // The message can go away during the download. Then its file goes too.
+        let kept = if video {
+            session.media().video(clip.file_id).is_some()
+        } else {
+            session.media().voice(clip.file_id).is_some()
+        };
+        if !kept && thinwire_protocol::voice_files::remove(&dir, clip.file_id).is_err() {
+            tracing::warn!("the media file of a deleted message could not be deleted");
+        }
+        let stored = if kept {
+            stored
+        } else {
+            Err(thinwire_protocol::voice_files::StoreError)
+        };
         if session.is_current(token) {
             clip.answer(&events, stored);
         }
@@ -4772,9 +4841,16 @@ fn download_clip<Refused>(
 
 // region: disappearing messages and deleted chats
 
-/// The timers of the messages that this run knows: the thread and the sent
-/// time of each message, for the delete in the store.
-type Expiry = super::expire::ExpiryBook<(Thread, u64)>;
+/// The timers of the messages, with the thread of each message for the
+/// delete in the store.
+type Expiry = super::expire::ExpiryBook<Thread>;
+
+/// This account: its ACI, and its phone number (`+` and digits).
+#[derive(Clone, Copy)]
+struct Own<'a> {
+    aci: &'a str,
+    number: &'a str,
+}
 
 /// The timer of a message in milliseconds, and the start that a sync
 /// transcript gives. `None` for a message with no timer.
@@ -4805,64 +4881,63 @@ fn shows_row(content: &Content) -> bool {
     .is_some()
 }
 
-/// A stored message with a timer: its timer runs from its start, or the
-/// message leaves the store when it is due. Returns `false` when the message
-/// left the store.
-async fn track_stored(
-    store: &mut SqliteStore,
+/// A message with a timer, and when that timer starts.
+fn track(
     book: &mut Expiry,
     content: &Content,
-    now: u64,
-) -> bool {
-    let Some((timer, transcript)) = timer_of(content).filter(|_| shows_row(content)) else {
-        return true;
+    start: impl FnOnce(u64, Option<u64>) -> Option<u64>,
+) {
+    let Some((timer_ms, transcript)) = timer_of(content).filter(|_| shows_row(content)) else {
+        return;
     };
-    let (Some(chat), Ok(thread)) = (live_chat_id(content), Thread::try_from(content)) else {
-        return true;
+    let (Some(chat), Ok(target)) = (live_chat_id(content), Thread::try_from(content)) else {
+        return;
     };
-    let (millis, id) = content_history_key(content);
-    if book.knows(&chat, &id) {
-        return true;
-    }
-    let start = super::expire::stored_start(millis, transcript);
-    if start.saturating_add(timer) <= now {
-        if store.delete_message(&thread, millis).await.is_err() {
-            tracing::warn!("signal could not delete a disappearing message");
-        }
-        return false;
-    }
-    book.start(&chat, &id, start, timer, (thread, millis));
-    true
+    let (sent, id) = content_history_key(content);
+    book.add(super::expire::Timed {
+        chat,
+        id,
+        sent,
+        timer_ms,
+        start: start(sent, transcript),
+        target,
+    });
 }
 
 /// A live message with a timer. An own message starts its timer now. A
 /// message of another person starts it when its chat is read: at once when
 /// the chat is open.
 fn track_live(book: &mut Expiry, content: &Content, viewed: Option<&str>, now: u64) {
-    let Some((timer, transcript)) = timer_of(content).filter(|_| shows_row(content)) else {
-        return;
-    };
-    let (Some(chat), Ok(thread)) = (live_chat_id(content), Thread::try_from(content)) else {
-        return;
-    };
-    let (millis, id) = content_history_key(content);
-    match &content.body {
-        ContentBody::DataMessage(_) if viewed != Some(chat.as_str()) => {
-            book.wait(&chat, &id, timer, (thread, millis));
+    let inbound = matches!(&content.body, ContentBody::DataMessage(_));
+    let open = viewed.is_some() && viewed == live_chat_id(content).as_deref();
+    track(book, content, |sent, transcript| {
+        if inbound {
+            open.then_some(now)
+        } else {
+            Some(super::expire::stored_start(sent, transcript))
         }
-        ContentBody::DataMessage(_) => book.start(&chat, &id, now, timer, (thread, millis)),
-        _ => {
-            let start = super::expire::stored_start(millis, transcript);
-            book.start(&chat, &id, start, timer, (thread, millis));
-        }
-    }
+    });
 }
 
-/// Look at each stored message of every chat one time for each link. A
-/// message whose timer ended while the app was closed leaves the store, and
-/// the timer of each other message runs.
-async fn sweep_expired(store: &SqliteStore, book: &mut Expiry, now: u64) {
-    let mut store = store.clone();
+/// The newest messages of each chat that a link looks at for a message with
+/// no timer record: the app can stop between the message and its record.
+const RECENT_MESSAGES: u64 = 20;
+
+/// Read the timers at a link. A message whose timer ended while the app was
+/// closed leaves the store.
+///
+/// The store has one record for each message with a timer. The first link of
+/// a version with these records looks at every stored message, and there a
+/// message of another person counts from its sent time, because no record
+/// says when it was read. A later link looks at the newest messages only:
+/// a message of another person with no record there was not read.
+async fn load_expiry(store: &SqliteStore, url: &str, book: &mut Expiry, now: u64) {
+    let Ok(ready) = load_timers(url, book).await else {
+        // With no records, a look at every message would take away messages
+        // that wait for a read. The next link reads the records again.
+        tracing::warn!("signal could not read the timers of disappearing messages");
+        return;
+    };
     let mut threads = Vec::new();
     if let Ok(contacts) = store.contacts().await {
         for contact in contacts.flatten() {
@@ -4875,14 +4950,170 @@ async fn sweep_expired(store: &SqliteStore, book: &mut Expiry, now: u64) {
         }
     }
     for thread in threads {
-        let Ok(messages) = store.messages(&thread, ..).await else {
+        let mut range = presage::store::MessagesQueryParams::from(..);
+        if ready {
+            range = range.limit(RECENT_MESSAGES);
+        }
+        let Ok(messages) = store.messages(&thread, range).await else {
             continue;
         };
-        let messages: Vec<Content> = messages.flatten().collect();
-        for content in &messages {
-            track_stored(&mut store, book, content, now).await;
+        for content in messages.flatten() {
+            let inbound = matches!(&content.body, ContentBody::DataMessage(_));
+            track(book, &content, |sent, transcript| {
+                (!(ready && inbound)).then(|| super::expire::stored_start(sent, transcript))
+            });
         }
     }
+    let mut store = store.clone();
+    for due in book.take_due(now) {
+        delete_expired(&mut store, &due).await;
+    }
+    save_timers(url, book, !ready).await;
+}
+
+async fn delete_expired(store: &mut SqliteStore, due: &super::expire::Timed<Thread>) {
+    if store.delete_message(&due.target, due.sent).await.is_err() {
+        tracing::warn!("signal could not delete a disappearing message");
+    }
+}
+
+/// The name of a thread in a timer record: the service id of a person, or
+/// the master key of a group. The store is encrypted and has both already.
+fn thread_name(thread: &Thread) -> String {
+    match thread {
+        Thread::Contact(id) => format!("c:{}", id.service_id_string()),
+        Thread::Group(key) => format!("g:{}", super::group::hex(key)),
+    }
+}
+
+fn thread_of_name(name: &str) -> Option<Thread> {
+    match name.split_once(':')? {
+        ("c", id) => ServiceId::parse_from_service_id_string(id).map(Thread::Contact),
+        ("g", hex) => {
+            if hex.len() != 64 || !hex.is_ascii() {
+                return None;
+            }
+            let mut key = [0_u8; 32];
+            for (index, byte) in key.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok()?;
+            }
+            Some(Thread::Group(key))
+        }
+        _ => None,
+    }
+}
+
+/// Read the timer records into `book`. `true` when an earlier link looked at
+/// every stored message.
+async fn load_timers(url: &str, book: &mut Expiry) -> Result<bool, ()> {
+    let pool = open_kv_write(url).await?;
+    let read: Result<(Vec<Vec<u8>>, bool), ()> = async {
+        let rows: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT value FROM kv WHERE substr(key, 1, length(?1)) = ?1")
+                .bind(super::expire::TIMER_KEY)
+                .fetch_all(&pool)
+                .await
+                .map_err(|_| ())?;
+        let ready: Option<Vec<u8>> = sqlx::query_scalar("SELECT value FROM kv WHERE key = ?")
+            .bind(super::expire::READY_KEY)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|_| ())?;
+        Ok((rows, ready.is_some()))
+    }
+    .await;
+    pool.close().await;
+    let (rows, ready) = read?;
+    for message in rows
+        .iter()
+        .filter_map(|row| super::expire::decode(row, thread_of_name))
+    {
+        book.load(message);
+    }
+    Ok(ready)
+}
+
+/// Write the changes of `book`. `ready` also writes that every stored
+/// message had its look. After a failure, the next call writes them again.
+async fn save_timers(url: &str, book: &mut Expiry, ready: bool) {
+    if book.changes().is_empty() && !ready {
+        return;
+    }
+    if write_timers(url, book, ready).await.is_ok() {
+        book.saved();
+    } else {
+        tracing::warn!("signal could not save the timers of disappearing messages");
+    }
+}
+
+async fn write_timers(url: &str, book: &Expiry, ready: bool) -> Result<(), ()> {
+    const PUT: &str = "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)";
+    let pool = open_kv_write(url).await?;
+    let wrote: Result<(), sqlx::Error> = async {
+        let mut changes = pool.begin().await?;
+        for (key, change) in book.changes() {
+            let query =
+                match change {
+                    super::expire::Change::Put(message) => sqlx::query(PUT)
+                        .bind(key.as_str())
+                        .bind(super::expire::encode(
+                            message,
+                            &thread_name(&message.target),
+                        )),
+                    super::expire::Change::Remove => {
+                        sqlx::query("DELETE FROM kv WHERE key = ?").bind(key.as_str())
+                    }
+                };
+            query.execute(&mut *changes).await?;
+        }
+        if ready {
+            sqlx::query(PUT)
+                .bind(super::expire::READY_KEY)
+                .bind(b"1".as_slice())
+                .execute(&mut *changes)
+                .await?;
+        }
+        changes.commit().await
+    }
+    .await;
+    pool.close().await;
+    wrote.map_err(|_| ())
+}
+
+/// The files of messages that are gone leave the disk. The window hears of
+/// the remove first and stops a clip that plays. Windows refuses the delete
+/// of an open file, so a file that stays gets some more tries. The next
+/// start empties both folders in each case.
+fn drop_media(session: &Session, message_ids: &[String]) {
+    const TRIES: u32 = 5;
+    let files = session.media().forget(message_ids);
+    let dirs: Vec<std::path::PathBuf> = [super::path::voice_dir(), super::path::video_dir()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if files.is_empty() || dirs.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for _ in 0..TRIES {
+            let (files, dirs) = (files.clone(), dirs.clone());
+            let gone = tokio::task::spawn_blocking(move || {
+                let mut gone = true;
+                for dir in &dirs {
+                    for file_id in &files {
+                        gone &= thinwire_protocol::voice_files::remove(dir, *file_id).is_ok();
+                    }
+                }
+                gone
+            })
+            .await;
+            if matches!(gone, Ok(true)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        tracing::warn!("the media file of a deleted message could not be deleted");
+    });
 }
 
 /// The sleep until the next due message, or no end.
@@ -4895,7 +5126,7 @@ async fn until_due(at: Option<u64>) {
 }
 
 /// The messages whose timer ended leave the store and the window. The row of
-/// each chat shows its newest message that stays.
+/// each chat shows its newest message that stays. Returns the row ids.
 #[allow(
     clippy::too_many_arguments,
     reason = "an expiry refreshes the inbox row from the same maps as a live envelope"
@@ -4908,18 +5139,23 @@ async fn expire_due(
     group_titles: &HashMap<String, String>,
     rows: &mut HashMap<String, Conversation>,
     unread: &HashMap<String, u32>,
+    own_aci: &str,
     now: u64,
-) {
+) -> Vec<String> {
     let mut store = store.clone();
+    let mut gone = Vec::new();
     let mut chats: Vec<(String, Thread, Vec<String>)> = Vec::new();
     for due in book.take_due(now) {
-        let (thread, millis) = due.target;
-        if store.delete_message(&thread, millis).await.is_err() {
-            tracing::warn!("signal could not delete a disappearing message");
-        }
+        delete_expired(&mut store, &due).await;
+        // An own message has two row ids.
+        let ids = match super::react::target_of(&due.id) {
+            Some((millis, Some(author))) => super::react::row_ids(millis, author, own_aci),
+            _ => vec![due.id],
+        };
+        gone.extend(ids.iter().cloned());
         match chats.iter_mut().find(|(chat, _, _)| *chat == due.chat) {
-            Some((_, _, ids)) => ids.push(due.id),
-            None => chats.push((due.chat, thread, vec![due.id])),
+            Some((_, _, known)) => known.extend(ids),
+            None => chats.push((due.chat, due.target, ids)),
         }
     }
     for (chat, thread, ids) in chats {
@@ -4940,6 +5176,7 @@ async fn expire_due(
         )
         .await;
     }
+    gone
 }
 
 /// The row of `chat` shows the newest message that the store still has, or
@@ -4985,10 +5222,36 @@ async fn refresh_preview(
     }
 }
 
-/// The chat id and the thread that a conversation identifier names. A phone
-/// number with no service id is not resolved.
+/// The person with the phone number `number`: this account, or the one
+/// contact that has it. `None` when no contact or more than one has it: a
+/// delete must not guess.
+async fn person_with_number(store: &SqliteStore, own: Own<'_>, number: &str) -> Option<ServiceId> {
+    if number.is_empty() {
+        return None;
+    }
+    if number == own.number {
+        return service_id_of(own.aci);
+    }
+    let mut found = store
+        .contacts()
+        .await
+        .ok()?
+        .flatten()
+        .filter(|contact| {
+            contact
+                .phone_number
+                .as_ref()
+                .is_some_and(|phone| phone.to_string() == number)
+        })
+        .map(|contact| ServiceId::Aci(contact.uuid.into()));
+    let person = found.next()?;
+    found.next().is_none().then_some(person)
+}
+
+/// The chat id and the thread that a conversation identifier names.
 async fn conversation_target(
     store: &SqliteStore,
+    own: Own<'_>,
     identifier: Option<&presage::libsignal_service::proto::ConversationIdentifier>,
 ) -> Option<(String, Thread)> {
     use presage::libsignal_service::proto::conversation_identifier::Identifier;
@@ -5008,7 +5271,10 @@ async fn conversation_target(
                     .then(|| (super::group::group_id(&key), Thread::Group(key)))
             })
         }
-        Identifier::ThreadE164(_) => None,
+        Identifier::ThreadE164(number) => {
+            let person = person_with_number(store, own, number).await?;
+            Some((contact_id(&person), Thread::Contact(person)))
+        }
     }
 }
 
@@ -5020,26 +5286,18 @@ fn group_identifier(master_key: &[u8; 32]) -> [u8; 32] {
 }
 
 /// The author and the sent time of an addressable message.
-fn addressable_target(
+async fn addressable_target(
+    store: &SqliteStore,
+    own: Own<'_>,
     message: &presage::libsignal_service::proto::AddressableMessage,
 ) -> Option<(String, u64)> {
     use presage::libsignal_service::proto::addressable_message::Author;
     let author = match message.author.as_ref()? {
         Author::AuthorServiceId(text) => ServiceId::parse_from_service_id_string(text)?,
         Author::AuthorServiceIdBinary(bytes) => ServiceId::parse_from_service_id_binary(bytes)?,
-        Author::AuthorE164(_) => return None,
+        Author::AuthorE164(number) => person_with_number(store, own, number).await?,
     };
     Some((contact_id(&author), message.sent_timestamp?))
-}
-
-/// The row ids of a message: its sent time and its author. An own message
-/// that the app sent in this run has the id with "me" too.
-fn row_ids(millis: u64, author: &str, own_aci: &str) -> Vec<String> {
-    let mut ids = vec![signal_message_id(millis, author)];
-    if author == own_aci {
-        ids.push(signal_message_id(millis, "me"));
-    }
-    ids
 }
 
 /// The newest stored message of a thread, by sent time.
@@ -5091,6 +5349,14 @@ struct Removed {
     messages: Vec<(String, u64)>,
 }
 
+/// The row ids of `messages`, with both ids of an own message.
+fn rows_of(messages: &[(String, u64)], own_aci: &str) -> Vec<String> {
+    messages
+        .iter()
+        .flat_map(|(author, millis)| super::react::row_ids(*millis, author, own_aci))
+        .collect()
+}
+
 /// What a delete on another device changed.
 #[derive(Default)]
 struct DeleteOutcome {
@@ -5099,16 +5365,15 @@ struct DeleteOutcome {
     /// Chats that keep their row and lost messages: their row shows the
     /// newest message that stays.
     removed: Vec<Removed>,
+    /// The row ids of the messages of the chats that left.
+    gone: Vec<String>,
     /// The deleted-chat marks changed and must be saved.
     marks_changed: bool,
 }
 
 /// Send the remove of `messages` to the window.
 fn emit_removed(events: &EventTx, chat: &str, messages: &[(String, u64)], own_aci: &str) {
-    let ids: Vec<String> = messages
-        .iter()
-        .flat_map(|(author, millis)| row_ids(*millis, author, own_aci))
-        .collect();
+    let ids = rows_of(messages, own_aci);
     if !ids.is_empty() {
         let _ = events.send(AdapterEvent::MessagesRemoved {
             protocol: ProtocolId::Signal,
@@ -5127,7 +5392,7 @@ async fn apply_delete_for_me(
     events: &EventTx,
     content: &Content,
     marks: &mut super::chat_delete::DeletedChats,
-    own_aci: &str,
+    own: Own<'_>,
     now: u64,
 ) -> DeleteOutcome {
     use presage::libsignal_service::proto::sync_message::Content as SyncContent;
@@ -5139,18 +5404,24 @@ async fn apply_delete_for_me(
         return outcome;
     };
     let mut store = store.clone();
-    // Presage already deleted these messages from the store.
     for deletes in &delete.message_deletes {
-        let Some((chat, thread)) = conversation_target(&store, deletes.conversation.as_ref()).await
+        let Some((chat, thread)) =
+            conversation_target(&store, own, deletes.conversation.as_ref()).await
         else {
             continue;
         };
-        let messages: Vec<(String, u64)> = deletes
-            .messages
-            .iter()
-            .filter_map(addressable_target)
-            .collect();
-        emit_removed(events, &chat, &messages, own_aci);
+        let mut messages: Vec<(String, u64)> = Vec::new();
+        for message in &deletes.messages {
+            if let Some((author, millis)) = addressable_target(&store, own, message).await {
+                // Presage deleted the messages that it could find. It does
+                // not look up a phone number.
+                if store.delete_message(&thread, millis).await.is_err() {
+                    tracing::warn!("signal could not delete a message");
+                }
+                messages.push((author, millis));
+            }
+        }
+        emit_removed(events, &chat, &messages, own.aci);
         outcome.removed.push(Removed {
             chat,
             thread,
@@ -5159,7 +5430,7 @@ async fn apply_delete_for_me(
     }
     for chat_delete in &delete.conversation_deletes {
         let Some((chat, thread)) =
-            conversation_target(&store, chat_delete.conversation.as_ref()).await
+            conversation_target(&store, own, chat_delete.conversation.as_ref()).await
         else {
             continue;
         };
@@ -5172,9 +5443,10 @@ async fn apply_delete_for_me(
         let messages = delete_thread_until(&mut store, &thread, bound).await;
         let full = chat_delete.is_full_delete != Some(false);
         if full && newest_stored(&store, &thread).await.is_none() {
+            outcome.gone.extend(rows_of(&messages, own.aci));
             remove_chat(events, marks, &mut outcome, chat, bound);
         } else {
-            emit_removed(events, &chat, &messages, own_aci);
+            emit_removed(events, &chat, &messages, own.aci);
             outcome.removed.push(Removed {
                 chat,
                 thread,
@@ -5186,7 +5458,7 @@ async fn apply_delete_for_me(
     // has a stored message keeps it and its row.
     for chat_delete in &delete.local_only_conversation_deletes {
         let Some((chat, thread)) =
-            conversation_target(&store, chat_delete.conversation.as_ref()).await
+            conversation_target(&store, own, chat_delete.conversation.as_ref()).await
         else {
             continue;
         };
@@ -5372,26 +5644,29 @@ async fn track_own_send(
     session: &Session,
     expiry: &mut Expiry,
     chat: &str,
+    own_aci: &str,
     millis: u64,
 ) {
-    let Some(thread) = thread_of(chat, session.group_key(chat).await) else {
+    let Some(target) = thread_of(chat, session.group_key(chat).await) else {
         return;
     };
     let timer = manager
         .store()
-        .expire_timer(&thread)
+        .expire_timer(&target)
         .await
         .ok()
         .flatten()
         .and_then(|(seconds, _)| super::expire::timer_ms(Some(seconds)));
-    if let Some(timer) = timer {
-        expiry.start(
-            chat,
-            &signal_message_id(millis, "me"),
-            millis,
-            timer,
-            (thread, millis),
-        );
+    if let Some(timer_ms) = timer {
+        // The id of the stored message, so a page of the store finds it.
+        expiry.add(super::expire::Timed {
+            chat: chat.to_string(),
+            id: signal_message_id(millis, own_aci),
+            sent: millis,
+            timer_ms,
+            start: Some(millis),
+            target,
+        });
     }
 }
 
@@ -11256,6 +11531,11 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         }
     }
 
+    const OWN: Own<'static> = Own {
+        aci: "own",
+        number: "",
+    };
+
     fn ada_thread() -> Thread {
         Thread::Contact(ServiceId::Aci(Uuid::from_u128(9).into()))
     }
@@ -11343,7 +11623,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut marks = super::super::chat_delete::DeletedChats::default();
-        let outcome = apply_delete_for_me(&store, &tx, &delete, &mut marks, "own", 60_000).await;
+        let outcome = apply_delete_for_me(&store, &tx, &delete, &mut marks, OWN, 60_000).await;
         let chat = Uuid::from_u128(9).to_string();
         assert_eq!(outcome.chats, vec![chat.clone()]);
         assert!(outcome.marks_changed);
@@ -11401,7 +11681,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut marks = super::super::chat_delete::DeletedChats::default();
-        let outcome = apply_delete_for_me(&store, &tx, &delete, &mut marks, "own", 60_000).await;
+        let outcome = apply_delete_for_me(&store, &tx, &delete, &mut marks, OWN, 60_000).await;
         let chat = Uuid::from_u128(9).to_string();
         assert!(outcome.chats.is_empty(), "the row stays");
         assert!(!outcome.marks_changed);
@@ -11450,7 +11730,11 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         let mut marks = super::super::chat_delete::DeletedChats::default();
         let chat = Uuid::from_u128(9).to_string();
         // Ada is "own" here, so each id has its "me" form too.
-        let outcome = apply_delete_for_me(&store, &tx, &delete, &mut marks, &chat, 60_000).await;
+        let own = Own {
+            aci: &chat,
+            number: "",
+        };
+        let outcome = apply_delete_for_me(&store, &tx, &delete, &mut marks, own, 60_000).await;
         assert!(outcome.chats.is_empty(), "the row stays");
         assert!(!outcome.marks_changed);
         assert_eq!(
@@ -11527,7 +11811,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
     /// timer ends. A message with no timer stays.
     #[tokio::test]
     async fn a_disappearing_message_leaves_when_its_timer_ends() {
-        let (store, _url, path) = store_with_ada("expire").await;
+        let (store, url, path) = store_with_ada("expire").await;
         let thread = ada_thread();
         for content in [
             timed_envelope(1_000, Some(5)),
@@ -11537,7 +11821,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             store.save_message(&thread, content).await.expect("history");
         }
         let mut book = Expiry::default();
-        sweep_expired(&store, &mut book, 10_000).await;
+        load_expiry(&store, &url, &mut book, 10_000).await;
         assert_eq!(stored_times(&store, &thread).await, vec![3_000, 2_000]);
         assert_eq!(book.next_due(), Some(62_000));
         let chat = Uuid::from_u128(9).to_string();
@@ -11546,19 +11830,25 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         let names = HashMap::new();
         let titles = HashMap::new();
         let unread = HashMap::new();
-        expire_due(
-            &store, &tx, &mut book, &names, &titles, &mut rows, &unread, 61_999,
+        let gone = expire_due(
+            &store, &tx, &mut book, &names, &titles, &mut rows, &unread, "own", 61_999,
         )
         .await;
+        assert!(gone.is_empty());
         assert!(rx.try_recv().is_err(), "nothing is due yet");
-        expire_due(
-            &store, &tx, &mut book, &names, &titles, &mut rows, &unread, 62_000,
+        // Ada is "own" here, so the message has its "me" id too.
+        let gone = expire_due(
+            &store, &tx, &mut book, &names, &titles, &mut rows, &unread, &chat, 62_000,
         )
         .await;
+        let ids = vec![
+            signal_message_id(2_000, &chat),
+            signal_message_id(2_000, "me"),
+        ];
+        assert_eq!(gone, ids);
         assert!(matches!(
             rx.try_recv(),
-            Ok(AdapterEvent::MessagesRemoved { message_ids, .. })
-                if message_ids == vec![signal_message_id(2_000, &chat)]
+            Ok(AdapterEvent::MessagesRemoved { message_ids, .. }) if message_ids == ids
         ));
         assert_eq!(stored_times(&store, &thread).await, vec![3_000]);
         assert_eq!(book.next_due(), None);
@@ -11566,16 +11856,79 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A message that nobody read stays after a restart, and its timer
+    /// starts at the read. A read that started a timer before the restart
+    /// counts from that read.
+    #[tokio::test]
+    async fn the_timers_and_the_waiting_messages_survive_a_restart() {
+        let (store, url, path) = store_with_ada("expire-restart").await;
+        let thread = ada_thread();
+        let chat = Uuid::from_u128(9).to_string();
+        let mut book = Expiry::default();
+        load_expiry(&store, &url, &mut book, 1_000).await;
+        let read = timed_envelope(1_000, Some(100));
+        let waiting = timed_envelope(2_000, Some(5));
+        for content in [&read, &waiting] {
+            store
+                .save_message(&thread, content.clone())
+                .await
+                .expect("history");
+        }
+        track_live(&mut book, &read, Some(&chat), 50_000);
+        track_live(&mut book, &waiting, None, 50_000);
+        save_timers(&url, &mut book, false).await;
+        assert!(book.changes().is_empty(), "the store has each change");
+
+        // The helper starts again one minute later.
+        let mut book = Expiry::default();
+        load_expiry(&store, &url, &mut book, 110_000).await;
+        assert_eq!(stored_times(&store, &thread).await, vec![2_000, 1_000]);
+        assert_eq!(book.next_due(), Some(150_000), "the read time stays");
+        book.read_chat(&chat, u64::MAX, 120_000);
+        assert_eq!(book.next_due(), Some(125_000));
+        save_timers(&url, &mut book, false).await;
+
+        // Both timers end while the app is closed.
+        let mut book = Expiry::default();
+        load_expiry(&store, &url, &mut book, 900_000).await;
+        assert!(stored_times(&store, &thread).await.is_empty());
+        let mut book = Expiry::default();
+        assert_eq!(load_timers(&url, &mut book).await, Ok(true));
+        assert_eq!(book.next_due(), None, "the records are gone too");
+        store.close().await.ok();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The app stopped between a message and its record: the next link finds
+    /// the message, and it waits for a read.
+    #[tokio::test]
+    async fn a_message_with_no_record_waits_for_a_read() {
+        let (store, url, path) = store_with_ada("expire-gap").await;
+        let thread = ada_thread();
+        let mut book = Expiry::default();
+        load_expiry(&store, &url, &mut book, 1_000).await;
+        store
+            .save_message(&thread, timed_envelope(2_000, Some(5)))
+            .await
+            .expect("history");
+        let mut book = Expiry::default();
+        load_expiry(&store, &url, &mut book, 900_000).await;
+        assert_eq!(stored_times(&store, &thread).await, vec![2_000]);
+        assert_eq!(book.next_due(), None);
+        assert!(book.knows(&signal_message_id(2_000, &Uuid::from_u128(9).to_string())));
+        store.close().await.ok();
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// The timer of a live message of another person starts when its chat
-    /// is read. In the open chat it starts at once. An own message starts
-    /// at its send time.
+    /// is read. In the open chat it starts at once.
     #[test]
     fn a_live_message_starts_its_timer_at_the_read() {
         let chat = Uuid::from_u128(9).to_string();
         let mut book = Expiry::default();
         track_live(&mut book, &timed_envelope(1_000, Some(10)), None, 5_000);
         assert_eq!(book.next_due(), None);
-        book.read_chat(&chat, 20_000);
+        book.read_chat(&chat, u64::MAX, 20_000);
         assert_eq!(book.next_due(), Some(30_000));
 
         let mut book = Expiry::default();
@@ -11590,6 +11943,115 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         let mut book = Expiry::default();
         track_live(&mut book, &timed_envelope(1_000, None), Some(&chat), 5_000);
         assert_eq!(book.next_due(), None, "no timer, no expiry");
+    }
+
+    /// A read on the phone starts the timer of that message and of the older
+    /// ones, also of a message from before a restart. The time of the read
+    /// is the time of the sync message.
+    #[test]
+    fn a_read_on_the_phone_starts_the_timers() {
+        let ada = Uuid::from_u128(9).to_string();
+        let mut book = Expiry::default();
+        for millis in [1_000, 2_000, 3_000] {
+            track_live(&mut book, &timed_envelope(millis, Some(10)), None, 5_000);
+        }
+        let mut sync = sync_envelope(Default::default());
+        sync.metadata.client_timestamp =
+            chrono::DateTime::from_timestamp_millis(20_000).expect("time");
+        if let ContentBody::SynchronizeMessage(message) = &mut sync.body {
+            message.content = None;
+            message.read = vec![presage::libsignal_service::proto::sync_message::Read {
+                sender_aci: Some(ada),
+                timestamp: Some(2_000),
+                ..Default::default()
+            }];
+        }
+        let unread = super::super::read_sync::ReadBook::default();
+        start_read_timers(&mut book, &sync, &unread, 90_000);
+        assert_eq!(book.next_due(), Some(30_000));
+        assert_eq!(book.take_due(u64::MAX).len(), 2, "the newest one waits");
+    }
+
+    /// A delete that names the chat and the author by phone number finds the
+    /// contact with that number. A number with no contact changes nothing.
+    #[tokio::test]
+    async fn a_delete_by_phone_number_finds_the_contact() {
+        use presage::libsignal_service::proto::sync_message::DeleteForMe;
+        use presage::libsignal_service::proto::sync_message::delete_for_me::MessageDeletes;
+        use presage::libsignal_service::proto::{
+            AddressableMessage, ConversationIdentifier, addressable_message::Author,
+            conversation_identifier::Identifier,
+        };
+        let (mut store, _url, path) = store_with_ada("delete-number").await;
+        let mut ada = store
+            .contacts()
+            .await
+            .expect("contacts")
+            .flatten()
+            .next()
+            .expect("ada");
+        ada.phone_number = "+4915112345678".parse().ok();
+        assert!(ada.phone_number.is_some());
+        store.save_contact(&ada).await.expect("contact");
+        let thread = ada_thread();
+        store
+            .save_message(&thread, envelope_at(Uuid::from_u128(9), "old", 1_000))
+            .await
+            .expect("history");
+        let delete = |number: &str| {
+            sync_envelope(DeleteForMe {
+                message_deletes: vec![MessageDeletes {
+                    conversation: Some(ConversationIdentifier {
+                        identifier: Some(Identifier::ThreadE164(number.into())),
+                    }),
+                    messages: vec![AddressableMessage {
+                        author: Some(Author::AuthorE164(number.into())),
+                        sent_timestamp: Some(1_000),
+                    }],
+                }],
+                ..Default::default()
+            })
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut marks = super::super::chat_delete::DeletedChats::default();
+        apply_delete_for_me(
+            &store,
+            &tx,
+            &delete("+4915100000000"),
+            &mut marks,
+            OWN,
+            60_000,
+        )
+        .await;
+        assert!(rx.try_recv().is_err(), "an unknown number changes nothing");
+        assert_eq!(stored_times(&store, &thread).await, vec![1_000]);
+        apply_delete_for_me(
+            &store,
+            &tx,
+            &delete("+4915112345678"),
+            &mut marks,
+            OWN,
+            60_000,
+        )
+        .await;
+        let chat = Uuid::from_u128(9).to_string();
+        assert_eq!(
+            removed_ids(&mut rx),
+            vec![vec![signal_message_id(1_000, &chat)]]
+        );
+        assert!(stored_times(&store, &thread).await.is_empty());
+        store.close().await.ok();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_thread_name_reads_back() {
+        for thread in [ada_thread(), Thread::Group([0xa5; 32])] {
+            assert_eq!(thread_of_name(&thread_name(&thread)), Some(thread));
+        }
+        for name in ["", "c:", "g:12", "x:1"] {
+            assert_eq!(thread_of_name(name), None, "{name}");
+        }
     }
 
     // endregion

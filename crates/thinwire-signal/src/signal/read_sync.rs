@@ -49,19 +49,23 @@ impl ReadBook {
         removed
     }
 
-    /// Another device read the message of `sender` sent at `millis`.
-    /// Returns the chat and the count of its messages that stay unread, or
-    /// `None` when no unread message of this run matches.
-    pub(crate) fn read(&mut self, sender: &str, millis: u64) -> Option<(String, u32)> {
-        let chat = self
-            .chats
+    /// The chat of the unread message of `sender` sent at `millis`.
+    pub(crate) fn chat_of(&self, sender: &str, millis: u64) -> Option<&str> {
+        self.chats
             .iter()
             .find(|(_, unread)| {
                 unread
                     .iter()
                     .any(|(from, sent)| from == sender && *sent == millis)
             })
-            .map(|(chat, _)| chat.clone())?;
+            .map(|(chat, _)| chat.as_str())
+    }
+
+    /// Another device read the message of `sender` sent at `millis`.
+    /// Returns the chat and the count of its messages that stay unread, or
+    /// `None` when no unread message of this run matches.
+    pub(crate) fn read(&mut self, sender: &str, millis: u64) -> Option<(String, u32)> {
+        let chat = self.chat_of(sender, millis)?.to_string();
         let unread = self.chats.get_mut(&chat)?;
         unread.retain(|(_, sent)| *sent > millis);
         let left = u32::try_from(unread.len()).unwrap_or(u32::MAX);

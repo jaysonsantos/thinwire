@@ -292,6 +292,29 @@ impl MediaBook {
         self.lock().videos.get(&file_id).cloned()
     }
 
+    /// These messages are gone: their photos, their waiting downloads, and
+    /// their handles go too. Returns the handles whose file can be on disk.
+    pub(super) fn forget(&self, message_ids: &[String]) -> Vec<i32> {
+        let mut book = self.lock();
+        let mut files = Vec::new();
+        for id in message_ids {
+            let file_id = voice_file_id(id);
+            let voice = book.voices.remove(&file_id).is_some();
+            let video = book.videos.remove(&file_id).is_some();
+            if voice || video {
+                files.push(file_id);
+            }
+            if book.photos.remove(id).is_some() {
+                book.order.retain(|known| known != id);
+            }
+        }
+        for jobs in book.waiting.values_mut() {
+            jobs.retain(|job| !message_ids.contains(&job.message.id));
+        }
+        book.waiting.retain(|_, jobs| !jobs.is_empty());
+        files
+    }
+
     /// A download of the video `file_id` starts. `false`: one already runs,
     /// and its answer is the answer for this request too.
     pub(super) fn start_video(&self, file_id: i32) -> bool {
@@ -415,6 +438,28 @@ mod tests {
         assert_eq!(label(Kind::Voice), "[voice message]");
         assert_eq!(voice_file_id("m1"), voice_file_id("m1"));
         assert!(voice_file_id("m1") > 0);
+    }
+
+    /// A message that is gone has no handle and no photo that comes later.
+    #[test]
+    fn a_gone_message_leaves_the_book() {
+        let book = MediaBook::default();
+        let mut voice = message("v1");
+        book.dress(&mut voice, &[pointer("audio/aac", 1)], None, None);
+        let mut kept = message("v2");
+        book.dress(&mut kept, &[pointer("audio/aac", 1)], None, None);
+        let mut photo = message("p1");
+        book.dress(&mut photo, &[pointer("image/jpeg", 0)], None, None);
+        let job = book.take_jobs("signal:chat").remove(0);
+        let mut later = message("p2");
+        book.dress(&mut later, &[pointer("image/jpeg", 0)], None, None);
+        let gone = ["v1", "p1", "p2"].map(str::to_string);
+        assert_eq!(book.forget(&gone), vec![voice_file_id("v1")]);
+        assert!(book.voice(voice_file_id("v1")).is_none());
+        assert!(book.voice(voice_file_id("v2")).is_some());
+        assert!(book.waiting_chats().is_empty());
+        assert!(book.finish(job, None).is_none());
+        assert!(book.lock().photos.is_empty(), "a late download adds no row");
     }
 
     /// A new photo waits in the queue of its chat. Its row comes back with
