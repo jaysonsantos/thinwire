@@ -1634,10 +1634,17 @@ async fn run_linked(
     let mut read_book = super::read_sync::ReadBook::default();
     // The chats that the user deleted on another device stay out of the list.
     let mut marks = read_deleted_chats(&store_url).await;
+    // The ACI of this account names its own messages in reactions and quotes.
+    let own_aci = manager.registration_data().service_ids.aci.to_string();
+    let own_number = manager.registration_data().phone_number.to_string();
+    let own = Own {
+        aci: &own_aci,
+        number: &own_number,
+    };
     // The messages whose timer ended while the app was closed go first.
     let mut expiry = Expiry::default();
     if let Some(now) = unix_now_millis() {
-        load_expiry(manager.store(), &store_url, &mut expiry, now).await;
+        load_expiry(manager.store(), &store_url, &mut expiry, &own_aci, now).await;
         // A chat that opened before this link has no job in the queue.
         if let Some(viewed) = session.viewed() {
             expiry.read_chat(&viewed, u64::MAX, now);
@@ -1666,13 +1673,6 @@ async fn run_linked(
     }
     start_avatar_fetches(&manager, &session, token, &events);
     let mut names = contact_names(&manager, &session).await;
-    // The ACI of this account names its own messages in reactions and quotes.
-    let own_aci = manager.registration_data().service_ids.aci.to_string();
-    let own_number = manager.registration_data().phone_number.to_string();
-    let own = Own {
-        aci: &own_aci,
-        number: &own_number,
-    };
     session.set_own_aci(own_aci.clone());
     emit_status(
         &events,
@@ -3649,9 +3649,13 @@ fn clear_viewed(
 
 /// The chat of a live message: the person, or the group.
 fn live_chat_id(content: &Content) -> Option<String> {
-    match Thread::try_from(content).ok()? {
-        Thread::Contact(id) => Some(contact_id(&id)),
-        Thread::Group(key) => Some(super::group::group_id(&key)),
+    Some(thread_chat_id(&Thread::try_from(content).ok()?))
+}
+
+fn thread_chat_id(thread: &Thread) -> String {
+    match thread {
+        Thread::Contact(id) => contact_id(id),
+        Thread::Group(key) => super::group::group_id(key),
     }
 }
 
@@ -4881,18 +4885,17 @@ fn shows_row(content: &Content) -> bool {
     .is_some()
 }
 
-/// A message with a timer, and when that timer starts.
+/// A message of `target` with a timer, and when that timer starts.
 fn track(
     book: &mut Expiry,
     content: &Content,
+    target: Thread,
     start: impl FnOnce(u64, Option<u64>) -> Option<u64>,
 ) {
     let Some((timer_ms, transcript)) = timer_of(content).filter(|_| shows_row(content)) else {
         return;
     };
-    let (Some(chat), Ok(target)) = (live_chat_id(content), Thread::try_from(content)) else {
-        return;
-    };
+    let chat = thread_chat_id(&target);
     let (sent, id) = content_history_key(content);
     book.add(super::expire::Timed {
         chat,
@@ -4908,9 +4911,12 @@ fn track(
 /// message of another person starts it when its chat is read: at once when
 /// the chat is open.
 fn track_live(book: &mut Expiry, content: &Content, viewed: Option<&str>, now: u64) {
+    let Ok(target) = Thread::try_from(content) else {
+        return;
+    };
     let inbound = matches!(&content.body, ContentBody::DataMessage(_));
-    let open = viewed.is_some() && viewed == live_chat_id(content).as_deref();
-    track(book, content, |sent, transcript| {
+    let open = viewed == Some(thread_chat_id(&target).as_str());
+    track(book, content, target, |sent, transcript| {
         if inbound {
             open.then_some(now)
         } else {
@@ -4931,7 +4937,7 @@ const RECENT_MESSAGES: u64 = 20;
 /// message of another person counts from its sent time, because no record
 /// says when it was read. A later link looks at the newest messages only:
 /// a message of another person with no record there was not read.
-async fn load_expiry(store: &SqliteStore, url: &str, book: &mut Expiry, now: u64) {
+async fn load_expiry(store: &SqliteStore, url: &str, book: &mut Expiry, own_aci: &str, now: u64) {
     let Ok(ready) = load_timers(url, book).await else {
         // With no records, a look at every message would take away messages
         // that wait for a read. The next link reads the records again.
@@ -4958,8 +4964,12 @@ async fn load_expiry(store: &SqliteStore, url: &str, book: &mut Expiry, now: u64
             continue;
         };
         for content in messages.flatten() {
-            let inbound = matches!(&content.body, ContentBody::DataMessage(_));
-            track(book, &content, |sent, transcript| {
+            // The store keeps a message that this app sent as a data message
+            // of this account. Its thread is the one that has it, not the
+            // one of its sender.
+            let inbound = matches!(&content.body, ContentBody::DataMessage(_))
+                && contact_id(&content.metadata.sender) != own_aci;
+            track(book, &content, thread.clone(), |sent, transcript| {
                 (!(ready && inbound)).then(|| super::expire::stored_start(sent, transcript))
             });
         }
@@ -11821,7 +11831,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             store.save_message(&thread, content).await.expect("history");
         }
         let mut book = Expiry::default();
-        load_expiry(&store, &url, &mut book, 10_000).await;
+        load_expiry(&store, &url, &mut book, "own", 10_000).await;
         assert_eq!(stored_times(&store, &thread).await, vec![3_000, 2_000]);
         assert_eq!(book.next_due(), Some(62_000));
         let chat = Uuid::from_u128(9).to_string();
@@ -11865,7 +11875,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         let thread = ada_thread();
         let chat = Uuid::from_u128(9).to_string();
         let mut book = Expiry::default();
-        load_expiry(&store, &url, &mut book, 1_000).await;
+        load_expiry(&store, &url, &mut book, "own", 1_000).await;
         let read = timed_envelope(1_000, Some(100));
         let waiting = timed_envelope(2_000, Some(5));
         for content in [&read, &waiting] {
@@ -11881,7 +11891,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
 
         // The helper starts again one minute later.
         let mut book = Expiry::default();
-        load_expiry(&store, &url, &mut book, 110_000).await;
+        load_expiry(&store, &url, &mut book, "own", 110_000).await;
         assert_eq!(stored_times(&store, &thread).await, vec![2_000, 1_000]);
         assert_eq!(book.next_due(), Some(150_000), "the read time stays");
         book.read_chat(&chat, u64::MAX, 120_000);
@@ -11890,7 +11900,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
 
         // Both timers end while the app is closed.
         let mut book = Expiry::default();
-        load_expiry(&store, &url, &mut book, 900_000).await;
+        load_expiry(&store, &url, &mut book, "own", 900_000).await;
         assert!(stored_times(&store, &thread).await.is_empty());
         let mut book = Expiry::default();
         assert_eq!(load_timers(&url, &mut book).await, Ok(true));
@@ -11906,16 +11916,43 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         let (store, url, path) = store_with_ada("expire-gap").await;
         let thread = ada_thread();
         let mut book = Expiry::default();
-        load_expiry(&store, &url, &mut book, 1_000).await;
+        load_expiry(&store, &url, &mut book, "own", 1_000).await;
         store
             .save_message(&thread, timed_envelope(2_000, Some(5)))
             .await
             .expect("history");
         let mut book = Expiry::default();
-        load_expiry(&store, &url, &mut book, 900_000).await;
+        load_expiry(&store, &url, &mut book, "own", 900_000).await;
         assert_eq!(stored_times(&store, &thread).await, vec![2_000]);
         assert_eq!(book.next_due(), None);
         assert!(book.knows(&signal_message_id(2_000, &Uuid::from_u128(9).to_string())));
+        store.close().await.ok();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A message that this app sent is in the store with this account as its
+    /// sender. A link finds it in its own chat, and it does not wait for a
+    /// read.
+    #[tokio::test]
+    async fn a_stored_own_message_leaves_its_chat() {
+        let (store, url, path) = store_with_ada("expire-own").await;
+        let thread = ada_thread();
+        let own = Uuid::from_u128(77);
+        for (first_link, sent) in [(true, 1_000_u32), (false, 100_000)] {
+            let mut content = timed_envelope(sent.into(), Some(5));
+            let sent = u64::from(sent);
+            content.metadata.sender = ServiceId::Aci(own.into());
+            store.save_message(&thread, content).await.expect("history");
+            let mut book = Expiry::default();
+            load_expiry(&store, &url, &mut book, &own.to_string(), sent + 1_000).await;
+            assert_eq!(book.next_due(), Some(sent + 5_000), "{first_link}");
+            let due = book.take_due(u64::MAX);
+            assert_eq!(due[0].chat, Uuid::from_u128(9).to_string());
+            // The app was closed when the timer ended.
+            let mut book = Expiry::default();
+            load_expiry(&store, &url, &mut book, &own.to_string(), sent + 9_000).await;
+            assert!(stored_times(&store, &thread).await.is_empty());
+        }
         store.close().await.ok();
         let _ = std::fs::remove_file(&path);
     }
