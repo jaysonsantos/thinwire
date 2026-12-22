@@ -34,6 +34,21 @@ impl ReadBook {
         self.chats.remove(chat);
     }
 
+    /// The message of `sender` sent at `millis` in `chat` was deleted.
+    /// Returns `true` when it was an unread message of this run.
+    pub(crate) fn remove(&mut self, chat: &str, sender: &str, millis: u64) -> bool {
+        let Some(unread) = self.chats.get_mut(chat) else {
+            return false;
+        };
+        let before = unread.len();
+        unread.retain(|(from, sent)| !(from == sender && *sent == millis));
+        let removed = unread.len() < before;
+        if unread.is_empty() {
+            self.chats.remove(chat);
+        }
+        removed
+    }
+
     /// Another device read the message of `sender` sent at `millis`.
     /// Returns the chat and the count of its messages that stay unread, or
     /// `None` when no unread message of this run matches.
@@ -70,6 +85,16 @@ mod tests {
         assert_eq!(book.read("ada-aci", 20), Some(("ada".to_string(), 1)));
         assert_eq!(book.read("ada-aci", 30), Some(("ada".to_string(), 0)));
         assert_eq!(book.read("ada-aci", 30), None, "the chat has no unread now");
+    }
+
+    #[test]
+    fn a_deleted_unread_message_leaves_the_book() {
+        let mut book = ReadBook::default();
+        book.note("ada", "ada-aci", 10);
+        assert!(!book.remove("ada", "ada-aci", 11));
+        assert!(!book.remove("bob", "ada-aci", 10));
+        assert!(book.remove("ada", "ada-aci", 10));
+        assert_eq!(book.read("ada-aci", 10), None, "the chat has no unread now");
     }
 
     #[test]

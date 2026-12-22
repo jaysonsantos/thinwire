@@ -7,7 +7,9 @@
 //! the full-screen notice. Secrets and message text never travel on commands
 //! and are not logged.
 
+mod chat_delete;
 mod device;
+mod expire;
 mod group;
 mod message;
 mod names;
