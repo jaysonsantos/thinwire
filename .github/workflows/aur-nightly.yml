@@ -26,7 +26,7 @@ jobs:
     permissions:
       contents: read
     container:
-      image: archlinux:base-devel@sha256:4ae23828f35c51930f5c86bb48832100e371907cd9762bd1a1ff5dcee6dae062
+      image: archlinux:base-devel@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36
     steps:
       - name: Install the tools
         run: pacman -Syu --noconfirm --needed git jq openssh pacman-contrib
