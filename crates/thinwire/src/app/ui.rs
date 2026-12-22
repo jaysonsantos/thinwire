@@ -437,10 +437,7 @@ fn rail_footer(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
             add_slack_workspace(ui, snapshot, out);
             let settings = rail_button(ui, "Settings", icons::gear);
             open_settings_on_request(ui, &settings);
-            egui::Popup::menu(&settings)
-                .align(egui::RectAlign::TOP_START)
-                .gap(space::XS)
-                .show(|ui| settings_menu(ui, snapshot, out));
+            settings_popup(&settings, snapshot, out);
         });
 }
 
@@ -475,6 +472,17 @@ fn open_settings_on_request(ui: &egui::Ui, settings: &egui::Response) {
     if super::menu_bar::take_open_settings(ui.ctx()) {
         egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(settings));
     }
+}
+
+/// The Settings menu over its button. A click on a choice keeps the menu
+/// open, so the user can change more than one value and sees the result. A
+/// click outside, Esc, and the Settings button close it.
+fn settings_popup(settings: &egui::Response, snapshot: &View<'_>, out: &mut Vec<Intent>) {
+    egui::Popup::menu(settings)
+        .align(egui::RectAlign::TOP_START)
+        .gap(space::XS)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| settings_menu(ui, snapshot, out));
 }
 
 /// What the Settings button opens.
@@ -524,8 +532,7 @@ const SETTINGS_MENU_MIN_HEIGHT: f32 = 160.0;
 fn local_control(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
     menu_caption(ui, "Local control");
     let mut on = snapshot.local_control();
-    if ui
-        .checkbox(&mut on, "Let the CLI and MCP read chats")
+    if theme::checkbox(ui, true, &mut on, "Let the CLI and MCP read chats")
         .on_hover_text(LOCAL_CONTROL_HINT)
         .changed()
     {
@@ -533,25 +540,27 @@ fn local_control(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) 
     }
     // The second switch (ADR 0017): a program can then act as the user.
     let mut window = snapshot.local_control_ui_switch();
-    if ui
-        .add_enabled(
-            snapshot.local_control(),
-            egui::Checkbox::new(&mut window, "Let the CLI and MCP use the window"),
-        )
-        .on_hover_text(LOCAL_CONTROL_UI_HINT)
-        .changed()
+    if theme::checkbox(
+        ui,
+        snapshot.local_control(),
+        &mut window,
+        "Let the CLI and MCP use the window",
+    )
+    .on_hover_text(LOCAL_CONTROL_UI_HINT)
+    .changed()
     {
         out.push(Intent::SetLocalControlUi(window));
     }
     // The third switch (ADR 0018): a program can then send messages.
     let mut send = snapshot.local_control_send_switch();
-    if ui
-        .add_enabled(
-            snapshot.local_control(),
-            egui::Checkbox::new(&mut send, "Let the CLI and MCP send messages"),
-        )
-        .on_hover_text(LOCAL_CONTROL_SEND_HINT)
-        .changed()
+    if theme::checkbox(
+        ui,
+        snapshot.local_control(),
+        &mut send,
+        "Let the CLI and MCP send messages",
+    )
+    .on_hover_text(LOCAL_CONTROL_SEND_HINT)
+    .changed()
     {
         out.push(Intent::SetLocalControlSend(send));
     }
@@ -615,24 +624,18 @@ fn theme_control(ui: &mut egui::Ui, current: ThemeMode, out: &mut Vec<Intent>) {
 fn notification_control(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
     menu_caption(ui, "Notifications");
     let mut on = snapshot.notifications();
-    if ui.checkbox(&mut on, "Show notifications").changed() {
+    if theme::checkbox(ui, true, &mut on, "Show notifications").changed() {
         out.push(Intent::SetNotifications(on));
     }
     let mut hide = !snapshot.notification_preview();
-    if ui
-        .add_enabled(on, egui::Checkbox::new(&mut hide, "Hide message text"))
-        .changed()
-    {
+    if theme::checkbox(ui, on, &mut hide, "Hide message text").changed() {
         out.push(Intent::SetNotificationPreview(!hide));
     }
     // The unread count on the Dock or the launcher (#513). Windows has no
     // badge yet, so it has no switch.
     if thinwire_notify::BadgeCount::SUPPORTED {
         let mut badge = snapshot.unread_badge();
-        if ui
-            .checkbox(&mut badge, "Show unread count on the app icon")
-            .changed()
-        {
+        if theme::checkbox(ui, true, &mut badge, "Show unread count on the app icon").changed() {
             out.push(Intent::SetUnreadBadge(badge));
         }
     }
@@ -648,21 +651,23 @@ use this to learn that you read the message.";
 fn typing_control(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
     menu_caption(ui, "Chats");
     let mut on = snapshot.send_typing();
-    if ui.checkbox(&mut on, "Show others when I type").changed() {
+    if theme::checkbox(ui, true, &mut on, "Show others when I type").changed() {
         out.push(Intent::SetSendTyping(on));
     }
     // The bubble colors of the other people (#581).
     ui.label(RichText::new("Message colors").small());
     let mut each = snapshot.person_colors();
     let before = each;
-    ui.radio_value(&mut each, false, "Me and others");
-    ui.radio_value(&mut each, true, "One color for each person");
+    ui.scope(|ui| {
+        theme::outline_choices(ui);
+        ui.radio_value(&mut each, false, "Me and others");
+        ui.radio_value(&mut each, true, "One color for each person");
+    });
     if each != before {
         out.push(Intent::SetPersonColors(each));
     }
     let mut previews = snapshot.link_previews();
-    if ui
-        .checkbox(&mut previews, "Link previews")
+    if theme::checkbox(ui, true, &mut previews, "Link previews")
         .on_hover_text(LINK_PREVIEWS_HELP)
         .changed()
     {
@@ -685,8 +690,7 @@ fn media_download_control(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<
     };
     let before = value;
     // A caption and one row of choices, as for the theme: the Settings menu
-    // must fit a small window. A drop-down list does not work here, because
-    // its popup closes the Settings menu.
+    // must fit a small window, and a row shows every choice at once.
     ui.label(RichText::new("Download media").small());
     ui.horizontal(|ui| {
         for choice in MediaDownload::ALL {
@@ -1163,10 +1167,7 @@ fn collapsed_footer(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent
                 .show(|ui| add_account_menu(ui, snapshot, out));
             let settings = rail_icon_button(ui, "Settings", icons::gear);
             open_settings_on_request(ui, &settings);
-            egui::Popup::menu(&settings)
-                .align(egui::RectAlign::TOP_START)
-                .gap(space::XS)
-                .show(|ui| settings_menu(ui, snapshot, out));
+            settings_popup(&settings, snapshot, out);
         });
 }
 
@@ -1184,6 +1185,8 @@ fn rail_icon_button(ui: &mut egui::Ui, label: &str, icon: Icon) -> egui::Respons
     .min_size(egui::vec2(ui.available_width(), theme::MIN_TARGET + 4.0))
     .atom_ui(ui);
     if let Some(rect) = shown.rect(icon_id) {
+        // The icon sits under the middle of the account tiles.
+        let rect = egui::Rect::from_center_size(shown.response.rect.center(), rect.size());
         icon(ui.painter(), rect.center(), RAIL_ICON, palette.text2);
     }
     let enabled = ui.is_enabled();
@@ -1549,11 +1552,9 @@ fn account_chip(
     // A store that could not be read stays in the list and takes no click.
     let enabled = !account.history_unreadable();
     let badge = badge_text(unread);
-    let badge_room = badge
-        .as_deref()
-        .map_or(0.0, |text| unread_badge_width(ui, text) + space::S);
-    // The column keeps the name and the status off the tile and the badge.
-    let text_width = (width - theme::ROW_INSET.x * 2.0 - TILE - space::M - badge_room).max(48.0);
+    // The column keeps the name and the status off the tile. The badge is on
+    // the line of the name, so the status line has the full width.
+    let text_width = (width - theme::ROW_INSET.x * 2.0 - TILE - space::M).max(48.0);
     // A long sentence (a removed Signal device, a stopped helper, a previous
     // Signal number, or a store that could not be read) wraps, so the row is
     // as tall as that wrapped text.
@@ -1563,8 +1564,38 @@ fn account_chip(
         palette.text3,
         text_width,
     );
+    // The name keeps its full width. The Unofficial pill goes next to the
+    // name only when both fit. Else it goes on the status line, or under it.
+    let pill = unofficial.then(|| {
+        let width = unofficial_pill_width(ui);
+        let name = ui
+            .painter()
+            .layout_no_wrap(
+                caps.id.label(),
+                theme::row_title().resolve(ui.style()),
+                palette.text,
+            )
+            .size()
+            .x;
+        let badge = badge
+            .as_deref()
+            .map_or(0.0, |text| unread_badge_width(ui, text) + space::S);
+        if name + space::S + width + badge <= text_width {
+            PillPlace::Name
+        } else if status.size().x + space::S + width <= text_width {
+            PillPlace::Status
+        } else {
+            PillPlace::Under
+        }
+    });
     let name_height = ui.text_style_height(&theme::row_title());
-    let content = TILE.max(name_height + 2.0 + status.size().y);
+    let caption = ui.text_style_height(&egui::TextStyle::Small);
+    let status_height = match pill {
+        Some(PillPlace::Under) => status.size().y + 2.0 + caption + 2.0,
+        Some(PillPlace::Status) => status.size().y.max(caption + 2.0),
+        Some(PillPlace::Name) | None => status.size().y,
+    };
+    let content = TILE.max(name_height + 2.0 + status_height);
     let (rect, hover) = ui.allocate_exact_size(
         egui::vec2(width, content + theme::ROW_INSET.y * 2.0),
         egui::Sense::hover(),
@@ -1609,22 +1640,13 @@ fn account_chip(
         palette.text3
     };
     paint_protocol_tile(&child, tile, caps.id, Some((fill, dot)));
-    // The name keeps its full width. The Unofficial pill goes next to the
-    // name only when both fit. Else it goes on the status line.
-    let pill_on_name = unofficial && {
-        let name_font = theme::row_title().resolve(child.style());
-        let name = child
-            .painter()
-            .layout_no_wrap(caps.id.label(), name_font, palette.text)
-            .size()
-            .x;
-        name + space::S + unofficial_pill_width(&child) <= text_width
-    };
     let mut unofficial_hit = false;
-    let mut pill = |ui: &mut egui::Ui| {
+    let mut draw_pill = |ui: &mut egui::Ui| {
         ui.spacing_mut().button_padding = egui::vec2(space::S, 1.0);
         let button = ui.add(
             egui::Button::new(RichText::new("Unofficial").small().color(palette.text2))
+                // Its fill is the color of the sidebar in the light theme.
+                .stroke(egui::Stroke::new(1.0, palette.border_strong))
                 .corner_radius(egui::CornerRadius::same(radius::PILL)),
         );
         let pointer = ui.input(|input| input.pointer.interact_pos());
@@ -1638,40 +1660,53 @@ fn account_chip(
         ui.set_max_width(text_width);
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.spacing_mut().interact_size.y = 0.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = space::S;
-            ui.add(
-                egui::Label::new(
-                    RichText::new(caps.id.label())
-                        .text_style(theme::row_title())
-                        .color(palette.text),
-                )
-                .truncate(),
-            );
-            if pill_on_name {
-                pill(ui);
-            }
-        });
+        // A small gap: "WhatsApp" and its count fit in the narrowest sidebar.
+        row_ends(
+            ui,
+            space::XS,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = space::S;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(caps.id.label())
+                            .text_style(theme::row_title())
+                            .color(palette.text),
+                    )
+                    .truncate(),
+                );
+                if pill == Some(PillPlace::Name) {
+                    draw_pill(ui);
+                }
+            },
+            |ui| {
+                if let Some(text) = &badge {
+                    unread_badge(ui, text, false);
+                }
+            },
+        );
         let color = match account.status {
             AdapterStatus::Ready => palette.ok,
             AdapterStatus::Error | AdapterStatus::Refused => palette.warn,
             _ => palette.text3,
         };
-        if unofficial && !pill_on_name {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S;
-                ui.label(RichText::new(label).small().color(color));
-                pill(ui);
-            });
-        } else {
-            ui.label(RichText::new(label).small().color(color));
+        let status = RichText::new(label).small().color(color);
+        match pill {
+            Some(PillPlace::Status) => {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S;
+                    ui.label(status);
+                    draw_pill(ui);
+                });
+            }
+            Some(PillPlace::Under) => {
+                ui.add(egui::Label::new(status).wrap());
+                draw_pill(ui);
+            }
+            Some(PillPlace::Name) | None => {
+                ui.add(egui::Label::new(status).wrap());
+            }
         }
     });
-    if let Some(text) = &badge {
-        child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            unread_badge(ui, text, false);
-        });
-    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, caps.id.label())
     });
@@ -1680,6 +1715,17 @@ fn account_chip(
         ui.label(RichText::new(note).small().weak());
     }
     enabled && response.clicked() && !unofficial_hit
+}
+
+/// Where the Unofficial pill of an account row goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PillPlace {
+    /// After the name.
+    Name,
+    /// After the status text.
+    Status,
+    /// On a line of its own, under the status text.
+    Under,
 }
 
 /// Width of the Unofficial pill of an account row, with its padding.
@@ -2414,22 +2460,20 @@ fn bubble_cap(available: f32) -> f32 {
     (available * BUBBLE_WIDTH).clamp(48.0, BUBBLE_MAX)
 }
 
-/// Left widget, then the right widget at the end of the row.
+/// Left widget, then the right widget at the end of the row. The right side
+/// takes the width that it needs, and the left side truncates in the rest,
+/// at least `gap` before the right side.
 fn row_ends(
     ui: &mut egui::Ui,
+    gap: f32,
     left: impl FnOnce(&mut egui::Ui),
     right: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.horizontal(|ui| {
-        let gap = 72.0;
-        ui.scope(|ui| {
-            ui.set_max_width((ui.available_width() - gap).max(24.0));
-            left(ui);
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            right(ui);
-        });
-    });
+    egui::Sides::new()
+        .shrink_left()
+        .truncate()
+        .spacing(gap)
+        .show(ui, left, right);
 }
 
 /// Avatar, or the title and preview lines when those are taller, plus the
@@ -2531,6 +2575,7 @@ fn inbox_row_lines(
     };
     row_ends(
         ui,
+        space::S,
         |ui| {
             ui.add(
                 egui::Label::new(
@@ -2552,11 +2597,6 @@ fn inbox_row_lines(
                 palette.text3
             };
             ui.label(RichText::new(time).small().color(time_ink));
-            // A word, not a glyph: every font has it, and a screen reader
-            // reads it (#153).
-            if muted {
-                ui.label(RichText::new("muted").small().color(palette.text3));
-            }
         },
     );
     let preview_ink = if unread > 0 {
@@ -2566,6 +2606,7 @@ fn inbox_row_lines(
     };
     row_ends(
         ui,
+        space::S,
         |ui| {
             // The account name comes before the preview, in the quiet ink.
             if let Some(account) = account {
@@ -2589,6 +2630,12 @@ fn inbox_row_lines(
         |ui| {
             if let Some(text) = badge_text(unread) {
                 unread_badge(ui, &text, muted);
+            }
+            // On the line of the preview, so the name keeps its width.
+            // A word, not a glyph: every font has it, and a screen reader
+            // reads it (#153).
+            if muted {
+                ui.label(RichText::new("muted").small().color(palette.text3));
             }
         },
     );
@@ -2935,11 +2982,11 @@ fn first_run(ui: &mut egui::Ui, snapshot: &View<'_>, room: f32, out: &mut Vec<In
                 }
                 ui.add_space(space::L);
                 if ui
-                    .add(
+                    .add_sized(
+                        egui::vec2(ui.available_width(), 44.0),
                         egui::Button::new(RichText::new("Add Telegram").color(palette.on_accent))
                             .fill(palette.accent)
-                            .corner_radius(egui::CornerRadius::same(radius::ROW))
-                            .min_size(egui::vec2(ui.available_width(), 44.0)),
+                            .corner_radius(egui::CornerRadius::same(radius::ROW)),
                     )
                     .clicked()
                 {
@@ -3144,7 +3191,9 @@ fn thread(
     let unseen = snapshot.unseen_in_open_thread();
     let mut area = egui::ScrollArea::vertical()
         .id_salt(("thread", salt))
-        .auto_shrink([false, true])
+        // The list keeps its height in a short chat, so the compose field
+        // stays at the bottom of the window.
+        .auto_shrink([false, false])
         .stick_to_bottom(unseen.is_none())
         .max_height(ui.available_height() - reserve);
     if let Some(offset) = memo.restore {
@@ -3691,6 +3740,22 @@ struct Bubble<'a> {
     layout: RowLayout,
 }
 
+impl Bubble<'_> {
+    fn has_media(&self) -> bool {
+        self.photo.is_some() || self.audio.is_some() || self.video.is_some() || self.file.is_some()
+    }
+
+    /// The bubble has something that is not the text or the time, so its
+    /// width is known only after it is drawn.
+    fn has_parts(&self) -> bool {
+        self.layout.show_sender
+            || self.reply.is_some()
+            || self.has_media()
+            || self.link_preview.is_some()
+            || self.fetch_link.is_some()
+    }
+}
+
 /// Scroll id of the open thread. A topic keeps its own offset.
 fn thread_salt(snapshot: &View<'_>) -> String {
     match (snapshot.pane.conversation.as_deref(), snapshot.pane.topic) {
@@ -3858,6 +3923,7 @@ fn topic_row(
     };
     row_ends(
         &mut child,
+        space::S,
         |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;
@@ -4142,6 +4208,32 @@ fn shown_body(message: &thinwire_protocol::ChatMessage) -> &str {
     if label_only { "" } else { &message.body }
 }
 
+/// The day over the first message of that day: a pill as wide as its text,
+/// in the middle of the thread.
+fn day_pill(ui: &mut egui::Ui, day: &str) {
+    let palette = theme::palette(ui);
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let text = ui
+        .painter()
+        .layout_no_wrap(day.to_owned(), font, palette.text3)
+        .size();
+    let size = text + egui::vec2(space::M, space::XS) * 2.0;
+    let (line, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), size.y),
+        egui::Sense::hover(),
+    );
+    let pill = egui::Rect::from_center_size(line.center(), size);
+    ui.painter().rect_filled(
+        pill,
+        egui::CornerRadius::same(radius::PILL),
+        palette.surface,
+    );
+    ui.put(
+        pill,
+        egui::Label::new(RichText::new(day).small().color(palette.text3)),
+    );
+}
+
 /// Own messages sit on the right on `out`. Others sit on the left on `surface`.
 ///
 /// `previous_run_ended` is `None` for the first row. `Some(true)` inserts the
@@ -4157,15 +4249,7 @@ fn bubble(
     let palette = theme::palette(ui);
     if let Some(day) = &message.layout.day_break {
         ui.add_space(space::M);
-        ui.vertical_centered(|ui| {
-            egui::Frame::new()
-                .fill(palette.surface)
-                .corner_radius(egui::CornerRadius::same(radius::PILL))
-                .inner_margin(egui::Margin::symmetric(space::S as i8, space::XS as i8))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(day).small().color(palette.text3));
-                });
-        });
+        day_pill(ui, day);
         ui.add_space(space::M);
     } else if let Some(ended) = previous_run_ended {
         ui.add_space(if ended { NEXT_RUN_GAP } else { SAME_RUN_GAP });
@@ -4213,170 +4297,103 @@ fn bubble(
             .corner_radius(bubble_radius(message.outbound, message.layout.run_end))
             .inner_margin(egui::Margin::symmetric(BUBBLE_PAD_X, BUBBLE_PAD_Y))
             .show(ui, |ui| {
-                ui.set_max_width(max_width);
-                let meta_width =
-                    meta_column_width(ui, &message.layout.time, message.delivery, message.outbound);
+                let caption = !message.body.is_empty() || !message.has_media();
+                let text = caption.then(|| {
+                    if message.links.is_empty() {
+                        let mut text = RichText::new(message.body).color(body);
+                        if emoji {
+                            text = text.size(EMOJI_SIZE);
+                        }
+                        egui::WidgetText::from(text)
+                    } else {
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        egui::WidgetText::from(super::links::layout_job(
+                            message.body,
+                            message.links,
+                            body,
+                            if message.outbound {
+                                palette.out_link
+                            } else {
+                                palette.link
+                            },
+                            font,
+                        ))
+                    }
+                });
+                let fit = TextFit::of(ui, message, text.as_ref(), max_width);
+                // The bubble is as wide as its widest part. The width of the
+                // text is known now. The other parts tell their width when
+                // they are drawn, so the next frame uses that width.
+                let parts_id = egui::Id::unique(("bubble-parts-width", message.id));
+                let parts = ui.data(|data| data.get_temp::<f32>(parts_id));
+                let has_parts = message.has_parts();
+                let width = match parts {
+                    _ if !has_parts => fit.width,
+                    Some(parts) => fit.width.max(parts).min(max_width),
+                    None if message.outbound => max_width,
+                    None => fit.width,
+                };
+                ui.set_max_width(width);
                 let mut quote = None;
+                let mut parts_width = 0.0_f32;
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    if message.layout.show_sender {
-                        let ink = theme::sender_ink(message.sender, ui.visuals().dark_mode);
-                        let response = ui.label(
-                            RichText::new(message.sender)
-                                .small()
-                                .family(theme::semibold())
-                                .color(ink),
-                        );
-                        // The pane name already includes the sender.
-                        hide_from_accesskit(ui, response.id);
-                    }
-                    if let Some(replied) = message.reply {
-                        quote = Some(super::message_menu::quote(
-                            ui,
-                            replied,
-                            message.reply_quote,
-                            message.outbound,
-                            message.group,
-                        ));
-                    }
-                    // A tap on the thumbnail of a video plays the video, not
-                    // the still picture.
-                    // A video message that plays has its frame in the place
-                    // of the thumbnail.
-                    let inline = player.show_video_inline(
-                        ui,
-                        message.protocol,
-                        message.conversation_id,
-                        message.id,
-                        message.video,
-                    );
-                    let tapped = !inline
-                        && message.photo.is_some_and(|photo| {
-                            super::photos::show(
+                    let left = ui.max_rect().left();
+                    // Each part measures itself in the largest bubble.
+                    ui.set_max_width(max_width);
+                    let above = ui.scope(|ui| {
+                        if message.layout.show_sender {
+                            let ink = theme::sender_ink(message.sender, ui.visuals().dark_mode);
+                            let response = ui.label(
+                                RichText::new(message.sender)
+                                    .small()
+                                    .family(theme::semibold())
+                                    .color(ink),
+                            );
+                            // The pane name already includes the sender.
+                            hide_from_accesskit(ui, response.id);
+                        }
+                        if let Some(replied) = message.reply {
+                            quote = Some(super::message_menu::quote(
                                 ui,
-                                message.protocol,
-                                message.conversation_id,
-                                message.id,
-                                photo,
-                                message.video.is_none(),
-                                out,
+                                replied,
+                                message.reply_quote,
+                                message.outbound,
+                                message.group,
+                            ));
+                        }
+                        bubble_media(ui, message, player, out);
+                    });
+                    if has_parts {
+                        parts_width = above.response.rect.width();
+                    }
+                    if let Some(text) = text {
+                        let (galley_pos, galley, response) = egui::Label::new(text)
+                            .selectable(true)
+                            .wrap()
+                            .halign(egui::Align::LEFT)
+                            .layout_in_ui(ui);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Label,
+                                ui.is_enabled(),
+                                galley.text(),
                             )
                         });
-                    player.show_video(
-                        ui,
-                        message.protocol,
-                        message.conversation_id,
-                        message.id,
-                        message.video,
-                        tapped,
-                        out,
-                    );
-                    player.show(
-                        ui,
-                        message.protocol,
-                        message.conversation_id,
-                        message.id,
-                        message.audio,
-                        out,
-                    );
-                    if let Some(file) = message.file {
-                        super::files::show(
-                            ui,
-                            message.protocol,
-                            message.conversation_id,
-                            message.id,
-                            file,
-                            out,
-                        );
+                        // The pane already names this text. Selection is bound
+                        // to the pane id below, with the text runs.
+                        hide_from_accesskit(ui, response.id);
+                        body_galley = Some((galley_pos, galley, response));
                     }
-                    let caption = !message.body.is_empty()
-                        || (message.photo.is_none() && message.file.is_none());
-                    if !caption {
-                        meta_line(ui, message, &ink, false);
-                        return;
+                    bubble_meta(ui, message, &ink, &fit, left + width, retry);
+                    let card = ui.scope(|ui| link_card(ui, message, out));
+                    if has_parts {
+                        parts_width = parts_width.max(card.response.rect.width());
                     }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                        let gap = ui.spacing().item_spacing.x;
-                        let text_width = (ui.available_width() - meta_width - gap).max(32.0);
-                        let body_rect = ui
-                            .vertical(|ui| {
-                                ui.set_max_width(text_width);
-                                let text = if message.links.is_empty() {
-                                    let mut text = RichText::new(message.body).color(body);
-                                    if emoji {
-                                        text = text.size(EMOJI_SIZE);
-                                    }
-                                    egui::WidgetText::from(text)
-                                } else {
-                                    let font = egui::TextStyle::Body.resolve(ui.style());
-                                    egui::WidgetText::from(super::links::layout_job(
-                                        message.body,
-                                        message.links,
-                                        body,
-                                        if message.outbound {
-                                            palette.out_link
-                                        } else {
-                                            palette.link
-                                        },
-                                        font,
-                                    ))
-                                };
-                                let (galley_pos, galley, response) = egui::Label::new(text)
-                                    .selectable(true)
-                                    .wrap()
-                                    .halign(egui::Align::LEFT)
-                                    .layout_in_ui(ui);
-                                response.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::Role::Label,
-                                        ui.is_enabled(),
-                                        galley.text(),
-                                    )
-                                });
-                                // The pane already names this text. Selection is bound
-                                // to the pane id below, with the text runs.
-                                hide_from_accesskit(ui, response.id);
-                                body_galley = Some((galley_pos, galley, response));
-                            })
-                            .response
-                            .rect;
-                        let line = ui.text_style_height(&egui::TextStyle::Small);
-                        let has_time = !message.layout.time.is_empty();
-                        let inline_mark = delivery_inline(message.delivery, message.outbound);
-                        let extra = delivery_rows(message.delivery, message.outbound);
-                        if has_time || inline_mark || extra > 0 {
-                            let gap_y = ui.spacing().item_spacing.y;
-                            let time_h = if has_time || inline_mark { line } else { 0.0 };
-                            // The time shares the last body line. A failed send
-                            // continues on a row below it.
-                            let extra_h = if extra == 0 {
-                                0.0
-                            } else {
-                                gap_y + line * extra as f32 + gap_y * (extra - 1) as f32
-                            };
-                            let meta_top = if has_time || inline_mark {
-                                body_rect.bottom() - time_h
-                            } else {
-                                body_rect.bottom() + gap_y
-                            };
-                            let meta_rect = egui::Rect::from_min_size(
-                                egui::pos2(body_rect.right() + gap, meta_top),
-                                egui::vec2(meta_width.max(1.0), time_h + extra_h),
-                            );
-                            ui.scope_builder(
-                                egui::UiBuilder::new()
-                                    .max_rect(meta_rect)
-                                    .layout(egui::Layout::top_down(egui::Align::Min)),
-                                |ui| {
-                                    meta_line(ui, message, &ink, message.group);
-                                    if message.outbound && message.delivery == Delivery::Failed {
-                                        failed_line(ui, message, &ink, retry);
-                                    }
-                                },
-                            );
-                        }
-                    });
-                    link_card(ui, message, out);
                 });
+                if has_parts && parts.is_none_or(|known| (known - parts_width).abs() > 0.5) {
+                    ui.data_mut(|data| data.insert_temp(parts_id, parts_width));
+                    ui.ctx().request_repaint();
+                }
                 // The fill of the quote spans the bubble content, so it is
                 // painted when the widest part of the bubble is known.
                 if let Some(quote) = quote {
@@ -4494,6 +4511,173 @@ fn bubble(
             message.picture,
             out,
         );
+    }
+}
+
+/// The photo, the video, the voice note, and the file of a message, with
+/// their controls.
+fn bubble_media(
+    ui: &mut egui::Ui,
+    message: &Bubble<'_>,
+    player: &mut Player,
+    out: &mut Vec<Intent>,
+) {
+    // The common fill of a button is the fill of a bubble, so a button there
+    // needs another one.
+    let palette = theme::palette(ui);
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.weak_bg_fill = palette.bg;
+    widgets.hovered.weak_bg_fill = motion::mix(palette.bg, palette.text, 0.08);
+    // A tap on the thumbnail of a video plays the video, not the still
+    // picture. A video message that plays has its frame in the place of the
+    // thumbnail.
+    let inline = player.show_video_inline(
+        ui,
+        message.protocol,
+        message.conversation_id,
+        message.id,
+        message.video,
+    );
+    let tapped = !inline
+        && message.photo.is_some_and(|photo| {
+            super::photos::show(
+                ui,
+                message.protocol,
+                message.conversation_id,
+                message.id,
+                photo,
+                message.video.is_none(),
+                out,
+            )
+        });
+    player.show_video(
+        ui,
+        message.protocol,
+        message.conversation_id,
+        message.id,
+        message.video,
+        tapped,
+        out,
+    );
+    player.show(
+        ui,
+        message.protocol,
+        message.conversation_id,
+        message.id,
+        message.audio,
+        out,
+    );
+    if let Some(file) = message.file {
+        super::files::show(
+            ui,
+            message.protocol,
+            message.conversation_id,
+            message.id,
+            file,
+            out,
+        );
+    }
+}
+
+/// The space that the text and the time of a bubble need.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TextFit {
+    /// Width of the text, the time, and the line of a failed send.
+    width: f32,
+    /// Width of the time and the delivery mark.
+    time: f32,
+    /// The time is on the last line of the text. Else it has its own line.
+    inline: bool,
+}
+
+impl TextFit {
+    fn of(
+        ui: &egui::Ui,
+        message: &Bubble<'_>,
+        text: Option<&egui::WidgetText>,
+        max_width: f32,
+    ) -> Self {
+        let time = meta_column_width(ui, &message.layout.time, message.delivery, message.outbound);
+        let failed = if delivery_rows(message.delivery, message.outbound) > 0 {
+            failed_width(ui)
+        } else {
+            0.0
+        };
+        let (text, last_row) = text.map_or((0.0, None), |text| {
+            let galley = text.clone().into_galley(
+                ui,
+                Some(egui::TextWrapMode::Wrap),
+                max_width,
+                egui::TextStyle::Body,
+            );
+            let last = galley.rows.last().map_or(0.0, |row| row.rect().right());
+            (galley.size().x, Some(last))
+        });
+        let fit = Self::place(text, last_row, time, max_width);
+        Self {
+            width: fit.width.max(failed).min(max_width).ceil(),
+            ..fit
+        }
+    }
+
+    /// The time goes after the last row of the text when both fit in the
+    /// largest bubble.
+    fn place(text: f32, last_row: Option<f32>, time: f32, max_width: f32) -> Self {
+        if let Some(last) = last_row
+            && last + space::M + time <= max_width
+        {
+            let end = if time > 0.0 {
+                last + space::M + time
+            } else {
+                last
+            };
+            return Self {
+                width: text.max(end),
+                time,
+                inline: true,
+            };
+        }
+        Self {
+            width: text.max(time),
+            time,
+            inline: false,
+        }
+    }
+}
+
+/// The time and the delivery mark at the right end of the bubble content
+/// (`right`): on the last line of the text when it fits, else on a line under
+/// it. "Not sent." and Retry have a line of their own.
+fn bubble_meta(
+    ui: &mut egui::Ui,
+    message: &Bubble<'_>,
+    ink: &MetaInk,
+    fit: &TextFit,
+    right: f32,
+    retry: &mut Option<String>,
+) {
+    let line = ui.text_style_height(&egui::TextStyle::Small);
+    if fit.time > 0.0 {
+        let end = ui.min_rect().bottom();
+        let top = if fit.inline {
+            // The two points put both texts on one baseline.
+            end - line - 2.0
+        } else {
+            ui.cursor().top()
+        };
+        let place = egui::Rect::from_min_max(
+            egui::pos2(right - fit.time, top),
+            egui::pos2(right, top + line),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(place)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| meta_line(ui, message, ink, message.group),
+        );
+    }
+    if message.outbound && message.delivery == Delivery::Failed {
+        failed_line(ui, message, ink, retry);
     }
 }
 
@@ -4751,10 +4935,20 @@ fn meta_column_width(ui: &egui::Ui, time: &str, delivery: Delivery, outbound: bo
         Delivery::Pending => after_time(SENDING_MARK),
         Delivery::Sent => after_time(SENT_MARK),
         Delivery::Read => after_time(READ_MARK),
-        Delivery::Failed => {
-            time_width.max(text_width(FAILED_MARK) + space::S + text_width("Retry"))
-        }
+        Delivery::Failed => time_width,
     }
+}
+
+/// Width of "Not sent." and Retry ([`failed_line`]).
+fn failed_width(ui: &egui::Ui) -> f32 {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let width = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    width(FAILED_MARK) + space::S + width("Retry")
 }
 
 /// AccessKit name of a bubble. A screen reader reads this once.

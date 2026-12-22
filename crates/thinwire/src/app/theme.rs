@@ -868,6 +868,29 @@ pub(crate) fn visuals(palette: &Palette, theme: Theme) -> egui::Visuals {
     visuals
 }
 
+/// A hairline around the box of a checkbox or the ring of a radio button.
+/// The other controls are flat, but an empty box with no line is too faint.
+pub(crate) fn outline_choices(ui: &mut egui::Ui) {
+    let line = Stroke::new(1.0, palette(ui).border_strong);
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.bg_stroke = line;
+    widgets.hovered.bg_stroke = line;
+}
+
+/// A checkbox whose empty box shows a line ([`outline_choices`]).
+pub(crate) fn checkbox(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    on: &mut bool,
+    label: &str,
+) -> egui::Response {
+    ui.scope(|ui| {
+        outline_choices(ui);
+        ui.add_enabled(enabled, egui::Checkbox::new(on, label))
+    })
+    .inner
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

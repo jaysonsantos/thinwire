@@ -52,6 +52,16 @@ pub(crate) fn photo_box(width: u32, height: u32) -> Vec2 {
     Vec2::new(width, height)
 }
 
+/// `size` made smaller, with the same shape, for a column of `width`. A photo
+/// wider than its bubble makes the thread wider than the window.
+#[must_use]
+pub(crate) fn fit_width(size: Vec2, width: f32) -> Vec2 {
+    if size.x <= width || size.x <= 0.0 {
+        return size;
+    }
+    size * (width.max(1.0) / size.x)
+}
+
 /// The size whose width is nearest `2 × display_width`. A tie keeps the larger.
 #[must_use]
 pub(crate) fn pick_size(sizes: &[PhotoSize], display_width: f32) -> Option<usize> {
@@ -404,7 +414,7 @@ pub(crate) fn show(
     out: &mut Vec<Intent>,
 ) -> bool {
     prune_loads(ui.ctx());
-    let size = photo_box(photo.width, photo.height);
+    let size = fit_width(photo_box(photo.width, photo.height), ui.available_width());
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     ui.ctx().data_mut(|data| {
         data.insert_temp(egui::Id::unique("thinwire-photo-box-height"), rect.height());
@@ -1110,6 +1120,14 @@ mod tests {
         assert_eq!(initials("Milo"), "M");
         assert_eq!(initials("#design"), "D");
         assert_eq!(initials("   "), "?");
+    }
+
+    #[test]
+    fn a_photo_fits_a_narrow_column_and_keeps_its_shape() {
+        let size = Vec2::new(360.0, 180.0);
+        assert_eq!(fit_width(size, 500.0), size);
+        let small = fit_width(size, 200.0);
+        assert!((small - Vec2::new(200.0, 100.0)).length() < 0.01);
     }
 
     #[test]

@@ -423,13 +423,11 @@ fn continue_button(ui: &mut egui::Ui, snapshot: &Snapshot, label: &str, out: &mu
     } else {
         (palette.surface, palette.text3)
     };
+    let size = egui::vec2(ui.available_width(), 40.0);
+    let button = egui::Button::new(RichText::new(label).color(label_color)).fill(fill);
     if ui
-        .add_enabled(
-            can_submit,
-            egui::Button::new(RichText::new(label).color(label_color))
-                .fill(fill)
-                .min_size(egui::vec2(ui.available_width(), 40.0)),
-        )
+        .add_enabled_ui(can_submit, |ui| ui.add_sized(size, button))
+        .inner
         .clicked()
     {
         out.push(Intent::Telegram(TelegramIntent::Submit));

@@ -469,8 +469,10 @@ fn paint(ui: &mut egui::Ui, face: Face, audio: &MessageAudio) -> bool {
     let palette = theme::palette(ui);
     match face {
         // Signal and some audio files do not say how long they are.
-        Face::Play if audio.duration_secs() == 0 => voice_button(ui, "Play"),
-        Face::Play => voice_button(ui, &format!("Play {}", clock(audio.duration_secs()))),
+        Face::Play if audio.duration_secs() == 0 => super::icons::play_button(ui, "Play"),
+        Face::Play => {
+            super::icons::play_button(ui, &format!("Play {}", clock(audio.duration_secs())))
+        }
         Face::Pause => voice_button(ui, "Pause"),
         Face::Loading => {
             ui.horizontal(|ui| {

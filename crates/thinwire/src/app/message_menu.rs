@@ -458,7 +458,7 @@ pub(crate) fn delete_dialog(ctx: &egui::Context, out: &mut Vec<Intent>) {
         ui.label(RichText::new("Delete this message?").strong());
         ui.add_space(space::S);
         if ask.me && ask.everyone {
-            ui.checkbox(&mut ask.for_everyone, "Also delete for everyone");
+            theme::checkbox(ui, true, &mut ask.for_everyone, "Also delete for everyone");
         } else if ask.everyone {
             ui.label("Every member of the chat loses it.");
         } else {

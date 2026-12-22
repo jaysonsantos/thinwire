@@ -207,6 +207,40 @@ pub(crate) fn play_badge(painter: &egui::Painter, center: Pos2, size: f32) {
     ));
 }
 
+/// A small button with a painted play mark before its label. The label is
+/// also its name for a screen reader. `true` on a click.
+pub(crate) fn play_button(ui: &mut egui::Ui, label: &str) -> bool {
+    let mark = egui::IdSalt::new("play-mark");
+    let shown = egui::Button::new((
+        egui::Atom::custom(mark, egui::vec2(10.0, 12.0)),
+        egui::RichText::new(label).small(),
+    ))
+    .atom_ui(ui);
+    if let Some(rect) = shown.rect(mark) {
+        let ink = ui.style().interact(&shown.response).text_color();
+        play_mark(ui.painter(), rect.center(), 16.0, ink);
+    }
+    let enabled = ui.is_enabled();
+    shown
+        .response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    shown.response.clicked()
+}
+
+/// A play triangle.
+fn play_mark(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let unit = size / 16.0;
+    painter.add(Shape::convex_polygon(
+        vec![
+            at(center, unit, -2.6, -4.4),
+            at(center, unit, 4.8, 0.0),
+            at(center, unit, -2.6, 4.4),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
 /// A speech bubble with two text lines: the empty chat state.
 pub(crate) fn chat_bubble(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     let stroke = Stroke::new(2.0, color);

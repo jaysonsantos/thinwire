@@ -126,7 +126,7 @@ pub(crate) fn dialog(ctx: &egui::Context, snapshot: &View<'_>, out: &mut Vec<Int
         ui.label(RichText::new(mute_line(mute, conversation.protocol)).color(palette.text2));
         if mute != ChatMute::Protocol {
             let mut muted = mute == ChatMute::Here;
-            if ui.checkbox(&mut muted, "Mute in thinwire").changed() {
+            if theme::checkbox(ui, true, &mut muted, "Mute in thinwire").changed() {
                 out.push(Intent::SetChatMute {
                     protocol: conversation.protocol,
                     conversation_id: conversation.id.clone(),

@@ -142,7 +142,7 @@ impl VideoSlot {
                         0 => "Play video".to_owned(),
                         secs => format!("Play video {}:{:02}", secs / 60, secs % 60),
                     };
-                    if small_button(ui, &label) {
+                    if super::icons::play_button(ui, &label) {
                         press = true;
                     }
                 }
@@ -189,6 +189,7 @@ impl VideoSlot {
             }
             (width, height) => super::photos::photo_box(width, height),
         };
+        let size = super::photos::fit_width(size, ui.available_width());
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
         egui::Image::from_texture(&*texture)
             .corner_radius(theme::radius::ROW)

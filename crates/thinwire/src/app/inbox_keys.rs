@@ -2050,50 +2050,74 @@ fn a_person_who_types_shows_over_the_compose_field() {
     harness.get_by_label("Show others when I type").click();
     harness.run();
     assert!(!harness.state().settings.send_typing());
-    // The same menu has the switch of the unread count on the app icon
-    // (#513), on an OS that has a badge.
-    if thinwire_notify::BadgeCount::SUPPORTED {
-        assert!(harness.state().settings.unread_badge());
-        harness.get_by_label("Settings").click();
-        harness.run();
-        harness
-            .get_by_label("Show unread count on the app icon")
-            .click();
-        harness.run();
-        assert!(!harness.state().settings.unread_badge());
+}
+
+/// A click on a choice in the Settings menu keeps the menu open, so the
+/// user can change more than one value. A click outside, Esc, and the
+/// Settings button close it.
+#[test]
+fn a_choice_keeps_the_settings_menu_open() {
+    fn is_open(harness: &Harness<'_, InboxUi>) -> bool {
+        harness.query_by_label("Show others when I type").is_some()
     }
-    // The same menu has the switch of the control endpoint (ADR 0016). It
-    // is off until the user turns it on here.
-    assert!(!harness.state().settings.local_control());
+    let mut state = InboxUi::ready();
+    state.settings = Settings::in_memory();
+    let mut harness = harness(state);
+    harness.run();
     harness.get_by_label("Settings").click();
     harness.run();
-    harness
-        .get_by_label("Let the CLI and MCP read chats")
-        .click();
-    harness.run();
-    assert!(harness.state().settings.local_control());
-    // The same menu has the "Message colors" choice (#581).
-    assert!(!harness.state().settings.person_colors());
-    harness.get_by_label("Settings").click();
-    harness.run();
-    harness.get_by_label("One color for each person").click();
-    harness.run();
-    assert!(harness.state().settings.person_colors());
-    harness.get_by_label("Settings").click();
-    harness.run();
+    assert!(is_open(&harness));
+
+    let mut clicks = vec![
+        "Dark",
+        "Show others when I type",
+        "Hide message text",
+        "One color for each person",
+        "Always",
+        "Let the CLI and MCP read chats",
+    ];
+    // The switch of the unread count (#513) is there only on an OS that
+    // has a badge.
+    if thinwire_notify::BadgeCount::SUPPORTED {
+        clicks.push("Show unread count on the app icon");
+    }
+    for label in &clicks {
+        harness.get_by_label(label).click();
+        harness.run();
+        assert!(is_open(&harness), "{label} closed the menu");
+    }
+    let settings = &harness.state().settings;
+    assert!(!settings.send_typing());
+    assert!(settings.person_colors());
+    assert!(settings.local_control());
+    assert_eq!(
+        settings.media_download(),
+        thinwire_core::MediaDownload::Always
+    );
+    assert_eq!(
+        settings.unread_badge(),
+        !thinwire_notify::BadgeCount::SUPPORTED
+    );
     harness.get_by_label("Me and others").click();
     harness.run();
     assert!(!harness.state().settings.person_colors());
-    // The same menu has "Download media": a row of choices, not a
-    // drop-down list, so a click does not close the menu first.
+
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(!is_open(&harness), "Esc closes the menu");
     harness.get_by_label("Settings").click();
     harness.run();
-    harness.get_by_label("Always").click();
+    assert!(is_open(&harness));
+    harness.get_by_label("Settings").click();
     harness.run();
-    assert_eq!(
-        harness.state().settings.media_download(),
-        thinwire_core::MediaDownload::Always
-    );
+    assert!(!is_open(&harness), "the button closes the menu");
+    harness.get_by_label("Settings").click();
+    harness.run();
+    harness
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .click();
+    harness.run();
+    assert!(!is_open(&harness), "a click outside closes the menu");
 }
 
 /// A click on the picture in the thread header shows the details of the
@@ -2266,22 +2290,52 @@ fn a_wrapped_message_keeps_the_time_on_the_bottom() {
     let mut harness = harness(state);
     harness.run();
     let text = harness.get_by_role_and_label(egui::accesskit::Role::Label, body);
-    let time = harness
-        .query_all(By::new().role(egui::accesskit::Role::Label))
-        .filter(|node| node.rect().left() >= text.rect().right() - 2.0)
-        .min_by(|left, right| {
-            (left.rect().bottom() - text.rect().bottom())
-                .abs()
-                .total_cmp(&(right.rect().bottom() - text.rect().bottom()).abs())
-        })
-        .expect("time beside the message");
-    let gap = (time.rect().bottom() - text.rect().bottom()).abs();
+    let bubble = bubble_rect(&harness, body);
+    let time = time_in(&harness, bubble, body);
+    let gap = (time.bottom() - text.rect().bottom()).abs();
     assert!(gap < 6.0, "the time sits on the last line, gap {gap}");
+    assert!(
+        bubble.right() - time.right() < 20.0,
+        "the time is at the right end of the bubble"
+    );
+}
+
+/// An own bubble is as wide as its text, not as wide as the largest bubble.
+/// A text that leaves no room for the time has the time on its own line.
+#[test]
+fn a_bubble_is_as_wide_as_its_content() {
+    let mut state = InboxUi::ready();
+    for (id, body) in [
+        ("telegram:1:a", "Ok"),
+        (
+            "telegram:1:b",
+            "A much longer line that needs more of the width",
+        ),
+    ] {
+        let mut message = chat_message(id, body, 1_790_300_000);
+        message.outbound = true;
+        state
+            .snapshot
+            .apply(AdapterEvent::MessageReceived { message });
+    }
+    let mut harness = harness(state);
+    harness.run();
+    let short = bubble_rect(&harness, "Ok (sent)");
+    let long = bubble_rect(
+        &harness,
+        "A much longer line that needs more of the width (sent)",
+    );
+    assert!(short.width() < 140.0, "a short bubble, {}", short.width());
+    assert!(short.width() < long.width());
+    assert!(
+        (short.right() - long.right()).abs() < 1.0,
+        "own bubbles share the right edge"
+    );
 }
 
 #[test]
 fn a_pending_message_keeps_the_time_and_sending_on_the_last_line() {
-    let body = "On my way with the long note that wraps onto another line in this thread.";
+    let body = "On my way with the long note that wraps onto another line in this thread, and then some more.";
     let mut message = chat_message("telegram:1:pend", body, 1_790_300_000);
     message.outbound = true;
     message.delivery = Delivery::Pending;
@@ -2292,21 +2346,15 @@ fn a_pending_message_keeps_the_time_and_sending_on_the_last_line() {
     let mut harness = harness(state);
     harness.run();
     let text = harness.get_by_role_and_label(egui::accesskit::Role::Label, body);
-    let time = harness
-        .query_all(By::new().role(egui::accesskit::Role::Label))
-        .filter(|node| node.rect().left() >= text.rect().right() - 2.0)
-        .min_by(|left, right| {
-            (left.rect().bottom() - text.rect().bottom())
-                .abs()
-                .total_cmp(&(right.rect().bottom() - text.rect().bottom()).abs())
-        })
-        .expect("time beside the message");
-    let gap = (time.rect().bottom() - text.rect().bottom()).abs();
+    let bubble = bubble_rect(&harness, &format!("{body} (sending)"));
+    let time = time_in(&harness, bubble, body);
+    let gap = (time.bottom() - text.rect().bottom()).abs();
     assert!(gap < 6.0, "the time stays on the last line, gap {gap}");
+    assert!(bubble.contains_rect(time));
     let sending = harness.get_by_role_and_label(egui::accesskit::Role::Label, "Sending…");
     assert!(
-        sending.rect().left() >= text.rect().right() - 2.0,
-        "Sending… sits beside the message"
+        bubble.contains_rect(sending.rect()) && sending.rect().left() > time.left(),
+        "Sending… sits after the time"
     );
     let sending_gap = (sending.rect().bottom() - text.rect().bottom()).abs();
     assert!(
@@ -2889,6 +2937,27 @@ fn compose_top(harness: &Harness<'_, InboxUi>) -> f32 {
         .get_by_role(egui::accesskit::Role::MultilineTextInput)
         .rect()
         .top()
+}
+
+/// The time in `bubble`: the first label on its last line that is not the
+/// text `body`.
+fn time_in(harness: &Harness<'_, InboxUi>, bubble: egui::Rect, body: &str) -> egui::Rect {
+    harness
+        .query_all(By::new().role(egui::accesskit::Role::Label))
+        .filter(|node| node.accesskit_node().bounding_box().is_some())
+        .filter(|node| {
+            node.accesskit_node()
+                .value()
+                .is_none_or(|text| text != body)
+        })
+        .map(|node| node.rect())
+        .filter(|rect| bubble.contains_rect(*rect))
+        .max_by(|a, b| {
+            (a.bottom().round(), -a.left())
+                .partial_cmp(&(b.bottom().round(), -b.left()))
+                .expect("finite")
+        })
+        .expect("time in the bubble")
 }
 
 fn bubble_rect(harness: &Harness<'_, InboxUi>, body: &str) -> egui::Rect {

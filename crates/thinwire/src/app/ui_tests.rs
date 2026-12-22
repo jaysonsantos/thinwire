@@ -133,12 +133,12 @@ fn thread_draws_bubbles_by_side_with_times_and_day_breaks() {
     let bubble = &ui[ui.find("fn bubble(").expect("bubble")..];
     let bubble = &bubble[..bubble.find("\nfn ").expect("next")];
     assert!(bubble.contains("palette.out"));
-    assert!(bubble.contains("palette.surface"));
+    assert!(bubble.contains("day_pill(ui, day)"));
     assert!(bubble.contains("egui::Align::Max"));
     assert!(bubble.contains("egui::Align::Min"));
     assert!(bubble.contains("layout.day_break"));
     assert!(bubble.contains("layout.show_sender"));
-    assert!(bubble.contains("layout.time"));
+    assert!(bubble.contains("bubble_meta("));
     assert!(bubble.contains(".selectable(true)"));
     assert!(bubble.contains(".wrap()"));
     assert!(
@@ -683,7 +683,7 @@ fn notifications_reach_the_os_thread_and_the_title_counts_unread() {
     assert!(control.contains("Intent::SetNotifications("));
     assert!(control.contains("Intent::SetNotificationPreview("));
     assert!(
-        control.contains("add_enabled(on"),
+        control.contains("theme::checkbox(ui, on, &mut hide"),
         "the preview switch needs notifications on"
     );
 }
