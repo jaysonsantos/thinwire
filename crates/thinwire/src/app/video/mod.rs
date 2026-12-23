@@ -1,25 +1,27 @@
 //! In-app video (feature `video`, ADR 0015).
 //!
-//! One video plays at a time. A video file plays over the whole window. A
+//! One video with sound plays at a time, and GIFs play beside it (module
+//! `gif`). A video file plays over the whole window. A
 //! video message (`MessageVideo::is_note`) plays in its row, in the place of
 //! its thumbnail. Play, or a tap on the thumbnail, on a clip with no file
 //! asks the core for the download, and the clip starts when its path comes.
 //! Esc, Close, and a click outside the frame close the view over the
 //! window. A click on a video message pauses it, and Esc or Stop ends it.
 
+mod gif;
 mod player;
 
 use eframe::egui::{self, RichText};
 use thinwire_core::Intent;
-use thinwire_protocol::{ChatMessage, MessageVideo, ProtocolId};
+use thinwire_protocol::{ChatMessage, MessagePhoto, MessageVideo, ProtocolId};
 
 use super::{motion, theme};
-use player::{PlayState, VideoPlayer};
+use player::{Frame, PlayState, VideoPlayer};
 
 /// How often a playing video checks its end with no new frame.
 const POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct VideoKey {
     protocol: ProtocolId,
     conversation_id: String,
@@ -43,17 +45,24 @@ enum Slot {
 /// The video of the open chat.
 pub(crate) struct VideoSlot {
     slot: Slot,
+    /// The GIFs on screen, in both panes of the split view.
+    gifs: gif::Gifs,
 }
 
 impl Default for VideoSlot {
     fn default() -> Self {
-        Self { slot: Slot::Idle }
+        Self {
+            slot: Slot::Idle,
+            gifs: gif::Gifs::default(),
+        }
     }
 }
 
 impl VideoSlot {
-    /// The clip left the open chat: its player stops.
+    /// A frame of the app starts. The clip left the open chat: its player
+    /// stops.
     pub(crate) fn sync(&mut self, messages: &[ChatMessage]) {
+        self.gifs.begin_frame();
         let key = match &self.slot {
             Slot::Idle => return,
             Slot::Waiting(key) | Slot::Failed(key) | Slot::Playing { key, .. } => key,
@@ -71,6 +80,37 @@ impl VideoSlot {
 
     pub(crate) fn shutdown(&mut self) {
         self.slot = Slot::Idle;
+        self.gifs.shutdown();
+    }
+
+    /// The window lost the focus: the GIFs wait. A video goes on.
+    pub(crate) fn pause_gifs(&mut self) {
+        self.gifs.pause_all();
+    }
+
+    /// A GIF in its row, with its thumbnail and its controls.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one row: its ids, its clip, and its thumbnail"
+    )]
+    pub(crate) fn show_gif(
+        &mut self,
+        ui: &mut egui::Ui,
+        protocol: ProtocolId,
+        conversation_id: &str,
+        message_id: &str,
+        video: &MessageVideo,
+        photo: Option<&MessagePhoto>,
+        out: &mut Vec<Intent>,
+    ) {
+        let key = VideoKey {
+            protocol,
+            conversation_id: conversation_id.to_owned(),
+            message_id: message_id.to_owned(),
+        };
+        ui.push_id((conversation_id, message_id, "gif"), |ui| {
+            self.gifs.show(ui, &key, video, photo, out);
+        });
     }
 
     /// Close the video view, as Esc does. `true` when one was open.
@@ -347,20 +387,7 @@ impl VideoSlot {
                 ..
             } if playing == key => {
                 if let Some(frame) = player.take_frame() {
-                    let image = egui::ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.rgba,
-                    );
-                    match texture {
-                        Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-                        None => {
-                            *texture = Some(ctx.load_texture(
-                                "thinwire-video",
-                                image,
-                                egui::TextureOptions::LINEAR,
-                            ));
-                        }
-                    }
+                    show_frame(ctx, texture, &frame);
                 }
                 if player.poll() == PlayState::Playing {
                     ctx.request_repaint_after(POLL);
@@ -384,6 +411,21 @@ impl VideoSlot {
                 Slot::Failed(key)
             }
         };
+    }
+}
+
+/// Put a new picture of a clip into its texture.
+fn show_frame(ctx: &egui::Context, texture: &mut Option<egui::TextureHandle>, frame: &Frame) {
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [frame.width as usize, frame.height as usize],
+        &frame.rgba,
+    );
+    match texture {
+        Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+        None => {
+            *texture =
+                Some(ctx.load_texture("thinwire-video", image, egui::TextureOptions::LINEAR));
+        }
     }
 }
 

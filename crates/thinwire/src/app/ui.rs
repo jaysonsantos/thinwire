@@ -4528,37 +4528,49 @@ fn bubble_media(
     let widgets = &mut ui.visuals_mut().widgets;
     widgets.inactive.weak_bg_fill = palette.bg;
     widgets.hovered.weak_bg_fill = motion::mix(palette.bg, palette.text, 0.08);
-    // A tap on the thumbnail of a video plays the video, not the still
-    // picture. A video message that plays has its frame in the place of the
-    // thumbnail.
-    let inline = player.show_video_inline(
+    // A GIF draws its thumbnail and its controls itself.
+    let gif = player.show_gif(
         ui,
         message.protocol,
         message.conversation_id,
         message.id,
         message.video,
-    );
-    let tapped = !inline
-        && message.photo.is_some_and(|photo| {
-            super::photos::show(
-                ui,
-                message.protocol,
-                message.conversation_id,
-                message.id,
-                photo,
-                message.video.is_none(),
-                out,
-            )
-        });
-    player.show_video(
-        ui,
-        message.protocol,
-        message.conversation_id,
-        message.id,
-        message.video,
-        tapped,
+        message.photo,
         out,
     );
+    if !gif {
+        // A tap on the thumbnail of a video plays the video, not the still
+        // picture. A video message that plays has its frame in the place of the
+        // thumbnail.
+        let inline = player.show_video_inline(
+            ui,
+            message.protocol,
+            message.conversation_id,
+            message.id,
+            message.video,
+        );
+        let tapped = !inline
+            && message.photo.is_some_and(|photo| {
+                super::photos::show(
+                    ui,
+                    message.protocol,
+                    message.conversation_id,
+                    message.id,
+                    photo,
+                    message.video.is_none(),
+                    out,
+                )
+            });
+        player.show_video(
+            ui,
+            message.protocol,
+            message.conversation_id,
+            message.id,
+            message.video,
+            tapped,
+            out,
+        );
+    }
     player.show(
         ui,
         message.protocol,

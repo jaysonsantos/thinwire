@@ -50,7 +50,7 @@ pub(super) enum Kind {
     Voice,
     Audio,
     Video,
-    /// A video that Signal shows as a GIF. It plays as a video.
+    /// A video that Signal shows as a GIF. It plays in its row by itself.
     Gif,
     File,
 }
@@ -229,7 +229,13 @@ impl MediaBook {
             let file_id = voice_file_id(&message.id);
             let (width, height) = (pointer.width.unwrap_or(0), pointer.height.unwrap_or(0));
             // Signal does not send the length of a video.
-            message.video = MessageVideo::new(0, width, height, file_id, None);
+            message.video = MessageVideo::new(0, width, height, file_id, None).map(|video| {
+                if kind(pointer) == Kind::Gif {
+                    video.into_gif()
+                } else {
+                    video
+                }
+            });
             if message.video.is_some() {
                 book.videos.insert(file_id, pointer.clone());
                 message.photo = video_picture(pointer);
@@ -536,7 +542,7 @@ mod tests {
 
     /// A video gets a handle and keeps its label. Its picture is the
     /// blurred picture of the attachment, at the size of the video. A GIF
-    /// is a video. A video is never a video message: Signal has none.
+    /// is a clip of its own kind. A video is never a video message: Signal has none.
     #[test]
     fn a_video_has_a_handle_and_a_blurred_picture() {
         let book = MediaBook::default();
@@ -554,7 +560,7 @@ mod tests {
         assert_eq!(video.file_id(), voice_file_id("m4"));
         assert_eq!(video.size(), (640, 360));
         assert_eq!(video.duration_secs(), 0, "Signal does not send the length");
-        assert!(!video.is_note());
+        assert!(!video.is_note() && !video.is_gif());
         assert!(video.file().is_none());
         let photo = row.photo.expect("the blurred picture");
         assert_eq!((photo.width, photo.height), (640, 360));
@@ -578,7 +584,7 @@ mod tests {
         gif.body = "look".into();
         book.dress(&mut gif, &[pointer("video/mp4", 8)], Some("look"), None);
         assert_eq!(gif.body, "look");
-        assert!(gif.video.is_some());
+        assert!(gif.video.is_some_and(|video| video.is_gif()));
         assert!(gif.photo.is_none());
 
         // The thumbnail of the attachment wins over the blurred picture.

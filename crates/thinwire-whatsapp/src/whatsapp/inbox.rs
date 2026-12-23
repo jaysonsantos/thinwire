@@ -50,6 +50,8 @@ pub(super) const MEDIA_MAX_BYTES: usize = 512 * 1024;
 
 /// The body of a photo message with no caption.
 pub(super) const PHOTO_LABEL: &str = "[photo]";
+/// The body of a GIF with no caption.
+pub(super) const GIF_LABEL: &str = "[GIF]";
 
 /// The body of a document message with no caption and no file name.
 pub(super) const DOCUMENT_LABEL: &str = "[document]";
@@ -249,6 +251,9 @@ pub(super) struct Video {
     /// A video message: a round clip that a person records in the chat.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub note: bool,
+    /// A GIF: a clip with no sound that plays again and again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gif: bool,
     /// The JPEG thumbnail of the message.
     #[serde(
         default,
@@ -265,6 +270,7 @@ impl fmt::Debug for Video {
             .field("seconds", &self.seconds)
             .field("size", &(self.width, self.height))
             .field("note", &self.note)
+            .field("gif", &self.gif)
             .field("thumbnail", &self.thumbnail.as_ref().map(Vec::len))
             .finish_non_exhaustive()
     }
@@ -290,7 +296,11 @@ impl Video {
 
     fn clip(&self, file_id: i32) -> Option<MessageVideo> {
         let clip = MessageVideo::new(self.seconds, self.width, self.height, file_id, None)?;
-        Some(if self.note { clip.into_note() } else { clip })
+        Some(match (self.note, self.gif) {
+            (true, _) => clip.into_note(),
+            (false, true) => clip.into_gif(),
+            (false, false) => clip,
+        })
     }
 }
 
@@ -2444,7 +2454,15 @@ impl Inbox {
         let video = message
             .video
             .as_ref()
-            .and_then(|video| video.clip(voice_file_id(&message.chat_jid, &message.id)));
+            .and_then(|video| video.clip(voice_file_id(&message.chat_jid, &message.id)))
+            // A cached row from before the mark of a GIF has only its label.
+            .map(|clip| {
+                if message.body == GIF_LABEL {
+                    clip.into_gif()
+                } else {
+                    clip
+                }
+            });
         let photo = picture.or_else(|| {
             video
                 .as_ref()
@@ -2991,9 +3009,30 @@ pub(super) mod tests {
                 height: 360,
                 media: MediaRef::fake(MediaClass::Video, id),
                 note,
+                gif: false,
                 thumbnail: Some(PIXEL_PNG.to_vec()),
             }),
             ..message(chat, id, "[video]", 4)
+        }
+    }
+
+    /// A GIF has its own mark, with a caption too. A row that the cache kept
+    /// from before that mark has only the label.
+    #[test]
+    fn a_gif_row_is_a_gif_also_from_an_older_cache() {
+        let chat = "111@s.whatsapp.net";
+        let mut inbox = Inbox::default();
+        let mut captioned = video_message(chat, "g1", false);
+        captioned.body = "look".into();
+        if let Some(video) = captioned.video.as_mut() {
+            video.gif = true;
+        }
+        let mut older = video_message(chat, "g2", false);
+        older.body = GIF_LABEL.into();
+        let events = inbox.apply_messages(vec![captioned, older]);
+        for id in ["g1", "g2"] {
+            let row = received_id(&events, id).expect("row");
+            assert!(row.video.expect("clip").is_gif(), "{id}");
         }
     }
 
@@ -3020,7 +3059,7 @@ pub(super) mod tests {
         assert_eq!(video.duration_secs(), 12);
         assert_eq!(video.size(), (640, 360));
         assert_eq!(video.file_id(), voice_file_id(chat, "v1"));
-        assert!(!video.is_note());
+        assert!(!video.is_note() && !video.is_gif());
         assert!(video.file().is_none());
         let photo = row.photo.expect("the thumbnail");
         assert_eq!((photo.width, photo.height), (640, 360));

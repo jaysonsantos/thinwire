@@ -395,9 +395,19 @@ pub struct MessageVideo {
     file_id: i32,
     file: Option<AudioPath>,
     failed: bool,
+    kind: ClipKind,
+}
+
+/// Where and how a clip plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipKind {
+    /// A video file. It plays over the window.
+    File,
     /// A video message: a short clip that a person records in the chat, as a
-    /// voice note with a picture. It plays in its row, not over the window.
-    note: bool,
+    /// voice note with a picture. It plays in its row.
+    Note,
+    /// A GIF: a clip with no sound. It plays in its row again and again.
+    Gif,
 }
 
 impl MessageVideo {
@@ -418,21 +428,35 @@ impl MessageVideo {
             file_id,
             file,
             failed: false,
-            note: false,
+            kind: ClipKind::File,
         })
     }
 
     /// The same clip as a video message. It plays in its row.
     #[must_use]
     pub fn into_note(mut self) -> Self {
-        self.note = true;
+        self.kind = ClipKind::Note;
+        self
+    }
+
+    /// The same clip as a GIF. It plays in its row with no sound, again and
+    /// again.
+    #[must_use]
+    pub fn into_gif(mut self) -> Self {
+        self.kind = ClipKind::Gif;
         self
     }
 
     /// A video message, not a video file. It plays in its row.
     #[must_use]
     pub fn is_note(&self) -> bool {
-        self.note
+        self.kind == ClipKind::Note
+    }
+
+    /// A GIF, not a video with sound. It plays in its row by itself.
+    #[must_use]
+    pub fn is_gif(&self) -> bool {
+        self.kind == ClipKind::Gif
     }
 
     #[must_use]
@@ -484,7 +508,7 @@ impl fmt::Debug for MessageVideo {
             .field("file_id", &self.file_id)
             .field("file", &self.file)
             .field("failed", &self.failed)
-            .field("note", &self.note)
+            .field("kind", &self.kind)
             .finish()
     }
 }

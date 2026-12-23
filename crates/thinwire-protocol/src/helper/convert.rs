@@ -1067,6 +1067,7 @@ fn video_to_wire(video: &MessageVideo) -> Option<WireVideo> {
         height,
         file_id: video.file_id(),
         note: video.is_note(),
+        gif: video.is_gif(),
     })
 }
 
@@ -1103,7 +1104,11 @@ fn video_from_wire(video: WireVideo) -> Option<MessageVideo> {
         video.file_id,
         None,
     )?;
-    Some(if video.note { clip.into_note() } else { clip })
+    Some(match (video.note, video.gif) {
+        (true, _) => clip.into_note(),
+        (false, true) => clip.into_gif(),
+        (false, false) => clip,
+    })
 }
 
 /// The first size that holds its bytes. A photo with no bytes, or with too
@@ -1512,6 +1517,7 @@ mod tests {
                 height: 360,
                 file_id: 9,
                 note: false,
+                gif: false,
             })
         );
         let back = message_from_wire(ProtocolId::WhatsApp, wire);
@@ -1542,6 +1548,13 @@ mod tests {
         );
         assert_eq!(video.duration_secs(), 3);
 
+        // A GIF stays a GIF: it plays in its row by itself.
+        let mut gif = clip.clone();
+        gif.video = gif.video.map(MessageVideo::into_gif);
+        let back = message_from_wire(ProtocolId::WhatsApp, message_to_wire(gif));
+        let video = back.video.expect("video");
+        assert!(video.is_gif() && !video.is_note());
+
         // A handle that is not positive is not a video.
         let mut bad = message_to_wire(clip);
         bad.video = Some(WireVideo {
@@ -1550,6 +1563,7 @@ mod tests {
             height: 0,
             file_id: 0,
             note: false,
+            gif: false,
         });
         assert!(message_from_wire(ProtocolId::WhatsApp, bad).video.is_none());
 

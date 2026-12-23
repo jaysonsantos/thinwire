@@ -280,6 +280,39 @@ impl<B: Backend> Player<B> {
         let _ = (ui, messages);
     }
 
+    /// The window lost the focus: the GIFs in the rows wait.
+    pub(crate) fn pause_gifs(&mut self) {
+        #[cfg(feature = "video")]
+        self.video.pause_gifs();
+    }
+
+    /// A GIF in its row, with its thumbnail and its controls. `false`: the
+    /// message has no GIF, or the build has no `video` feature.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one row: its ids, its clip, and its thumbnail"
+    )]
+    pub(crate) fn show_gif(
+        &mut self,
+        ui: &mut egui::Ui,
+        protocol: ProtocolId,
+        conversation_id: &str,
+        message_id: &str,
+        video: Option<&MessageVideo>,
+        photo: Option<&thinwire_protocol::MessagePhoto>,
+        out: &mut Vec<Intent>,
+    ) -> bool {
+        #[cfg(feature = "video")]
+        if let Some(video) = video.filter(|video| video.is_gif()) {
+            self.video
+                .show_gif(ui, protocol, conversation_id, message_id, video, photo, out);
+            return true;
+        }
+        #[cfg(not(feature = "video"))]
+        let _ = (ui, protocol, conversation_id, message_id, video, photo, out);
+        false
+    }
+
     /// The frame of a video message that plays in its row. `false`: the row
     /// does not play now, and the caller draws the thumbnail.
     pub(crate) fn show_video_inline(

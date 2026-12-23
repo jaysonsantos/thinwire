@@ -9,7 +9,7 @@ use thinwire_protocol::WhatsAppPhoneVault;
 use thinwire_protocol::{
     AccountState, AdapterCommand, AdapterEvent, AdapterStatus, AudioPath, ChatMessage, ChatTopic,
     Conversation, Delivery, DiscordAdapter, ForwardTopic, FoundMessage, HelperFault, HelperState,
-    HistoryStoreCursor, MAX_ATTACHMENTS, MessageAudio, MessageTopic, OutgoingFile,
+    HistoryStoreCursor, MAX_ATTACHMENTS, MessageAudio, MessageTopic, MessageVideo, OutgoingFile,
     ProtocolCapabilities, ProtocolId, StoreAccessReason, TelegramApiSource, TelegramAuthError,
     TelegramAuthPhase, TelegramAuthStep, TelegramCodeVia, TelegramSecretVault, VoiceStop, catalog,
     ordered_topics, telegram_api_available, topic_mute_id, with_outbox_read,
@@ -6813,6 +6813,7 @@ impl Snapshot {
             None => {}
         }
         self.clear_viewed_unread();
+        self.fetch_gifs();
     }
 
     /// The window gained or lost focus. Focus clears the open chat's badge.
@@ -8946,9 +8947,11 @@ impl Snapshot {
     /// Download the video, and for Telegram the photo, of a message by
     /// itself: a live message of any chat, or a row of the open thread. A
     /// clip longer than [`crate::media_auto::AUTO_VIDEO_MAX_SECS`] waits for
-    /// Play. A secret photo waits for the chat.
+    /// Play. A secret photo waits for the chat. Own media stays on the
+    /// server, but an own GIF downloads: it plays in its row by itself.
     fn auto_fetch(&mut self, message: &ChatMessage) {
-        if !self.auto_media || message.outbound {
+        let gif = message.video.as_ref().is_some_and(MessageVideo::is_gif);
+        if !self.auto_media || (message.outbound && !gif) {
             return;
         }
         let open =
@@ -8974,7 +8977,7 @@ impl Snapshot {
         }
         // Only Telegram photos download through the core. A helper fetches
         // its own (`SetAutoDownload`), and Discord sends the image bytes.
-        if !protocol.is(ProtocolKind::Telegram) {
+        if !protocol.is(ProtocolKind::Telegram) || message.outbound {
             return;
         }
         let Some(photo) = message
@@ -8998,6 +9001,28 @@ impl Snapshot {
                 file_id,
                 secret: false,
             });
+        }
+    }
+
+    /// A chat that opens downloads the GIFs of its loaded rows, so they play
+    /// in their rows. A row that came while the chat was closed has none yet.
+    fn fetch_gifs(&mut self) {
+        if !self.auto_media || self.viewed.is_none() {
+            return;
+        }
+        let gifs: Vec<ChatMessage> = self
+            .selected_messages()
+            .iter()
+            .filter(|message| {
+                message
+                    .video
+                    .as_ref()
+                    .is_some_and(|video| video.is_gif() && video.file().is_none())
+            })
+            .cloned()
+            .collect();
+        for message in &gifs {
+            self.auto_fetch(message);
         }
     }
 
@@ -11369,6 +11394,36 @@ mod tests {
             media_commands(&snapshot.take_commands()).is_empty(),
             "own media"
         );
+    }
+
+    /// A chat that opens downloads the GIFs of its loaded rows, own ones too.
+    /// Another video of an old row waits. Off, no GIF downloads.
+    #[test]
+    fn a_chat_that_opens_downloads_its_gifs() {
+        let rows = |on: bool| {
+            let mut snapshot = telegram_chat_with_rows(&[]);
+            snapshot.apply(AdapterEvent::ConversationUpsert {
+                conversation: test_support::telegram_chat(2, "Bob", 1),
+            });
+            snapshot.set_auto_media(on);
+            for id in 1..=3 {
+                let mut row = live_media_message(2, id);
+                row.arrival = thinwire_protocol::Arrival::History;
+                row.photo = None;
+                row.outbound = id == 2;
+                if id != 3 {
+                    row.video = row.video.map(MessageVideo::into_gif);
+                }
+                snapshot.apply(AdapterEvent::MessageReceived { message: row });
+            }
+            assert!(media_commands(&snapshot.take_commands()).is_empty());
+            snapshot.set_window_focus(true);
+            snapshot.select_conversation("telegram:2".into());
+            snapshot.sync_viewed();
+            media_commands(&snapshot.take_commands())
+        };
+        assert_eq!(rows(true), vec![("video", 41), ("video", 42)]);
+        assert!(rows(false).is_empty());
     }
 
     /// A failed download that the app started leaves no mark on the row.

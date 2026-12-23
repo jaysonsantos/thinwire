@@ -1028,6 +1028,12 @@ fn reveal(ctx: &egui::Context, message_id: &str) {
     store(ctx, state);
 }
 
+/// The photo is under its spoiler blur, and no click revealed it.
+#[cfg(feature = "video")]
+pub(crate) fn spoiler_hidden(ctx: &egui::Context, message_id: &str, photo: &MessagePhoto) -> bool {
+    photo.has_spoiler && !is_revealed(ctx, message_id)
+}
+
 fn is_revealed(ctx: &egui::Context, message_id: &str) -> bool {
     photo_ui(ctx).revealed.iter().any(|id| id == message_id)
 }

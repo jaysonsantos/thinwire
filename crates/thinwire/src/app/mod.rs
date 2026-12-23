@@ -500,6 +500,9 @@ impl ThinwireApp {
         });
         if self.last_focus != Some(focused) {
             self.last_focus = Some(focused);
+            if !focused {
+                self.player.pause_gifs();
+            }
             self.core.dispatch(Intent::WindowFocus(focused));
         }
     }

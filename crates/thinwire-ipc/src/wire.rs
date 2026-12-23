@@ -33,8 +33,9 @@ use crate::SecretText;
 /// [`WireCommand::SetAutoDownload`]. Version 13 adds
 /// [`WireReaction::names`]. Version 14 adds [`WireMessage::reply_quote`].
 /// Version 15 adds [`WireMessage::link_preview`]. Version 16 adds
-/// [`WireCommand::ForwardMessages`]. An older peer cannot read those lines.
-pub const PROTOCOL_VERSION: u32 = 16;
+/// [`WireCommand::ForwardMessages`]. Version 17 adds [`WireVideo::gif`]. An
+/// older peer cannot read those lines.
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// One unreadable stretch on a history page.
 ///
@@ -544,6 +545,9 @@ pub struct WireVideo {
     /// plays in its row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub note: bool,
+    /// A GIF: a clip with no sound. It plays in its row again and again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gif: bool,
 }
 
 /// The document of a message. `file_id` is a handle of the helper, not a
@@ -886,7 +890,7 @@ mod tests {
 
     /// The lines of wire version 9. A video crosses as a handle with its
     /// length and its size. A message with no video has no key for it, and
-    /// a clip that is not a video message has no `note` key. The download
+    /// a clip that is not a video message or a GIF has no key for that. The download
     /// request and both answers read back. `Debug` shows no path.
     #[test]
     fn a_video_and_its_download_lines_survive_the_wire() {
@@ -898,6 +902,7 @@ mod tests {
             height: 360,
             file_id: 7,
             note: false,
+            gif: false,
         });
         let text = serde_json::to_string(&with_video).expect("encode");
         assert!(
@@ -918,6 +923,14 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<WireMessage>(&text).expect("decode"),
             note
+        );
+        let mut gif = with_video.clone();
+        gif.video = gif.video.map(|video| WireVideo { gif: true, ..video });
+        let text = serde_json::to_string(&gif).expect("encode");
+        assert!(text.contains(r#""gif":true"#), "{text}");
+        assert_eq!(
+            serde_json::from_str::<WireMessage>(&text).expect("decode"),
+            gif
         );
         let plain = serde_json::to_string(&message()).expect("encode");
         assert!(!plain.contains("video"), "{plain}");

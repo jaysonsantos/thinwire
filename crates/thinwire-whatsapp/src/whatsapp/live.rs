@@ -22,9 +22,9 @@ use whatsapp_rust::{Client, ClientError, Jid, RunCompletionReason};
 
 use super::inbox::TargetRef;
 use super::inbox::{
-    Document, HistoryChat, LINK_THUMBNAIL_BYTES, Link, ME, MEDIA_MAX_BYTES, MediaClass, MediaRef,
-    Mute, PHOTO_LABEL, Quote, STICKER_DOWNLOAD_MAX, Sticker, THUMBNAIL_MAX_BYTES, Video, Voice,
-    WaContact, WaMessage, WaReaction,
+    Document, GIF_LABEL, HistoryChat, LINK_THUMBNAIL_BYTES, Link, ME, MEDIA_MAX_BYTES, MediaClass,
+    MediaRef, Mute, PHOTO_LABEL, Quote, STICKER_DOWNLOAD_MAX, Sticker, THUMBNAIL_MAX_BYTES, Video,
+    Voice, WaContact, WaMessage, WaReaction,
 };
 use super::link::{Callbacks, LinkBackend, StartError, Started};
 use super::path::{
@@ -755,6 +755,7 @@ fn video_of(message: &wa::Message) -> Option<Video> {
         height: video.height.unwrap_or(0),
         media: media_ref(MediaClass::Video, video, video.mimetype.as_deref())?,
         note,
+        gif: !note && video.gif_playback == Some(true),
         thumbnail: video
             .jpeg_thumbnail
             .clone()
@@ -800,7 +801,7 @@ fn body_of(message: &wa::Message) -> Option<String> {
         .as_option()
         .is_some_and(|video| video.gif_playback == Some(true))
     {
-        "[GIF]"
+        GIF_LABEL
     } else if base.video_message.is_set() {
         "[video]"
     } else if base.ptv_message.is_set() {
@@ -833,7 +834,7 @@ fn body_of(message: &wa::Message) -> Option<String> {
 /// the helper keeps) does not forward: its text is not the message.
 const LABELS: [&str; 9] = [
     PHOTO_LABEL,
-    "[GIF]",
+    GIF_LABEL,
     "[video]",
     "[video message]",
     "[voice message]",
@@ -893,9 +894,9 @@ fn forward_source(message: &WaMessage) -> Option<wa::Message> {
         if video.note {
             out.ptv_message = MessageField::some(clip);
         } else {
-            let gif = body == "[GIF]";
+            let gif = video.gif || body == GIF_LABEL;
             clip.gif_playback = gif.then_some(true);
-            clip.caption = caption_of(body, if gif { "[GIF]" } else { "[video]" });
+            clip.caption = caption_of(body, if gif { GIF_LABEL } else { "[video]" });
             out.video_message = MessageField::some(clip);
         }
     } else if let Some(picture) = &message.sticker {
@@ -1322,6 +1323,7 @@ impl WhatsAppSender for LiveSender {
                         height: 0,
                         media: reference(MediaClass::Video),
                         note: false,
+                        gif: false,
                         thumbnail: None,
                     }),
                 ),
@@ -1836,7 +1838,7 @@ mod tests {
     }
 
     /// A video message has a download reference, its length, its size, and
-    /// its thumbnail. A GIF is a normal clip with its own label. A caption
+    /// its thumbnail. A GIF is a clip with its own mark and label. A caption
     /// is the body.
     #[test]
     fn a_video_and_a_gif_are_clips() {
@@ -1857,7 +1859,9 @@ mod tests {
 
         let gif = video_message(video_with(|video| video.gif_playback = Some(true)));
         assert_eq!(body_of(&gif).as_deref(), Some("[GIF]"));
-        assert!(!video_of(&gif).expect("a clip").note);
+        let clip = video_of(&gif).expect("a clip");
+        assert!(clip.gif && !clip.note, "it plays in its row by itself");
+        assert!(!video.gif);
 
         let caption = video_message(video_with(|video| video.caption = Some("look".into())));
         assert_eq!(body_of(&caption).as_deref(), Some("look"));

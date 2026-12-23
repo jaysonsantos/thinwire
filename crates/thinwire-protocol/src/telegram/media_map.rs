@@ -81,7 +81,7 @@ pub(super) fn map_content(content: &tdlib_rs::enums::MessageContent) -> Mapped {
                 file: &message.video.video,
                 secret: message.is_secret,
                 spoiler: message.has_spoiler,
-                note: false,
+                kind: |video| video,
             },
             Some(&message.caption),
         ),
@@ -96,7 +96,7 @@ pub(super) fn map_content(content: &tdlib_rs::enums::MessageContent) -> Mapped {
                 file: &message.animation.animation,
                 secret: message.is_secret,
                 spoiler: message.has_spoiler,
-                note: false,
+                kind: MessageVideo::into_gif,
             },
             Some(&message.caption),
         ),
@@ -111,7 +111,7 @@ pub(super) fn map_content(content: &tdlib_rs::enums::MessageContent) -> Mapped {
                 file: &message.video_note.video,
                 secret: message.is_secret,
                 spoiler: false,
-                note: true,
+                kind: MessageVideo::into_note,
             },
             None,
         ),
@@ -413,8 +413,9 @@ struct Clip<'a> {
     file: &'a tdlib_rs::types::File,
     secret: bool,
     spoiler: bool,
-    /// A video message (TDLib "video note"). It plays in its row.
-    note: bool,
+    /// Makes the clip a video message (TDLib "video note") or a GIF (TDLib
+    /// "animation"): each plays in its row. A video file stays as it is.
+    kind: fn(MessageVideo) -> MessageVideo,
 }
 
 /// A clip: its thumbnail is the photo of the row, and the file plays in the
@@ -467,8 +468,8 @@ fn map_clip(clip: &Clip<'_>, caption: Option<&tdlib_rs::types::FormattedText>) -
         .is_downloading_completed
         .then(|| AudioPath::new(clip.file.local.path.clone()))
         .flatten();
-    mapped.video = MessageVideo::new(size(clip.duration), width, height, clip.file.id, local)
-        .map(|video| if clip.note { video.into_note() } else { video });
+    mapped.video =
+        MessageVideo::new(size(clip.duration), width, height, clip.file.id, local).map(clip.kind);
     mapped
 }
 

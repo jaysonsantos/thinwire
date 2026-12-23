@@ -6,7 +6,9 @@
 //! paint again. The UI thread never waits on GStreamer.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -52,10 +54,22 @@ pub(crate) enum VideoError {
 /// frame is dropped, so a bad file does not fill the memory.
 const MAX_SIDE: u32 = 4096;
 
+/// The shortest round of a clip that plays again and again. A file with one
+/// picture and no length would start again without a pause.
+const MIN_ROUND: Duration = Duration::from_millis(100);
+
+/// The parts of `playbin` that a clip with no sound uses. With no `audio`,
+/// it never opens a sound device.
+const SILENT_FLAGS: &str = "video+soft-colorbalance+deinterlace";
+
 pub(crate) struct VideoPlayer {
     playbin: gst::Element,
     latest: Arc<Mutex<Option<Frame>>>,
     state: PlayState,
+    /// The last picture of the file is out. Only a looping clip reads it.
+    ended: Arc<AtomicBool>,
+    /// The start of this round of a clip that plays again and again.
+    round: Option<Instant>,
 }
 
 impl std::fmt::Debug for VideoPlayer {
@@ -76,12 +90,44 @@ impl VideoPlayer {
         Self::open_with(path, None, on_frame)
     }
 
+    /// Start a GIF: it has no sound, and [`Self::poll`] starts it again at
+    /// its end.
+    pub(crate) fn open_gif(
+        path: &Path,
+        on_frame: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, VideoError> {
+        let mut player = Self::start(path, on_frame, |playbin| {
+            playbin.set_property_from_str("flags", SILENT_FLAGS);
+            Ok(())
+        })?;
+        player.round = Some(Instant::now());
+        Ok(player)
+    }
+
     /// As [`Self::open`]. `audio_sink` replaces the audio sink of the
     /// platform: a test plays no sound.
     pub(crate) fn open_with(
         path: &Path,
         audio_sink: Option<&str>,
         on_frame: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, VideoError> {
+        Self::start(path, on_frame, |playbin| {
+            if let Some(name) = audio_sink {
+                let audio = gst::ElementFactory::make(name)
+                    .build()
+                    .map_err(|_| VideoError::Unavailable)?;
+                playbin.set_property("audio-sink", &audio);
+            }
+            Ok(())
+        })
+    }
+
+    /// Play the file at `path`. `sound` sets the audio side of the `playbin`
+    /// before it starts.
+    fn start(
+        path: &Path,
+        on_frame: impl Fn() + Send + Sync + 'static,
+        sound: impl FnOnce(&gst::Element) -> Result<(), VideoError>,
     ) -> Result<Self, VideoError> {
         init()?;
         let uri = gst::glib::filename_to_uri(path, None).map_err(|_| VideoError::NotPlayable)?;
@@ -99,6 +145,10 @@ impl VideoPlayer {
             .build();
         let latest = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&latest);
+        let ended = Arc::new(AtomicBool::new(false));
+        let end = Arc::clone(&ended);
+        let on_frame = Arc::new(on_frame);
+        let on_end = Arc::clone(&on_frame);
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
@@ -109,15 +159,14 @@ impl VideoPlayer {
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })
+                .eos(move |_| {
+                    end.store(true, Ordering::Release);
+                    on_end();
+                })
                 .build(),
         );
         playbin.set_property("video-sink", &sink);
-        if let Some(name) = audio_sink {
-            let audio = gst::ElementFactory::make(name)
-                .build()
-                .map_err(|_| VideoError::Unavailable)?;
-            playbin.set_property("audio-sink", &audio);
-        }
+        sound(&playbin)?;
         playbin
             .set_state(gst::State::Playing)
             .map_err(|_| VideoError::NotPlayable)?;
@@ -125,6 +174,8 @@ impl VideoPlayer {
             playbin,
             latest,
             state: PlayState::Playing,
+            ended,
+            round: None,
         })
     }
 
@@ -143,7 +194,9 @@ impl VideoPlayer {
         };
         while let Some(message) = bus.pop() {
             match message.view() {
-                gst::MessageView::Eos(_) => self.state = PlayState::Ended,
+                gst::MessageView::Eos(_) if self.round.is_none() => {
+                    self.state = PlayState::Ended;
+                }
                 gst::MessageView::Error(_) => {
                     // The GStreamer text can name the path. It stays out.
                     tracing::warn!("a video could not be played");
@@ -152,7 +205,34 @@ impl VideoPlayer {
                 _ => {}
             }
         }
+        if let Some(round) = self.round
+            && self.state == PlayState::Playing
+            && round.elapsed() >= MIN_ROUND
+            && self.ended.swap(false, Ordering::AcqRel)
+        {
+            self.rewind();
+            self.round = Some(Instant::now());
+        }
         self.state
+    }
+
+    /// Pause the clip, or play it from where it is.
+    pub(crate) fn set_playing(&mut self, playing: bool) {
+        let now = match self.state {
+            PlayState::Playing => true,
+            PlayState::Paused => false,
+            PlayState::Ended | PlayState::Failed => return,
+        };
+        if now != playing {
+            self.toggle();
+        }
+    }
+
+    fn rewind(&self) {
+        let _ = self.playbin.seek_simple(
+            gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+            gst::ClockTime::ZERO,
+        );
     }
 
     /// Pause a video that plays. Play a paused one. Play an ended one from
@@ -162,10 +242,7 @@ impl VideoPlayer {
             PlayState::Playing => PlayState::Paused,
             PlayState::Paused => PlayState::Playing,
             PlayState::Ended => {
-                let _ = self.playbin.seek_simple(
-                    gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
-                    gst::ClockTime::ZERO,
-                );
+                self.rewind();
                 PlayState::Playing
             }
             PlayState::Failed => return,
@@ -272,8 +349,6 @@ fn frame_of(sample: &gst::Sample) -> Option<Frame> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use super::*;
 
     #[test]
@@ -320,6 +395,51 @@ mod tests {
         assert!(frames.load(std::sync::atomic::Ordering::SeqCst) > 1);
         player.toggle();
         assert_eq!(player.poll(), PlayState::Playing, "play starts it again");
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A GIF starts again at its end, with no sound device. A pause stops
+    /// it, and it goes on after that.
+    #[test]
+    fn a_gif_plays_again_and_again() {
+        let dir = std::env::temp_dir()
+            .join("thinwire-video-tests")
+            .join(format!("{}-gif", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("clip.mp4");
+        std::fs::write(&path, include_bytes!("fixtures/clip.mp4")).expect("write");
+        let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&frames);
+        let mut player = VideoPlayer::open_gif(&path, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("the clip starts");
+        let mut rounds = 0;
+        let mut round = player.round;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline && rounds < 3 {
+            assert_eq!(player.poll(), PlayState::Playing);
+            if player.round != round {
+                round = player.round;
+                rounds += 1;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(rounds, 3, "it starts again at each end");
+        player.set_playing(false);
+        assert_eq!(player.poll(), PlayState::Paused);
+        std::thread::sleep(Duration::from_millis(200));
+        let still = frames.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(frames.load(Ordering::SeqCst), still, "no frame in a pause");
+        player.set_playing(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && frames.load(Ordering::SeqCst) == still {
+            let _ = player.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(frames.load(Ordering::SeqCst) > still);
         drop(player);
         let _ = std::fs::remove_dir_all(&dir);
     }
