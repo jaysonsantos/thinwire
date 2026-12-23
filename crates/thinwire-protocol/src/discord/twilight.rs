@@ -138,6 +138,20 @@ fn channel_summary(channel: Channel) -> ChannelSummary {
 
 fn message_summary(message: Message) -> MessageSummary {
     let author = message.author.global_name.unwrap_or(message.author.name);
+    let is_gif = |attachment: &twilight_model::channel::Attachment| {
+        attachment
+            .content_type
+            .as_deref()
+            .is_some_and(crate::media::is_gif_mime)
+    };
+    // The app draws a still image. A GIF file is a clip.
+    let is_still = |attachment: &twilight_model::channel::Attachment| {
+        !is_gif(attachment)
+            && attachment
+                .content_type
+                .as_deref()
+                .is_some_and(|kind| kind.starts_with("image/"))
+    };
     let mut images = 0;
     let mut files = 0;
     let voice = message.flags.is_some_and(|flags| {
@@ -161,10 +175,7 @@ fn message_summary(message: Message) -> MessageSummary {
         .attachments
         .iter()
         .find(|attachment| {
-            attachment
-                .content_type
-                .as_deref()
-                .is_some_and(|kind| kind.starts_with("image/"))
+            is_still(attachment)
                 && usize::try_from(attachment.size)
                     .is_ok_and(|size| size <= crate::photo_resize::PHOTO_DOWNLOAD_MAX)
         })
@@ -176,22 +187,32 @@ fn message_summary(message: Message) -> MessageSummary {
             .and_then(|value| u32::try_from(value).ok())
             .unwrap_or(0)
     };
-    let video = message
-        .attachments
-        .iter()
+    let clips = || {
+        message.attachments.iter().filter(|attachment| {
+            usize::try_from(attachment.size)
+                .is_ok_and(|size| size <= crate::voice_files::VIDEO_MAX_BYTES)
+        })
+    };
+    // The row has one place for a picture: a GIF plays only with no still
+    // image beside it.
+    let video = clips()
         .find(|attachment| {
             attachment
                 .content_type
                 .as_deref()
                 .is_some_and(|kind| kind.starts_with("video/"))
-                && usize::try_from(attachment.size)
-                    .is_ok_and(|size| size <= crate::voice_files::VIDEO_MAX_BYTES)
+        })
+        .or_else(|| {
+            clips()
+                .find(|attachment| is_gif(attachment))
+                .filter(|_| image.is_none())
         })
         .map(|attachment| super::api::VideoSummary {
             url: attachment.url.clone(),
             duration_secs: whole_seconds(attachment.duration_secs),
             width: side(attachment.width),
             height: side(attachment.height),
+            gif: is_gif(attachment),
         });
     let sticker = message
         .sticker_items
@@ -201,11 +222,7 @@ fn message_summary(message: Message) -> MessageSummary {
             format: sticker_format(sticker.format_type),
         });
     for attachment in &message.attachments {
-        if attachment
-            .content_type
-            .as_deref()
-            .is_some_and(|kind| kind.starts_with("image/"))
-        {
+        if is_still(attachment) {
             images += 1;
         } else {
             files += 1;

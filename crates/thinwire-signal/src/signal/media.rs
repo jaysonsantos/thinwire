@@ -50,14 +50,17 @@ pub(super) enum Kind {
     Voice,
     Audio,
     Video,
-    /// A video that Signal shows as a GIF. It plays in its row by itself.
+    /// A video that Signal shows as a GIF, or a `.gif` file. It plays in its
+    /// row by itself.
     Gif,
     File,
 }
 
 pub(super) fn kind(pointer: &AttachmentPointer) -> Kind {
     let content = pointer.content_type.as_deref().unwrap_or("");
-    if content.starts_with("image/") {
+    if thinwire_protocol::is_gif_mime(content) {
+        Kind::Gif
+    } else if content.starts_with("image/") {
         Kind::Photo
     } else if content.starts_with("video/") {
         if pointer.flags.unwrap_or(0) & GIF_FLAG != 0 {
@@ -439,6 +442,7 @@ mod tests {
         assert_eq!(kind(&pointer("application/pdf", 0)), Kind::File);
         assert_eq!(kind(&pointer("video/mp4", 0)), Kind::Video);
         assert_eq!(kind(&pointer("video/mp4", 8)), Kind::Gif);
+        assert_eq!(kind(&pointer("image/gif", 0)), Kind::Gif);
         assert_eq!(label(Kind::Video), "[video]");
         assert_eq!(label(Kind::Gif), "[GIF]");
         assert_eq!(label(Kind::Voice), "[voice message]");

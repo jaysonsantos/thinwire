@@ -4,7 +4,9 @@
 //! click, with no sound, and again and again. It plays only while its row is
 //! in view and the window has the focus. OS reduce-motion turns that off:
 //! then a click plays it. A click on a GIF that plays pauses it. Each GIF in
-//! view has a player of its own, beside the one clip of the open chat.
+//! view has a player of its own, beside the one clip of the open chat. The
+//! file is a clip with no sound (GStreamer) or a real `.gif` file (module
+//! `gif_file`).
 
 use std::collections::HashMap;
 
@@ -13,7 +15,8 @@ use thinwire_core::Intent;
 use thinwire_protocol::{MessagePhoto, MessageVideo};
 
 use super::VideoKey;
-use super::player::{PlayState, VideoPlayer};
+use super::gif_file::{self, GifFile};
+use super::player::{Frame, PlayState, VideoPlayer};
 use crate::app::{icons, motion, photos, theme};
 
 /// GIFs that play at one time. A window has no room for more, and each one
@@ -23,10 +26,48 @@ const MAX_PLAYERS: usize = 8;
 /// The side of the play mark over a GIF that does not play.
 const PLAY_SIDE: f32 = 48.0;
 
+/// The player of one GIF, by the format of its file.
+enum GifPlayer {
+    Clip(VideoPlayer),
+    File(GifFile),
+}
+
+impl GifPlayer {
+    /// `None`: the file did not start to play.
+    fn open(path: &std::path::Path, on_frame: impl Fn() + Send + Sync + 'static) -> Option<Self> {
+        if gif_file::is_gif_file(path) {
+            GifFile::open(path, on_frame).map(Self::File)
+        } else {
+            VideoPlayer::open_gif(path, on_frame).ok().map(Self::Clip)
+        }
+    }
+
+    fn set_playing(&mut self, playing: bool) {
+        match self {
+            Self::Clip(player) => player.set_playing(playing),
+            Self::File(player) => player.set_playing(playing),
+        }
+    }
+
+    fn take_frame(&self) -> Option<Frame> {
+        match self {
+            Self::Clip(player) => player.take_frame(),
+            Self::File(player) => player.take_frame(),
+        }
+    }
+
+    fn poll(&mut self) -> PlayState {
+        match self {
+            Self::Clip(player) => player.poll(),
+            Self::File(player) => player.state(),
+        }
+    }
+}
+
 /// One GIF of a thread on screen.
 #[derive(Default)]
 struct Gif {
-    player: Option<VideoPlayer>,
+    player: Option<GifPlayer>,
     /// The newest picture. It stays while the row is out of view.
     texture: Option<egui::TextureHandle>,
     /// What the user chose with a click. With no click, it plays by itself.
@@ -237,12 +278,10 @@ impl Gif {
             && let Some(path) = video.file()
         {
             let repaint = ctx.clone();
-            match VideoPlayer::open_gif(path.as_path(), move || repaint.request_repaint()) {
-                Ok(player) => self.player = Some(player),
-                Err(_) => {
-                    tracing::warn!("a GIF could not start");
-                    self.failed = true;
-                }
+            self.player = GifPlayer::open(path.as_path(), move || repaint.request_repaint());
+            if self.player.is_none() {
+                tracing::warn!("a GIF could not start");
+                self.failed = true;
             }
         }
         let Some(player) = self.player.as_mut() else {
@@ -403,6 +442,27 @@ mod tests {
         assert!(!gifs.clips.is_empty(), "the last frame drew it");
         gifs.begin_frame();
         assert!(gifs.clips.is_empty(), "its chat is gone");
+    }
+
+    /// A real `.gif` file plays in its row as a clip does.
+    #[test]
+    fn a_gif_file_plays_in_its_row() {
+        let bytes = super::super::gif_file::tests::gif_bytes(&[[255, 0, 0], [0, 0, 255]]);
+        let clip = Clip::new("gif-image", &bytes);
+        let video = gif(Some(&clip.path()));
+        let ctx = egui::Context::default();
+        let mut gifs = Gifs::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && gifs.clips.values().all(|gif| gif.texture.is_none()) {
+            frame(&ctx, &mut gifs, &video, true, Vec::new());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let shown = gifs.clips[&key()].texture.as_ref().expect("a picture");
+        assert_eq!(shown.resolution(), [8, 4]);
+        assert!(playing(&mut gifs));
+        click(&ctx, &mut gifs, &video);
+        frame(&ctx, &mut gifs, &video, true, Vec::new());
+        assert!(!playing(&mut gifs));
     }
 
     /// With OS reduce-motion, a GIF waits for a click.

@@ -27,8 +27,14 @@ discord-bot = ["thinwire-core/discord-bot", "thinwire-protocol/discord-bot"]
 signal-local = ["dep:qrcode", "thinwire-core/signal-local"]
 # In-app video through GStreamer (ADR 0015). It links GStreamer at run time:
 # the system or the dev shell must have it, with its base, good, and libav
-# or platform decoder plugins.
-video = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
+# or platform decoder plugins. `image/gif` decodes a `.gif` file, because the
+# GStreamer of the macOS app has no decoder for it.
+video = [
+  "dep:gstreamer",
+  "dep:gstreamer-app",
+  "dep:gstreamer-video",
+  "image/gif",
+]
 # Every protocol of a release build, in one switch for a local build. It is the
 # list of `release_features` in `scripts/test-release-features.sh` without the
 # Cargo prefix, and `scripts/check-local-only-features.sh` keeps both the same.

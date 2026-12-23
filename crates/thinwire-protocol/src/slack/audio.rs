@@ -69,6 +69,8 @@ impl fmt::Debug for IncomingFile {
 pub(super) struct Clip {
     pub handle: i32,
     pub url: FilesHostUrl,
+    /// A `.gif` file. It plays in its row.
+    pub gif: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -121,12 +123,14 @@ pub(super) fn present(text: &str, channel: &str, ts: &str, files: &[IncomingFile
         file.url.clone().map(|url| Clip {
             handle: video_handle(channel, ts),
             url,
+            gif: is_gif(file),
         })
     });
     let clip = candidate.and_then(|file| {
         file.url.clone().map(|url| Clip {
             handle: handle(channel, ts),
             url,
+            gif: false,
         })
     });
     let unlabeled = text.trim().is_empty() || text == "(no text)";
@@ -138,9 +142,9 @@ pub(super) fn present(text: &str, channel: &str, ts: &str, files: &[IncomingFile
         } else {
             "[audio]".to_string()
         }
-    } else if film.is_some() {
+    } else if let Some(file) = film {
         // The label stays: a build with no video player shows only it.
-        "[video]".to_string()
+        if is_gif(file) { "[GIF]" } else { "[video]" }.to_string()
     } else if files.is_empty() {
         "(no text)".to_string()
     } else {
@@ -210,10 +214,14 @@ fn is_candidate(file: &IncomingFile) -> bool {
     audio_message_stem(&file.name) && (mime == "video/mp4" || mime == "video/webm")
 }
 
-/// A video file that is not a voice clip. Slack records a voice clip as
+fn is_gif(file: &IncomingFile) -> bool {
+    crate::media::is_gif_mime(&file.mimetype)
+}
+
+/// A video file or a GIF file that is not a voice clip. Slack records a voice clip as
 /// `audio_message` with a video type.
 fn is_video(file: &IncomingFile) -> bool {
-    media_type(&file.mimetype).starts_with("video/") && !is_candidate(file)
+    (media_type(&file.mimetype).starts_with("video/") || is_gif(file)) && !is_candidate(file)
 }
 
 fn is_voice(file: &IncomingFile) -> bool {
@@ -347,6 +355,15 @@ mod tests {
         assert_eq!(pdf.body, "[file]");
         assert!(pdf.clip.is_none());
         assert!(pdf.video.is_none());
+
+        let gif = present(
+            "",
+            "C1",
+            "1.2",
+            &[file("image/gif", "gif", "cat.gif", Some(HOST))],
+        );
+        assert_eq!(gif.body, "[GIF]");
+        assert!(gif.video.expect("a clip").gif);
 
         // A video with a caption keeps the caption. An address on another
         // host gives no clip, and the label stays.

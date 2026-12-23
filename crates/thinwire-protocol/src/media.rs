@@ -398,6 +398,15 @@ pub struct MessageVideo {
     kind: ClipKind,
 }
 
+/// A file with this MIME type is a GIF (`image/gif`, with or without
+/// parameters). The player draws it as [`MessageVideo::into_gif`].
+#[must_use]
+pub fn is_gif_mime(mime: &str) -> bool {
+    mime.split(';')
+        .next()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("image/gif"))
+}
+
 /// Where and how a clip plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipKind {

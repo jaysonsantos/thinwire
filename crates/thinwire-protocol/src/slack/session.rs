@@ -1759,7 +1759,8 @@ where
         // The Slack model of this client has no thumbnail of a video: the
         // row has the clip and no photo.
         let video = shown.video.and_then(|clip| {
-            let video = crate::MessageVideo::new(0, 0, 0, clip.handle, None);
+            let video = crate::MessageVideo::new(0, 0, 0, clip.handle, None)
+                .map(|video| if clip.gif { video.into_gif() } else { video });
             self.videos.insert(clip.handle, clip.url);
             video
         });

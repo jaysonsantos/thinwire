@@ -52,7 +52,7 @@ pub(crate) enum VideoError {
 
 /// The largest picture the player keeps, in pixels for each side. A larger
 /// frame is dropped, so a bad file does not fill the memory.
-const MAX_SIDE: u32 = 4096;
+pub(crate) const MAX_SIDE: u32 = 4096;
 
 /// The shortest round of a clip that plays again and again. A file with one
 /// picture and no length would start again without a pause.

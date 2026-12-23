@@ -340,6 +340,11 @@ impl Document {
         }
     }
 
+    /// A `.gif` file: it plays in its row, over the line of the file.
+    fn is_gif(&self) -> bool {
+        self.media.is_some() && thinwire_protocol::is_gif_mime(&self.mime)
+    }
+
     fn file(&self, file_id: i32) -> MessageFile {
         MessageFile::new(
             self.name.clone(),
@@ -1222,18 +1227,19 @@ impl Inbox {
         })
     }
 
-    /// The video of the message with the handle `file_id`, while the
-    /// message is in the cache.
+    /// The video, or the `.gif` file, of the message with the handle
+    /// `file_id`, while the message is in the cache.
     pub(super) fn video_media(&self, file_id: i32) -> Option<MediaRef> {
         self.chats.iter().find_map(|(jid, record)| {
             record
                 .messages
                 .iter()
-                .find(|message| {
-                    message.video.is_some() && voice_file_id(jid, &message.id) == file_id
+                .filter(|message| voice_file_id(jid, &message.id) == file_id)
+                .find_map(|message| match (&message.video, &message.document) {
+                    (Some(video), _) => Some(video.media.clone()),
+                    (None, Some(document)) if document.is_gif() => document.media.clone(),
+                    _ => None,
                 })
-                .and_then(|message| message.video.as_ref())
-                .map(|video| video.media.clone())
         })
     }
 
@@ -2462,6 +2468,14 @@ impl Inbox {
                 } else {
                     clip
                 }
+            })
+            .or_else(|| {
+                message
+                    .document
+                    .as_ref()
+                    .filter(|document| document.is_gif())?;
+                let file_id = voice_file_id(&message.chat_jid, &message.id);
+                MessageVideo::new(0, 0, 0, file_id, None).map(MessageVideo::into_gif)
             });
         let photo = picture.or_else(|| {
             video
@@ -3151,6 +3165,31 @@ pub(super) mod tests {
         let opened = restored.open_chat(chat).expect("open");
         assert!(received_id(&opened, "d1").expect("row").file.is_some());
         assert!(restored.document_media(file.file_id()).is_some());
+    }
+
+    /// A `.gif` file plays in its row, and the line of the file stays.
+    #[test]
+    fn a_gif_document_plays_and_keeps_its_file() {
+        let chat = "15550114@s.whatsapp.net";
+        let mut inbox = Inbox::default();
+        let mut gif = document_message(chat, "d1", "cat.gif");
+        if let Some(document) = gif.document.as_mut() {
+            document.name = "cat.gif".into();
+            document.mime = "image/gif".into();
+        }
+        let mut large = gif.clone();
+        large.id = "d2".into();
+        if let Some(document) = large.document.as_mut() {
+            document.media = None;
+        }
+        let events = inbox.apply_messages(vec![gif, large]);
+        let row = received_id(&events, "d1").expect("row");
+        let video = row.video.expect("a GIF");
+        assert!(video.is_gif() && row.file.is_some());
+        let media = inbox.video_media(video.file_id()).expect("reference");
+        assert_eq!(media.class, MediaClass::Document);
+        let large = received_id(&events, "d2").expect("row");
+        assert!(large.video.is_none() && large.file.is_some());
     }
 
     /// An own photo that comes from another device is a live row, and it

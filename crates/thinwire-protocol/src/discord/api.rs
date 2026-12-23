@@ -68,7 +68,7 @@ pub(crate) struct MessageSummary {
     pub content: String,
     /// Image attachments. A message that is only these is labeled `[image]`.
     pub images: usize,
-    /// Attachments that are not images.
+    /// Attachments that are not images. A `.gif` file is one of these.
     pub files: usize,
     pub embeds: usize,
     pub stickers: usize,
@@ -76,7 +76,8 @@ pub(crate) struct MessageSummary {
     pub audio: Option<AudioSummary>,
     /// The CDN address of the first image attachment. The row shows it.
     pub image: Option<ImageSummary>,
-    /// The first video attachment that the player can download.
+    /// The first video attachment that the player can download, else the
+    /// first `.gif` file of a message with no other image.
     pub video: Option<VideoSummary>,
     /// The first sticker. `stickers` counts all of them.
     pub sticker: Option<StickerSummary>,
@@ -110,6 +111,8 @@ pub(crate) struct VideoSummary {
     /// Pixel size. Zero when Discord does not say.
     pub width: u32,
     pub height: u32,
+    /// A `.gif` file. It plays in its row.
+    pub gif: bool,
 }
 
 impl std::fmt::Debug for VideoSummary {
@@ -117,6 +120,7 @@ impl std::fmt::Debug for VideoSummary {
         f.debug_struct("VideoSummary")
             .field("duration_secs", &self.duration_secs)
             .field("size", &(self.width, self.height))
+            .field("gif", &self.gif)
             .finish_non_exhaustive()
     }
 }

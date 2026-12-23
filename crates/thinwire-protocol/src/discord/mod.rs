@@ -1742,6 +1742,7 @@ mod tests {
                 duration_secs: 0,
                 width: 640,
                 height: 360,
+                gif: false,
             };
             let row = history
                 .iter_mut()

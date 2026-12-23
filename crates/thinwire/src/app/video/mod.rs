@@ -9,6 +9,7 @@
 //! window. A click on a video message pauses it, and Esc or Stop ends it.
 
 mod gif;
+mod gif_file;
 mod player;
 
 use eframe::egui::{self, RichText};
