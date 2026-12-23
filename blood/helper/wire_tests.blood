@@ -1,0 +1,257 @@
+/// Tests of the lines: the golden lines of the Rust crate, and a round trip of drawn lines.
+namespace helper
+
+const CHAT: str = "whatsapp:15550199@s.whatsapp.net"
+
+/// The commands of `APP_LINES`, in the same order.
+fn golden_requests() -> Vec<(tw.Kind, WireCommand)> {
+    let odd = "a \"quote\" \\ / \u{8}\u{c}\n\r\t\u{1}\u{1f}\u{7f}\u{85}\u{2028} é 👍 #{x} $$y"
+    [
+        (.WhatsApp, .Connect),
+        (.Signal, .Disconnect),
+        (.WhatsApp, .Unlink),
+        (.Signal, .LoadChats),
+        (.WhatsApp, .OpenChat { conversation: CHAT }),
+        (.WhatsApp, .LoadOlder { conversation: CHAT, before: "m1", cursor: .None }),
+        (.Signal, .LoadOlder { conversation: "signal:1", before: "m1", cursor: .Some(std.u64.MAX) }),
+        (.WhatsApp, .SendText { conversation: CHAT, body: "plain", request: 1, reply_to: .None }),
+        (.WhatsApp, .SendText { conversation: CHAT, body: odd, request: std.u64.MAX, reply_to: .Some("m0") }),
+        (.WhatsApp, .Delete { conversation: CHAT, message: "m1", for_everyone: true }),
+        (.Signal, .React { conversation: "signal:1", message: "m1", emoji: "👍", add: false }),
+        (.WhatsApp, .Resend { conversation: CHAT, message: "m1", request: 3 }),
+        (.WhatsApp, .SendMedia {
+            conversation: CHAT
+            files: [WireFile { path: "/tmp/a b.jpg", kind: .Photo }, WireFile { path: "/tmp/c.mp4", kind: .Video }]
+            caption: "two"
+            request: 4
+        }),
+        (.WhatsApp, .View { conversation: .None }),
+        (.WhatsApp, .View { conversation: .Some(CHAT) }),
+        (.Signal, .MarkRead { conversation: "signal:1" }),
+        (.WhatsApp, .Forward { from: CHAT, messages: ["m1", "m2"], to: "whatsapp:2" }),
+        (.WhatsApp, .SetAutoDownload { on: true }),
+        (.WhatsApp, .DownloadVoice { file: 7 }),
+        (.Signal, .DownloadVideo { file: std.i32.MAX }),
+        (.WhatsApp, .DownloadDocument { file: std.i32.MIN }),
+        (.WhatsApp, .AcceptGate),
+        (.Signal, .BeginLink { generation: 5, phone: .None }),
+        (.WhatsApp, .BeginLink { generation: 6, phone: .Some("15550100") }),
+        (.WhatsApp, .CancelLink),
+        (.Signal, .RetryStoreKey),
+    ]
+}
+
+test "each command is the line of the Rust app" {
+    let requests = golden_requests()
+    assert requests.len() + 1 == APP_LINES.len
+    for i in 0..requests.len() {
+        let id = i + 1
+        let line = encode_request(id, requests[i].0, requests[i].1) ?? ""
+        assert line == APP_LINES[i]
+        let back = request_of(line)?
+        assert back == .Some(Request { id, kind: requests[i].0, command: requests[i].1.clone() })
+    }
+    assert SHUTDOWN_LINE == APP_LINES[APP_LINES.len - 1]
+}
+
+test "each line of a Rust helper reads, with nothing lost" {
+    for line in HELPER_LINES {
+        let value = decode(line)?
+        assert helper_line(value) == line
+    }
+}
+
+test "odd lines have the answer of the Rust app" {
+    for line in ODD_GOOD { assert read_line(line) is .Some(_) }
+    for line in ODD_BAD { assert read_line(line) is .None }
+}
+
+test "a line over the limit is refused on both sides" {
+    let body = "x".repeat(MAX_LINE_BYTES)
+    assert encode_request(1, .WhatsApp, .SendText { conversation: CHAT, body, request: 1, reply_to: .None }) is .None
+    let room = MAX_LINE_BYTES - helper_line(.Event { kind: .Signal, event: .Notice { text: "" } }).len()
+    let fits = helper_line(.Event { kind: .Signal, event: .Notice { text: "x".repeat(room) } })
+    assert fits.len() == MAX_LINE_BYTES
+    assert read_line(fits) is .Some(_)
+    assert read_line("$fits ") is .None
+}
+
+// Drawn values
+
+fn draw_text(mut t: std.Tape) -> str { t.utf8(12) }
+
+fn draw_maybe(mut t: std.Tape) -> Option<str> { if t.bool() { .Some(draw_text(mut t)) } else { .None } }
+
+fn draw_texts(mut t: std.Tape) -> Vec<str> { t.vec<str>(3) { mut t => draw_text(mut t) } }
+
+fn draw_u32(mut t: std.Tape) -> u32 { t.uint_span(0, std.u32.MAX.to_u64()).to_u32() }
+
+fn draw_file(mut t: std.Tape) -> i32 { t.int_span(std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32() }
+
+fn draw_photo(mut t: std.Tape) -> tw.Photo {
+    let (width, height) = (draw_u32(mut t), draw_u32(mut t))
+    tw.Photo { width, height, sizes: [tw.PhotoSize { width, height, bytes: t.bytes(40) }] }
+}
+
+fn draw_reactions(mut t: std.Tape) -> Vec<tw.Reaction> {
+    t.vec<tw.Reaction>(3) { mut t =>
+        tw.Reaction { emoji: draw_text(mut t), count: draw_u32(mut t), mine: t.bool(), names: draw_texts(mut t) }
+    }
+}
+
+fn draw_delivery(mut t: std.Tape) -> tw.Delivery {
+    match t.pick(3) { 0 => .Sent, 1 => .Pending, _ => .Failed }
+}
+
+fn draw_row(mut t: std.Tape) -> WireMessage {
+    let message = tw.Message {
+        conversation: draw_text(mut t)
+        id: draw_text(mut t)
+        sender: draw_text(mut t)
+        body: draw_text(mut t)
+        outbound: t.bool()
+        delivery: draw_delivery(mut t)
+        sent_at: t.draw<i64>()
+        arrival: if t.bool() { .Live } else { .History }
+        photo: if t.bool() { .Some(draw_photo(mut t)) } else { .None }
+        audio: if t.bool() { .Some(tw.Audio { secs: draw_u32(mut t), file: draw_file(mut t).to_i64() }) } else { .None }
+        video: if t.bool() {
+            .Some(tw.Video {
+                secs: draw_u32(mut t), width: draw_u32(mut t), height: draw_u32(mut t), file: draw_file(mut t).to_i64(),
+                clip: match t.pick(3) { 0 => .File, 1 => .Note, _ => .Gif }
+            })
+        } else { .None }
+        file: if t.bool() {
+            .Some(tw.File { name: draw_text(mut t), mime: draw_text(mut t), size: t.draw<u64>(), file: draw_file(mut t).to_i64() })
+        } else { .None }
+        reactions: draw_reactions(mut t)
+        reply_to: draw_maybe(mut t)
+        quote: if t.bool() { .Some(tw.Quote { sender: draw_text(mut t), text: draw_text(mut t) }) } else { .None }
+        preview: if t.bool() {
+            .Some(tw.Preview {
+                url: draw_text(mut t), site: draw_text(mut t), title: draw_text(mut t), description: draw_text(mut t),
+                photo: if t.bool() { .Some(draw_photo(mut t)) } else { .None }, video: t.bool()
+            })
+        } else { .None }
+    }
+    let mentions = t.vec<WireMention>(3) { mut t =>
+        WireMention { start: t.pick(14).to_u32(), end: t.pick(14).to_u32(), conversation: draw_maybe(mut t) }
+    }
+    WireMessage { message, mentions }
+}
+
+fn draw_cursor(mut t: std.Tape) -> Option<Cursor> {
+    if t.bool() { return .None }
+    let runs = t.vec<Skip>(3) { mut t => Skip { after: draw_maybe(mut t), skipped: draw_u32(mut t) } }
+    .Some(Cursor { before_ms: t.draw<u64>(), skipped: draw_u32(mut t), resume: t.bool(), runs })
+}
+
+/// An event of every kind, with drawn values.
+fn draw_event(mut t: std.Tape) -> WireEvent {
+    let c = draw_text(mut t)
+    let m = draw_text(mut t)
+    match t.pick(28) {
+        0 => .Status { status: match t.pick(5) { 0 => .NotSetUp, 1 => .Connecting, 2 => .Ready, 3 => .Refused, _ => .Error }, detail: c }
+        1 => .Link { state: match t.pick(3) { 0 => .Unlinked, 1 => .Linking, _ => .Linked } }
+        2 => .SessionEnded
+        3 => .Chat { chat: tw.Conversation {
+            id: c, title: m, participant: draw_text(mut t), preview: draw_text(mut t), unread: draw_u32(mut t), order: t.draw<i64>(),
+            last_at: t.draw<i64>(), group: t.bool(), writable: t.bool(), placeholder: t.bool(), muted: t.bool()
+        } }
+        4 => .ChatRemoved { conversation: c }
+        5 => .Message { row: draw_row(mut t) }
+        6 => .Replaced { conversation: c, old: m, row: draw_row(mut t) }
+        7 => .Body { conversation: c, message: m, body: draw_text(mut t) }
+        8 => .Removed { conversation: c, messages: draw_texts(mut t) }
+        9 => .Delivery { conversation: c, message: m, delivery: draw_delivery(mut t) }
+        10 => .SendAccepted { conversation: c, request: t.draw<u64>() }
+        11 => .SendRejected { conversation: c, request: t.draw<u64>() }
+        12 => .Failed { conversation: draw_maybe(mut t), detail: c }
+        13 => .Notice { text: c }
+        14 => .ChatListLoaded
+        15 => .HistoryLoaded { conversation: c, cursor: draw_cursor(mut t) }
+        16 => .OlderLoaded { conversation: c, before: m, more: t.bool(), note: draw_maybe(mut t), cursor: draw_cursor(mut t) }
+        17 => .Qr { code: c, generation: t.draw<u64>() }
+        18 => .PairCode { code: c, generation: t.draw<u64>() }
+        19 => .StoreAccess { fault: if t.bool() { .WrongKey } else { .KeychainDenied } }
+        20 => .VoiceReady { file: draw_file(mut t), path: c }
+        21 => .VoiceFailed { file: draw_file(mut t) }
+        22 => .VideoReady { file: draw_file(mut t), path: c }
+        23 => .VideoFailed { file: draw_file(mut t) }
+        24 => .FileReady { file: draw_file(mut t), path: c }
+        25 => .FileFailed { file: draw_file(mut t) }
+        26 => .Avatar { conversation: c, photo: draw_photo(mut t) }
+        _ => .Reactions { conversation: c, message: m, reactions: draw_reactions(mut t) }
+    }
+}
+
+fn draw_kind(mut t: std.Tape) -> tw.Kind { if t.bool() { .WhatsApp } else { .Signal } }
+
+test "a helper line reads back as it was" (seed: u64, mut t: std.Tape) {
+    let line: HelperLine = match t.pick(8) {
+        0 => .Hello { version: draw_u32(mut t), helper: draw_text(mut t), kinds: t.vec<tw.Kind>(3) { mut t => draw_kind(mut t) } }
+        1 => .Refused { reason: match t.pick(3) { 0 => .SessionInUse, 1 => .NoDataDir, _ => .NoClient } }
+        2 => .Ack { id: t.draw<u64>() }
+        3 => .Stopped { kind: draw_kind(mut t) }
+        _ => .Event { kind: draw_kind(mut t), event: draw_event(mut t) }
+    }
+    assert read_line(helper_line(line)) == .Some(line)
+}
+
+test "a request reads back as it was" (seed: u64, mut t: std.Tape) {
+    let c = draw_text(mut t)
+    let m = draw_text(mut t)
+    let command: WireCommand = match t.pick(15) {
+        0 => .OpenChat { conversation: c }
+        1 => .LoadOlder { conversation: c, before: m, cursor: if t.bool() { .Some(t.draw<u64>()) } else { .None } }
+        2 => .SendText { conversation: c, body: m, request: t.draw<u64>(), reply_to: draw_maybe(mut t) }
+        3 => .Delete { conversation: c, message: m, for_everyone: t.bool() }
+        4 => .React { conversation: c, message: m, emoji: draw_text(mut t), add: t.bool() }
+        5 => .Resend { conversation: c, message: m, request: t.draw<u64>() }
+        6 => .SendMedia {
+            conversation: c
+            files: t.vec<WireFile>(3) { mut t => WireFile { path: draw_text(mut t), kind: if t.bool() { .Photo } else { .Video } } }
+            caption: m
+            request: t.draw<u64>()
+        }
+        7 => .View { conversation: draw_maybe(mut t) }
+        8 => .MarkRead { conversation: c }
+        9 => .Forward { from: c, messages: draw_texts(mut t), to: m }
+        10 => .SetAutoDownload { on: t.bool() }
+        11 => .DownloadVoice { file: draw_file(mut t) }
+        12 => .DownloadVideo { file: draw_file(mut t) }
+        13 => .DownloadDocument { file: draw_file(mut t) }
+        _ => .BeginLink { generation: t.draw<u64>(), phone: draw_maybe(mut t) }
+    }
+    let request = Request { id: t.draw<u64>(), kind: draw_kind(mut t), command }
+    assert request_of(encode_request(request.id, request.kind, request.command) ?? "")? == .Some(request)
+}
+
+/// A golden line with a part cut out, doubled, or replaced.
+fn draw_broken_line(mut t: std.Tape) -> str {
+    let line = HELPER_LINES[t.pick(HELPER_LINES.len)]
+    let from = line.floor_char_boundary(t.pick(line.len() + 1))
+    let to = line.floor_char_boundary(from + t.pick(line.len() - from + 1))
+    match t.pick(4) {
+        0 => "${line[0..from]}${line[to..]}"
+        1 => "${line[0..to]}${line[from..]}"
+        2 => "${line[0..from]}${draw_text(mut t)}${line[to..]}"
+        _ => line[0..from].clone()
+    }
+}
+
+test "no line from outside ends the program" (seed: u64, mut t: std.Tape) {
+    let a = Adapter.new(tw.first(draw_kind(mut t)))
+    let out = tw.Out.new()
+    a.ask(.AcceptGate, 0, mut out)
+    if t.bool() { a.wake(.HelperLine { line: HELPER_LINES[1].clone() }, 1, mut out) }
+    a.ask(.SendText { conversation: CHAT, topic: .None, body: "hello", request: 1, reply_to: .None }, 2, mut out)
+    for i in 0..4 {
+        let line = match t.pick(3) { 0 => t.utf8(80), 1 => draw_broken_line(mut t), _ => HELPER_LINES[t.pick(HELPER_LINES.len)].clone() }
+        if read_line(line) is .Some(value) { assert read_line(helper_line(value)) == .Some(value) }
+        a.wake(.HelperLine { line }, i.to_i64() * 700, mut out)
+    }
+    a.ask(.Shutdown, 5000, mut out)
+    if a.pipe is .Closed { a.wake(.HelperExited { code: 0 }, 5001, mut out) } else { a.wake(.Timer { id: TIMER }, 9750, mut out) }
+    assert out.take_events().contains(tw.Event.Stopped)
+}

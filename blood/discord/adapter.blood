@@ -1,0 +1,408 @@
+/// `discord`: the adapter of a Discord bot. It reads the server channels that the bot can read, and
+/// it sends as the bot. It never uses a user account.
+///
+/// The adapter is a pure state machine: requests go out as effects, and their answers come back as
+/// host events. Discord has no push here (no gateway), so new messages show when a chat opens again.
+namespace discord
+
+const TIMER_LIMIT: u64 = 1
+const TIMER_END: u64 = 2
+/// How long the sends on their way may take after a disconnect, an unlink, or a 401.
+const SETTLE_MS: u64 = 1000
+/// The same when the app closes.
+const CLOSE_MS: u64 = 4000
+
+@derive(Copy, Eq)
+enum Phase {
+    Off
+    /// Waits for the token from the keychain.
+    Reading
+    On
+}
+
+/// Why the session ends.
+@derive(Copy, Eq)
+enum Ending {
+    Disconnect
+    Unlink
+    NoToken
+    NoKeychain
+    UserToken
+    /// Discord refused the token. `list` says that the channel list got the error.
+    Revoked { list: bool }
+    Close
+}
+
+/// What a request is for.
+@derive(Eq)
+enum Work {
+    Me
+    Guilds
+    Roles { guild: u64 }
+    Channels { guild: u64 }
+    Preview { conversation: str }
+    History { conversation: str }
+    Older { conversation: str, before: str }
+    Send { request: u64 }
+    Delete { conversation: str, message: str }
+    Edit { conversation: str, message: str }
+    React { conversation: str, message: str }
+    Counts { conversation: str, message: str }
+    Typing
+}
+
+/// A request that has no answer yet.
+@derive(Eq)
+struct Job {
+    id: u64
+    session: u64
+    /// The channel load that it belongs to.
+    load: u64
+    request: tw.Request
+    work: Work
+}
+
+@derive(Copy, Eq)
+struct Download {
+    id: u64
+    file: i64
+    kind: FileKind
+}
+
+@derive(Eq)
+struct Late {
+    id: u64
+    path: str
+}
+
+/// The adapter of one Discord account.
+pub struct Adapter {
+    account: tw.Account
+    /// The folder of the downloaded files.
+    dir: str = ""
+    phase: Phase = .Off
+    /// The value of the `Authorization` header.
+    token: str = ""
+    next: u64 = 1
+    session: u64 = 0
+    bot: u64 = 0
+    /// The bot of the list that loads.
+    found_bot: u64 = 0
+    limiter: Limiter = Limiter {}
+    /// When the timer of the limiter ends, or 0.
+    woken_at: i64 = 0
+    jobs: Vec<Job> = []
+    load: u64 = 0
+    loading: Vec<GuildLoad> = []
+    pages: u64 = 0
+    guilds: Vec<Guild> = []
+    channels: Vec<Channel> = []
+    history: Vec<Page> = []
+    sends: Vec<Sending> = []
+    kept: Vec<Kept> = []
+    rows: u64 = 0
+    media: Vec<Stored> = []
+    downloads: Vec<Download> = []
+    /// Downloads that the end of the access left behind. Their files go away.
+    late: Vec<Late> = []
+    ending: Option<Ending> = .None
+    stopped: bool = false
+}
+
+/// The adapter of `account`, with no session.
+pub fn Adapter.new(account: tw.Account) -> Adapter { Adapter { account } }
+
+/// What Discord can do.
+pub fn capabilities() -> tw.Capabilities {
+    tw.Capabilities {
+        support: .Constrained,
+        sends_media: true,
+        actions: tw.Actions { reply: true, react: true, delete_for_everyone: true, edit: true },
+        typing: true,
+    }
+}
+
+/// The page that adds this bot to a server, or none before the bot is linked.
+pub fn Adapter.invite(a: Adapter) -> Option<str> { invite_link(a.bot) }
+
+/// Takes a command of the core.
+pub fn Adapter.ask(mut a: Adapter, move command: tw.Command, now_ms: i64, mut out: tw.Out) {
+    if a.stopped { return }
+    match move command {
+        .Connect | .Authorize => a.connect(mut out),
+        .Disconnect => a.end(.Disconnect, mut out),
+        .Unlink => {
+            out.run(.SecretDelete { name: TOKEN_SECRET })
+            a.end(.Unlink, mut out)
+        }
+        .Shutdown => a.end(.Close, mut out),
+        .LoadChats => if a.check_open(mut out) { a.load_channels() },
+        .OpenChat { conversation } => a.open(conversation, mut out),
+        .LoadOlder { conversation, topic: _, before, cursor: _ } => a.older(conversation, before, mut out),
+        .SendText { conversation, topic: _, body, request, reply_to } => a.send_text(conversation, body, request, reply_to, now_ms, mut out),
+        .SendMedia { conversation, topic: _, files, caption, request } => a.send_media(conversation, files, caption, request, now_ms, mut out),
+        .Resend { conversation, message, request } => a.resend(conversation, message, request, mut out),
+        .Delete { conversation, message, for_everyone: _ } => a.delete(conversation, message, mut out),
+        .React { conversation, message, emoji, add } => a.react(conversation, message, emoji, add, mut out),
+        .Edit { conversation, message, body } => a.edit(conversation, message, body, mut out),
+        .SetTyping { conversation, topic: _, typing } => if typing { a.typing(conversation) },
+        .DownloadPhoto { file, secret: _ } => a.download(file, .Photo, mut out),
+        .DownloadVoice { file } => a.download(file, .Voice, mut out),
+        .DownloadVideo { file } => a.download(file, .Video, mut out),
+        .DownloadDocument { file } => a.download(file, .Document, mut out),
+        .LoadMembers { conversation } => out.tell(.Members { conversation, members: [] }),
+        .Search { conversation: _, query: _, request } => out.tell(.Found { request, results: [] }),
+        .PressButton { conversation, message, data: _ } => out.tell(.ButtonAnswer { conversation, message, text: "", alert: false, url: .None }),
+        // The bot has no unread count, so there is nothing to mark.
+        .MarkRead { .. } | .View { .. } | .SetAutoDownload { .. } => {}
+        _ => refuse(NOT_HANDLED, mut out),
+    }
+    a.pump(now_ms, mut out)
+}
+
+/// Takes something that happened outside.
+pub fn Adapter.wake(mut a: Adapter, move event: tw.HostEvent, now_ms: i64, mut out: tw.Out) {
+    if a.stopped { return }
+    match move event {
+        .Start { data_dir: _, cache_dir } => {
+            a.dir = "$cache_dir/${a.account.folder("discord")}/voice"
+            // The files of an earlier run.
+            out.run(.Delete { paths: [a.dir.clone()] })
+            a.connect(mut out)
+        }
+        .Secret { name, value, denied } => if name == TOKEN_SECRET { a.token_read(value, denied, mut out) },
+        .Http { id, status, headers, body } => if !a.downloaded(id, status == 200, mut out) {
+            a.answered(id, status, headers, body, now_ms, mut out)
+        },
+        .HttpFailed { id, error: _ } => if !a.downloaded(id, false, mut out) {
+            a.answered(id, 0, [], [], now_ms, mut out)
+        },
+        .Timer { id } => {
+            if id == TIMER_LIMIT { a.woken_at = 0 }
+            if id == TIMER_END && a.ending is .Some(ending) { a.finish(ending, mut out) }
+        }
+        _ => {}
+    }
+    a.pump(now_ms, mut out)
+}
+
+fn refuse(reason: str, mut out: tw.Out) { out.tell(.Status { status: .Error, detail: "Discord unavailable: $reason" }) }
+
+fn ready(note: str, mut out: tw.Out) {
+    out.tell(.Status { status: .Ready, detail: "Discord bot inbox. $note bot token is in the OS keychain. Not a personal Discord client." })
+}
+
+fn failed(conversation: str, detail: str, mut out: tw.Out) {
+    out.tell(.Failed { conversation: .Some(conversation.clone()), detail: detail.clone() })
+}
+
+fn Adapter.new_id(mut a: Adapter) -> u64 {
+    let id = a.next
+    a.next += 1
+    id
+}
+
+/// The session takes commands.
+fn Adapter.is_open(a: Adapter) -> bool { a.phase is .On && a.ending is .None }
+
+/// True when the session is open. Else it tells the user why the command does nothing.
+fn Adapter.check_open(a: Adapter, mut out: tw.Out) -> bool {
+    if a.is_open() { return true }
+    if a.phase is .Reading { refuse(STILL_LOADING, mut out) } else { refuse(NOT_CONNECTED, mut out) }
+    false
+}
+
+fn Adapter.channel(a: Adapter, conversation: str) -> Option<Channel> {
+    let i = a.channels.find_index({ c => c.id == conversation }) ?? return .None
+    a.channels.get_cloned(i)
+}
+
+/// Puts a request into the line. `route` is the part of the address that Discord counts for.
+fn Adapter.call(mut a: Adapter, method: str, route: str, tail: str, move body: Vec<u8>, move work: Work) {
+    let id = a.new_id()
+    let headers: Vec<tw.Header> = []
+    if !body.is_empty() { headers.push(tw.Header { name: "Content-Type", value: "application/json" }) }
+    let request = tw.Request { id, method: method.clone(), url: "$API$route$tail", headers, body: move body }
+    a.queue(move request, "$method $route", move work)
+}
+
+fn Adapter.queue(mut a: Adapter, move request: tw.Request, route: str, move work: Work) {
+    let id = request.id
+    a.limiter.add(Ticket { id, route: route.clone(), background: work is .Preview { .. } })
+    a.jobs.push(Job { id, session: a.session, load: a.load, request: move request, work: move work })
+}
+
+/// Sends the requests that may go out now, and sets the timer for the ones that wait.
+fn Adapter.pump(mut a: Adapter, now: i64, mut out: tw.Out) {
+    while a.limiter.next(now) is .Some(id) {
+        let Some(i) = a.jobs.find_index({ j => j.id == id }) else { continue }
+        let request = a.jobs[i].request.clone()
+        request.headers.push(tw.Header { name: "Authorization", value: a.token.clone() })
+        request.headers.push(tw.Header { name: "User-Agent", value: USER_AGENT })
+        out.run(.Http { request })
+    }
+    if a.limiter.wake_after(now) is .Some(wait) {
+        let at = now + wait.to_i64()
+        if a.woken_at == 0 || at < a.woken_at {
+            a.woken_at = at
+            out.run(.Timer { id: TIMER_LIMIT, after_ms: wait })
+        }
+    }
+    if a.is_open() { a.fetch_photos(mut out) }
+}
+
+const USER_AGENT: str = "DiscordBot (https://github.com/jaysonsantos/thinwire, 1)"
+
+/// Forgets the jobs that `gone` names.
+fn Adapter.drop_jobs(mut a: Adapter, gone: |Job| -> bool) {
+    let kept: Vec<Job> = []
+    for job in a.jobs {
+        if gone(job) { a.limiter.forget(job.id) } else { kept.push(job.clone()) }
+    }
+    a.jobs = kept
+}
+
+/// Reads the token again. An open session ends with no word: the new one takes its place, and the
+/// sends that are on their way go on.
+fn Adapter.connect(mut a: Adapter, mut out: tw.Out) {
+    a.ending = .None
+    a.phase = .Reading
+    a.bot = 0
+    a.load += 1
+    a.drop_jobs({ job => !(job.work is .Send { .. }) })
+    out.run(.SecretGet { name: TOKEN_SECRET })
+}
+
+fn Adapter.token_read(mut a: Adapter, value: Option<str>, denied: bool, mut out: tw.Out) {
+    if !(a.phase is .Reading) { return }
+    if denied { return a.end(.NoKeychain, mut out) }
+    let token = value ?? ""
+    a.token = authorization(token) catch {
+        TokenFault.Empty => return a.end(.NoToken, mut out),
+        TokenFault.NotBot => return a.end(.UserToken, mut out),
+    }
+    a.phase = .On
+    a.session += 1
+    out.tell(.Status { status: .Connecting, detail: CONNECTING })
+    a.load_channels()
+}
+
+/// Starts the end of the session. The loads end now. The sends on their way have a short time to
+/// give their real result.
+fn Adapter.end(mut a: Adapter, ending: Ending, mut out: tw.Out) {
+    // The user can close or disconnect while a refused token still waits for its sends.
+    let closing = if a.ending is .Some(old) { ending is .Revoked { .. } || old is .Close } else { false }
+    if closing { return }
+    a.phase = .Off
+    a.load += 1
+    for job in a.jobs {
+        match job.work {
+            .History { conversation } => {
+                if ending is .Revoked { .. } {
+                    failed(conversation, "History did not load: ${ApiError.Unauthorized.reason()}.", mut out)
+                }
+                out.tell(.HistoryLoaded { conversation: conversation.clone(), cursor: .None })
+            }
+            .Older { conversation, before } => tell_older(conversation, before, false, .Some(NOT_CONNECTED), mut out)
+            _ => {}
+        }
+    }
+    a.drop_jobs({ job => !(job.work is .Send { .. }) })
+    a.ending = .Some(ending)
+    if a.sends.is_empty() { return a.finish(ending, mut out) }
+    out.run(.Timer { id: TIMER_END, after_ms: if ending is .Close { CLOSE_MS } else { SETTLE_MS } })
+}
+
+/// Ends the session: refuses the sends with no result, then tells the state. Nothing of the
+/// session comes after it.
+fn Adapter.finish(mut a: Adapter, ending: Ending, mut out: tw.Out) {
+    for sending in std.mem.replace(mut a.sends, []) { settle(sending, mut out) }
+    a.drop_jobs({ job => job.id > 0 })
+    a.ending = .None
+    a.phase = .Off
+    a.token = ""
+    a.bot = 0
+    a.channels = []
+    a.history = []
+    a.kept = []
+    if ending is .Unlink | .Revoked { .. } { a.leave_downloads() }
+    a.media = []
+    a.downloads = []
+    match ending {
+        .Close => {
+            a.stopped = true
+            out.tell(.Stopped)
+        }
+        .Disconnect => tell_off(.NotSetUp, DISCONNECTED, mut out)
+        .Unlink => {
+            a.delete_files(mut out)
+            tell_off(.NotSetUp, UNLINKED, mut out)
+        }
+        .NoToken => tell_off(.NotSetUp, NO_TOKEN, mut out)
+        .NoKeychain => tell_off(.Error, NO_KEYCHAIN, mut out)
+        .UserToken => tell_off(.Refused, USER_TOKEN, mut out)
+        .Revoked { list } => {
+            a.delete_files(mut out)
+            let reason = ApiError.Unauthorized.reason()
+            out.tell(.Link { state: .Unlinked })
+            out.tell(.Notice { text: reason.clone() })
+            if list { out.tell(.Status { status: .Error, detail: "Discord bot inbox did not load: $reason" }) }
+        }
+    }
+}
+
+fn tell_off(status: tw.Status, detail: str, mut out: tw.Out) {
+    out.tell(.Status { status, detail: detail.clone() })
+    out.tell(.Link { state: .Unlinked })
+}
+
+fn Adapter.delete_files(a: Adapter, mut out: tw.Out) {
+    if !a.dir.is_empty() { out.run(.Delete { paths: [a.dir.clone()] }) }
+}
+
+/// Takes the answer of an API request. Status 0 is no answer.
+fn Adapter.answered(mut a: Adapter, id: u64, status: u32, headers: Vec<tw.Header>, body: Vec<u8>, now: i64, mut out: tw.Out) {
+    let limits = read_limits(status, headers, body)
+    let again = a.limiter.answer(id, status, limits, now) is .Again
+    let i = a.jobs.find_index({ j => j.id == id }) ?? {
+        // Nobody waits for it now, so it does not go out again.
+        a.limiter.forget(id)
+        return
+    }
+    if again { return }
+    let job = a.jobs.remove(i) catch { std.NotFound {} => return }
+    let current = job.session == a.session && a.is_open()
+    let answer = Answer { error: if status >= 200 && status < 300 { .None } else if status == 0 { .Some(.Network) } else { .Some(.of(status)) }, body: body.clone() }
+    match job.work {
+        .Me => if current && job.load == a.load { a.me_done(answer, mut out) }
+        .Guilds => if current && job.load == a.load { a.guilds_done(answer, mut out) }
+        .Roles { guild } => if current && job.load == a.load { a.roles_done(guild, answer, mut out) }
+        .Channels { guild } => if current && job.load == a.load { a.channels_done(guild, answer, mut out) }
+        .Preview { conversation } => if current && job.load == a.load { a.preview_done(conversation, answer, mut out) }
+        .History { conversation } => a.history_done(conversation, answer, mut out)
+        .Older { conversation, before } => a.older_done(conversation, before, answer, mut out)
+        .Send { request } => a.send_done(request, answer, job.session, mut out)
+        .Delete { conversation, message } => a.delete_done(conversation, message, answer, mut out)
+        .Edit { conversation, message } => a.edit_done(conversation, message, answer, mut out)
+        .React { conversation, message } => a.react_done(conversation, message, answer, mut out)
+        .Counts { conversation, message } => a.counts_done(conversation, message, answer, mut out)
+        .Typing => {}
+    }
+}
+
+/// The answer of a request: an error, or a body.
+struct Answer {
+    error: Option<ApiError>
+    body: Vec<u8>
+}
+
+/// The messages of the answer, or none after an error.
+fn Answer.page(answer: Answer, conversation: str, bot: u64) -> Option<Vec<Parsed>> {
+    if answer.error is .Some(_) { return .None }
+    parse_messages(answer.body, conversation, bot)
+}
+
+fn Answer.message(answer: Answer, conversation: str, bot: u64) -> Option<Parsed> {
+    if answer.error is .Some(_) { return .None }
+    parse_message(answer.body, conversation, bot)
+}

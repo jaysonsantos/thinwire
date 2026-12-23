@@ -1,0 +1,422 @@
+/// The messages of a channel: pages, live events, sends, and the count of unread messages.
+namespace slack
+
+/// Messages that a channel shows and the adapter remembers.
+const SHOWN: u64 = PAGE
+/// How long the identity of a message is known after it left the screen. Slack can send it again.
+const FRESH_S: i64 = 300
+const SEEN_KEPT: u64 = 4096
+
+/// A message on the screen.
+@derive(Eq)
+struct Shown {
+    ts: str
+    client_id: str = ""
+    /// The text in the format of Slack, to send it again.
+    raw: str = ""
+    /// The line of the chat list.
+    line: str = ""
+    /// It counts as unread.
+    counted: bool = false
+}
+
+/// The identity of a message that came before.
+@derive(Eq)
+struct Seen {
+    ts: str
+    client_id: str
+}
+
+@derive(Eq)
+struct Thread {
+    channel: str
+    shown: Vec<Shown> = []
+    /// Messages of older pages: the screen list is longer by them.
+    room: u64 = 0
+    seen: Vec<Seen> = []
+}
+
+/// The same message: its time stamp, or the id that the app of the sender made.
+fn is_same(ts: str, client_id: str, post: Post) -> bool { ts == post.ts || (!client_id.is_empty() && client_id == post.client_id) }
+
+fn tell_older(conversation: str, before: str, more: bool, mut out: tw.Out) {
+    out.tell(.OlderLoaded { conversation: conversation.clone(), topic: .None, before: before.clone(), more, note: .None, cursor: .None })
+}
+
+/// The place of the thread of a channel. A new one is empty.
+fn Adapter.thread_at(mut a: Adapter, channel: str) -> u64 {
+    if a.threads.find_index({ t => t.channel == channel }) is .Some(i) { return i }
+    a.threads.push(Thread { channel: channel.clone() })
+    a.threads.len() - 1
+}
+
+/// Forgets the identities that are too old. A message from a time that is not known stays until the limit.
+fn Thread.prune(mut t: Thread, now: i64) {
+    let oldest = now / 1000 - FRESH_S
+    t.seen.retain { s => seconds_of(s.ts) == 0 || seconds_of(s.ts) >= oldest }
+    if t.seen.len() > SEEN_KEPT { t.seen.drop_front(t.seen.len() - SEEN_KEPT) }
+}
+
+fn Thread.note(mut t: Thread, post: Post, now: i64) {
+    for s in mut t.seen {
+        if is_same(s.ts, s.client_id, post) {
+            if s.client_id.is_empty() { s.client_id = post.client_id.clone() }
+            return
+        }
+    }
+    t.seen.push(Seen { ts: post.ts.clone(), client_id: post.client_id.clone() })
+    t.prune(now)
+}
+
+fn Thread.forget(mut t: Thread, ts: str) { t.shown.retain { s => s.ts != ts } }
+
+/// The newest message on the screen.
+fn Thread.newest(t: Thread) -> Option<Shown> {
+    let best: Option<Shown> = .None
+    for s in t.shown {
+        let newer = if best is .Some(b) { rank_of(s.ts) >= rank_of(b.ts) } else { true }
+        if newer { best = .Some(s.clone()) }
+    }
+    best
+}
+
+/// The message that is oldest, by its place.
+fn Thread.oldest_at(t: Thread) -> u64 {
+    let at: u64 = 0
+    for i in 0..t.shown.len() { if rank_of(t.shown[i].ts) < rank_of(t.shown[at].ts) { at = i } }
+    at
+}
+
+/// Puts a message on the screen list. False when it is older than every message of a full list:
+/// then the window does not get it.
+fn Adapter.remember(mut a: Adapter, post: Post, line: str, now: i64, mut out: tw.Out) -> bool {
+    let at = a.thread_at(post.channel)
+    for s in mut a.threads[at].shown {
+        if is_same(s.ts, s.client_id, post) {
+            s.raw = post.text.clone()
+            s.line = line.clone()
+            if s.client_id.is_empty() { s.client_id = post.client_id.clone() }
+            a.threads[at].note(post, now)
+            return true
+        }
+    }
+    a.threads[at].shown.push(Shown { ts: post.ts.clone(), client_id: post.client_id.clone(), raw: post.text.clone(), line: line.clone() })
+    if a.threads[at].shown.len() > SHOWN + a.threads[at].room {
+        let old = a.threads[at].oldest_at()
+        let gone = a.threads[at].shown.remove(old) catch { std.NotFound {} => return false }
+        if gone.ts == post.ts { return false }
+        out.tell(.Removed { conversation: conversation_id(post.channel), messages: [message_id(post.channel, gone.ts)] })
+        if gone.counted { a.count_less(post.channel, mut out) }
+    }
+    a.threads[at].note(post, now)
+    true
+}
+
+fn Adapter.count_less(mut a: Adapter, channel: str, mut out: tw.Out) {
+    let i = a.row_at(channel) ?? return
+    a.rows[i].chat.unread = std.u32.saturating_sub(a.rows[i].chat.unread, 1)
+    a.tell_row(i, mut out)
+}
+
+/// The body, the links, and the files of a message. The files are ready to play after it.
+fn Adapter.content_of(mut a: Adapter, post: Post) -> tw.Content {
+    let shown = present(post)
+    let plain = if shown.label.is_empty() { plain_text(post.text, a.names) } else { Plain { body: shown.label.clone() } }
+    let content = tw.Content { body: plain.body.clone(), links: plain.links.clone() }
+    if shown.audio is .Some(p) {
+        a.remember_file(p)
+        content.audio = .Some(tw.Audio { secs: 0, file: p.file })
+    }
+    if shown.video is .Some(p) {
+        a.remember_file(p)
+        content.video = .Some(tw.Video { secs: 0, width: 0, height: 0, file: p.file, clip: if p.gif { .Gif } else { .File } })
+    }
+    content
+}
+
+fn Adapter.sender_of(a: Adapter, post: Post) -> str {
+    if !post.username.trim().is_empty() { return post.username.clone() }
+    if post.user.is_empty() { "Slack" } else { a.name_of(post.user) }
+}
+
+/// The row of a message, or none when the window does not get it.
+fn Adapter.message_of(mut a: Adapter, post: Post, now: i64, mut out: tw.Out) -> Option<tw.Message> {
+    let content = a.content_of(post)
+    if !a.remember(post, content.body, now, mut out) { return .None }
+    .Some(tw.Message {
+        conversation: conversation_id(post.channel),
+        id: message_id(post.channel, post.ts),
+        sender: a.sender_of(post),
+        body: content.body.clone(),
+        outbound: !post.user.is_empty() && post.user == a.team.bot,
+        sent_at: seconds_of(post.ts),
+        links: content.links.clone(),
+        audio: content.audio.clone(),
+        video: content.video.clone(),
+        edited: post.edited,
+    })
+}
+
+// Pages.
+
+fn Adapter.begin_open(mut a: Adapter, conversation: str, mut out: tw.Out) {
+    let Some(channel) = channel_of(conversation) else {
+        return out.tell(.Failed { conversation: .Some(conversation.clone()), detail: UNKNOWN_CHAT })
+    }
+    if !(a.phase is .Live) { return out.tell(.Failed { conversation: .Some(conversation.clone()), detail: NOT_READY }) }
+    let task: Task = .Open { conversation: conversation.clone() }
+    if a.posting.workspace || a.posting.closed.contains(channel) {
+        a.get(.Main, "conversations.info", [("channel", channel)], mut out)
+        return a.run_main(task, .Recheck)
+    }
+    a.ask_history(task, channel, "", mut out)
+}
+
+/// Asks for the newest page, or for the page before `latest`.
+fn Adapter.ask_history(mut a: Adapter, task: Task, channel: str, latest: str, mut out: tw.Out) {
+    let pairs: Vec<(str, str)> = [("channel", channel.clone()), ("limit", "$PAGE")]
+    if !latest.is_empty() {
+        pairs.push(("latest", latest.clone()))
+        pairs.push(("inclusive", "false"))
+    }
+    a.get(.Main, "conversations.history", pairs, mut out)
+    a.run_main(task.clone(), .Main)
+}
+
+fn Adapter.history_came(mut a: Adapter, run: Running, channel: str, fault: Option<Fault>, body: Vec<u8>, mut out: tw.Out) {
+    let page: Option<History> = if fault is .None { parse_history(body, channel) } else { .None }
+    let Some(history) = page else {
+        a.api_failed(fault ?? Fault.Network, mut out)
+        return abandon(run.task, mut out)
+    }
+    let posts = history.posts.clone()
+    a.run_names(Running { history, ..run.clone() }, posts)
+}
+
+/// Shows a page, oldest first.
+fn Adapter.tell_page(mut a: Adapter, page: History, now: i64, mut out: tw.Out) {
+    let i = page.posts.len()
+    while i > 0 {
+        i -= 1
+        if a.message_of(page.posts[i], now, mut out) is .Some(message) { out.tell(.Message { message }) }
+    }
+}
+
+fn Adapter.end_open(mut a: Adapter, conversation: str, page: History, now: i64, mut out: tw.Out) {
+    let channel = channel_of(conversation) ?? ""
+    a.drop_outside(channel, page, mut out)
+    a.tell_page(page, now, mut out)
+    // The page is the truth: a preview of a message that is gone does not stay.
+    let at = a.thread_at(channel)
+    let newest = a.threads[at].newest()
+    if !page.posts.is_empty() || page.complete {
+        newest = .None
+        let best: i64 = -1
+        for post in page.posts {
+            if rank_of(post.ts) <= best { continue }
+            best = rank_of(post.ts)
+            newest = .Some(Shown { ts: post.ts.clone(), line: a.content_of(post).body.clone() })
+        }
+    }
+    if a.row_at(channel) is .Some(i) {
+        a.set_preview(i, newest)
+        a.tell_row(i, mut out)
+    }
+    a.mark_read(channel, mut out)
+    out.tell(.HistoryLoaded { conversation: conversation.clone(), cursor: .None })
+}
+
+fn Adapter.set_preview(mut a: Adapter, at: u64, newest: Option<Shown>) {
+    let (ts, line) = if newest is .Some(s) { (s.ts.clone(), s.line.clone()) } else { ("", "") }
+    a.rows[at].chat.preview = line
+    a.rows[at].chat.order = rank_of(ts)
+    a.rows[at].chat.last_at = seconds_of(ts)
+}
+
+/// Drops the messages that the newest page covers and does not have: somebody deleted them.
+fn Adapter.drop_outside(mut a: Adapter, channel: str, page: History, mut out: tw.Out) {
+    let at = a.thread_at(channel)
+    let gone: Vec<str> = []
+    let kept: Vec<Shown> = []
+    for s in a.threads[at].shown {
+        let in_page = page.posts.any({ p => p.ts == s.ts })
+        if in_page || !(page.complete || (page.oldest >= 0 && rank_of(s.ts) >= page.oldest)) { kept.push(s.clone()) }
+        else { gone.push(message_id(channel, s.ts)) }
+    }
+    if gone.is_empty() { return }
+    a.threads[at].shown = kept
+    out.tell(.Removed { conversation: conversation_id(channel), messages: gone })
+}
+
+fn Adapter.begin_older(mut a: Adapter, conversation: str, before: str, mut out: tw.Out) {
+    let channel = channel_of(conversation) ?? ""
+    let latest = a.exact_ts(channel, before) ?? ts_of(channel, before) ?? ""
+    if channel.is_empty() || latest.is_empty() || !(a.phase is .Live) { return tell_older(conversation, before, false, mut out) }
+    a.ask_history(.Older { conversation: conversation.clone(), before: before.clone() }, channel, latest, mut out)
+}
+
+/// The time stamp of a row on the screen.
+fn Adapter.exact_ts(a: Adapter, channel: str, message: str) -> Option<str> {
+    let shown = a.shown_row(channel, message) ?? return .None
+    .Some(shown.ts.clone())
+}
+
+fn Adapter.shown_row(a: Adapter, channel: str, message: str) -> Option<Shown> {
+    let at = a.threads.find_index({ t => t.channel == channel }) ?? return .None
+    let i = a.threads[at].shown.find_index({ s => message_id(channel, s.ts) == message }) ?? return .None
+    a.threads[at].shown.get_cloned(i)
+}
+
+// Live events.
+
+fn Adapter.is_on_screen(mut a: Adapter, post: Post) -> bool {
+    let at = a.thread_at(post.channel)
+    a.threads[at].shown.any({ s => s.ts == post.ts })
+}
+
+fn Adapter.is_repeat(mut a: Adapter, post: Post) -> bool {
+    let at = a.thread_at(post.channel)
+    a.threads[at].shown.any({ s => is_same(s.ts, s.client_id, post) }) || a.threads[at].seen.any({ s => is_same(s.ts, s.client_id, post) })
+}
+
+fn Adapter.begin_post(mut a: Adapter, post: Post, now: i64, mut out: tw.Out) {
+    if !(a.phase is .Live) { return }
+    let at = a.thread_at(post.channel)
+    a.threads[at].prune(now)
+    if a.is_repeat(post) && !a.is_on_screen(post) { return a.threads[at].note(post, now) }
+    a.run_names(Running { task: .Post { post: post.clone() } }, [post.clone()])
+}
+
+fn Adapter.end_post(mut a: Adapter, post: Post, now: i64, mut out: tw.Out) {
+    // Slack sends an event again when it got no answer. The second one never notifies.
+    let repeat = a.is_repeat(post)
+    let Some(message) = a.message_of(post, now, mut out) else { return }
+    message.arrival = if repeat { .History } else { .Live }
+    let counts = !repeat && !message.outbound && a.viewing != post.channel
+    let at = a.row_at(post.channel)
+    if at is .None {
+        // The core drops a live message of a chat that it does not know, so the row goes out first.
+        a.add_row(post, message, mut out)
+    } else {
+        out.tell(.Message { message: message.clone() })
+    }
+    let i = at ?? a.rows.len() - 1
+    if rank_of(post.ts) >= a.rows[i].chat.order { a.set_preview(i, .Some(Shown { ts: post.ts.clone(), line: message.body.clone() })) }
+    if counts {
+        a.rows[i].chat.unread = std.u32.saturating_add(a.rows[i].chat.unread, 1)
+        let thread = a.thread_at(post.channel)
+        for s in mut a.threads[thread].shown { if s.ts == post.ts { s.counted = true } }
+    }
+    a.tell_row(i, mut out)
+    if at is .None { out.tell(.Message { message }) }
+}
+
+/// A row for a channel that the list did not have yet. The next list gives it a real title.
+fn Adapter.add_row(mut a: Adapter, post: Post, message: tw.Message, mut _out: tw.Out) {
+    let direct = post.channel.starts_with("D")
+    a.rows.push(Row { channel: post.channel.clone(), chat: tw.Conversation {
+        id: message.conversation.clone(),
+        title: if direct { message.sender.clone() } else { "#${post.channel}" },
+        participant: "workspace",
+        group: !direct,
+        writable: !a.posting.workspace,
+    } })
+    if a.posting.workspace { a.note_waiting(post.channel, !a.posting.closed.contains(post.channel)) }
+    a.walk = Walked {}
+}
+
+/// Somebody changed a message.
+fn Adapter.edited(mut a: Adapter, post: Post, mut out: tw.Out) {
+    let content = a.content_of(post)
+    let (conversation, message) = (conversation_id(post.channel), message_id(post.channel, post.ts))
+    let line = content.body.clone()
+    out.tell(.Content { conversation: conversation.clone(), message: message.clone(), content })
+    // Slack also sends this event when it adds the card of a link: that is no edit.
+    if post.edited { out.tell(.Edited { conversation, message }) }
+    let at = a.thread_at(post.channel)
+    for s in mut a.threads[at].shown {
+        if s.ts == post.ts {
+            s.raw = post.text.clone()
+            s.line = line.clone()
+        }
+    }
+    let i = a.row_at(post.channel) ?? return
+    if a.rows[i].chat.order != rank_of(post.ts) { return }
+    a.rows[i].chat.preview = line
+    a.tell_row(i, mut out)
+}
+
+/// Somebody deleted a message.
+fn Adapter.deleted(mut a: Adapter, channel: str, ts: str, mut out: tw.Out) {
+    out.tell(.Removed { conversation: conversation_id(channel), messages: [message_id(channel, ts)] })
+    let at = a.thread_at(channel)
+    let counted = a.threads[at].shown.any({ s => s.ts == ts && s.counted })
+    a.threads[at].forget(ts)
+    let i = a.row_at(channel) ?? return
+    let latest = a.rows[i].chat.order == rank_of(ts)
+    if !latest && !counted { return }
+    if counted { a.rows[i].chat.unread = std.u32.saturating_sub(a.rows[i].chat.unread, 1) }
+    if latest { a.set_preview(i, a.threads[at].newest()) }
+    a.tell_row(i, mut out)
+}
+
+fn Adapter.mark_read(mut a: Adapter, channel: str, mut out: tw.Out) {
+    if channel.is_empty() { return }
+    if a.threads.find_index({ t => t.channel == channel }) is .Some(at) {
+        for s in mut a.threads[at].shown { s.counted = false }
+    }
+    let i = a.row_at(channel) ?? return
+    if a.rows[i].chat.unread == 0 { return }
+    a.rows[i].chat.unread = 0
+    a.tell_row(i, mut out)
+}
+
+// Sends.
+
+fn Adapter.resend(mut a: Adapter, conversation: str, message: str, request: u64, mut out: tw.Out) {
+    let shown = a.shown_row(channel_of(conversation) ?? "", message)
+    let raw = if shown is .Some(s) { s.raw.clone() } else { "" }
+    if raw.trim().is_empty() { return out.tell(.SendRejected { conversation: conversation.clone(), request }) }
+    a.queue.push(.Send { conversation: conversation.clone(), body: raw, request })
+}
+
+fn Adapter.begin_send(mut a: Adapter, conversation: str, body: str, request: u64, mut out: tw.Out) {
+    let channel = channel_of(conversation) ?? ""
+    if channel.is_empty() || !(a.phase is .Live) {
+        out.tell(.SendRejected { conversation: conversation.clone(), request })
+        return refuse(if channel.is_empty() { UNKNOWN_CHAT } else { NOT_READY }, mut out)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("channel", channel)
+    w.field_str("text", body)
+    w.end_object()
+    a.send_call(.Main, tw.Request {
+        id: 0,
+        method: "POST",
+        url: "${API}chat.postMessage",
+        headers: [bearer(a.keys.bot), tw.Header { name: "Content-Type", value: "application/json; charset=utf-8" }],
+        body: std.bytes.of_str(w.finish()),
+    }, mut out)
+    a.run_main(.Send { conversation: conversation.clone(), body: body.clone(), request }, .Main)
+}
+
+fn Adapter.send_failed(mut a: Adapter, conversation: str, channel: str, request: u64, fault: Fault, mut out: tw.Out) {
+    if fault.closes_workspace() { a.close_workspace(mut out) } else if fault.closes_channel() { a.close_channel(channel, mut out) }
+    out.tell(.SendRejected { conversation: conversation.clone(), request })
+    a.api_failed(fault, mut out)
+}
+
+fn Adapter.end_send(mut a: Adapter, conversation: str, request: u64, posts: Vec<Post>, now: i64, mut out: tw.Out) {
+    let sent: Option<tw.Message> = .None
+    // A message that is older than the full list still went out. It has no row.
+    for post in posts { sent = a.message_of(post, now, mut out) }
+    out.tell(.SendAccepted { conversation: conversation.clone(), request })
+    let Some(message) = sent else { return }
+    out.tell(.Message { message: message.clone() })
+    let i = a.row_at(channel_of(conversation) ?? "") ?? return
+    let ts = posts[0].ts.clone()
+    if rank_of(ts) < a.rows[i].chat.order { return }
+    a.set_preview(i, .Some(Shown { ts, line: message.body.clone() }))
+    a.tell_row(i, mut out)
+}

@@ -1,0 +1,481 @@
+/// Messages from TDLib to the core: rows, changes, history pages, and what counts as read.
+namespace telegram
+
+const HISTORY_PAGE: i64 = 40
+const OLDER_PAGE: i64 = 50
+
+/// What an update says about the delivery of an own message.
+@derive(Copy, Eq, Show)
+priv enum Fate {
+    /// The state is in the message.
+    Listed
+    Succeeded
+    Failed
+}
+
+/// The delivery of an own message.
+priv fn delivery_of(message: std.json.DocNode, fate: Fate, outbox: i64) -> tw.Delivery {
+    let state = kind_at(message, "sending_state")
+    let sent: tw.Delivery = match fate {
+        .Failed => .Failed
+        .Succeeded => .Sent
+        .Listed => match state {
+            "messageSendingStatePending" => .Pending
+            "messageSendingStateFailed" => .Failed
+            _ => .Sent
+        }
+    }
+    sent.with_read(number_of(message, "id"), outbox)
+}
+
+/// The names of the people who chose a reaction, with none for this account.
+priv fn reaction_rows(a: Adapter, holder: std.json.DocNode) -> Vec<tw.Reaction> {
+    reactions_of(holder) { sender =>
+        if kind_of(sender) == "messageSenderUser" && number_of(sender, "user_id") == a.me { .None } else { .Some(sender_name(a, sender)) }
+    }
+}
+
+/// The row of a message, and whether TDLib can find more links in its text.
+priv fn row_of(a: Adapter, message: std.json.DocNode, fate: Fate) -> (tw.Message, bool) {
+    let chat = number_of(message, "chat_id")
+    let mapped = map_content(message, "content")
+    let outbound = flag_of(message, "is_outgoing")
+    let row = tw.Message {
+        conversation: conversation_id(chat)
+        id: message_id(chat, number_of(message, "id"))
+        sender: message_sender(a, message)
+        body: mapped.content.body.clone()
+        outbound
+        delivery: if outbound { delivery_of(message, fate, chat_of(a, chat).outbox) } else { .Sent }
+        sent_at: number_of(message, "date")
+        topic: topic_of(a, chat, message)
+        links: mapped.content.links.clone()
+        photo: mapped.content.photo.clone()
+        audio: mapped.content.audio.clone()
+        video: mapped.content.video.clone()
+        file: mapped.content.file.clone()
+        preview: mapped.content.preview.clone()
+        reactions: reaction_rows(a, message)
+        reply_to: reply_of(message)
+        edited: number_of(message, "edit_date") != 0
+        keyboard: inline_keyboard(message)
+    }
+    (row, mapped.scan)
+}
+
+/// "you", the name of the person, or the title of the chat.
+priv fn message_sender(a: Adapter, message: std.json.DocNode) -> str {
+    if flag_of(message, "is_outgoing") { return "you" }
+    let .Some(sender) = field(message, "sender_id") else { return "chat" }
+    if kind_of(sender) == "messageSenderUser" { return user_name(a, number_of(sender, "user_id")) }
+    let .Some(chat) = a.chats.get_view(number_of(message, "chat_id")) else { return "chat" }
+    chat.title.clone()
+}
+
+/// Sends a message of a page, or the last message of a chat.
+priv fn tell_message(mut a: Adapter, message: std.json.DocNode, fate: Fate, mut out: tw.Out) {
+    put_message(mut a, message, fate, .History, 0, mut out)
+}
+
+/// `old` is the id that the message had before the server took it, or 0.
+priv fn put_message(mut a: Adapter, message: std.json.DocNode, fate: Fate, arrival: tw.Arrival, old: i64, mut out: tw.Out) {
+    let chat = number_of(message, "chat_id")
+    let id = number_of(message, "id")
+    if chat == 0 || id == 0 || !a.authorized { return }
+    let (row, scan) = row_of(a, message, fate)
+    row.arrival = arrival
+    tell_sender(a, chat, message, row.sender, mut out)
+    if scan { find_links(mut a, chat, id, row_content(row), mut out) }
+    if old != 0 && old != id {
+        out.tell(.Replaced { conversation: conversation_id(chat), old: message_id(chat, old), message: row })
+    } else {
+        out.tell(.Message(row))
+    }
+}
+
+priv fn row_content(row: tw.Message) -> tw.Content {
+    tw.Content {
+        body: row.body.clone()
+        links: row.links.clone()
+        photo: row.photo.clone()
+        audio: row.audio.clone()
+        video: row.video.clone()
+        file: row.file.clone()
+        preview: row.preview.clone()
+    }
+}
+
+/// A group (a negative id) shows the picture of each sender beside the messages.
+priv fn tell_sender(a: Adapter, chat: i64, message: std.json.DocNode, name: str, mut out: tw.Out) {
+    if chat >= 0 || flag_of(message, "is_outgoing") { return }
+    let .Some(sender) = field(message, "sender_id") else { return }
+    if kind_of(sender) != "messageSenderUser" { return }
+    let .Some(person) = a.users.get_view(number_of(sender, "user_id")) else { return }
+    out.tell(.SenderAvatar {
+        conversation: conversation_id(chat)
+        sender: name.clone()
+        avatar: tw.Avatar { accent: .Some(person.accent), file: person.photo, mini: person.mini.clone() }
+    })
+}
+
+/// Asks TDLib for the links of a text that has no entities. Only a text with a dot can have one
+/// that the app does not find by itself.
+priv fn find_links(mut a: Adapter, chat: i64, message: i64, content: tw.Content, mut out: tw.Out) {
+    if !content.body.contains(".") { return }
+    let w = request("getTextEntities")
+    w.field_str("text", content.body)
+    send(mut a, w, .Entities { chat, message, content: content.clone() }, mut out)
+}
+
+priv fn links_came(chat: i64, message: i64, content: tw.Content, answer: std.json.DocNode, mut out: tw.Out) {
+    let links = entity_links(content.body, answer)
+    if links.is_empty() || links == content.links { return }
+    let found = content.clone()
+    found.links = links
+    out.tell(.Content { conversation: conversation_id(chat), message: message_id(chat, message), content: found })
+}
+
+/// The text of the message is new: links of the old text must not come.
+priv fn drop_links(mut a: Adapter, chat: i64, message: i64) {
+    a.asked.retain { _, then =>
+        if then is .Entities { chat: c, message: m, content: _ } { c != chat || m != message } else { true }
+    }
+}
+
+/// An update about messages. `hold` runs before this.
+priv fn message_update(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let chat = number_of(u, "chat_id")
+    let message = number_of(u, "message_id")
+    match kind_of(u) {
+        "updateNewMessage" => on_new_message(mut a, u, mut out)
+        "updateChatLastMessage" => on_last_message(mut a, u, mut out)
+        "updateMessageSendSucceeded" => {
+            let .Some(row) = field(u, "message") else { return }
+            put_message(mut a, row, .Succeeded, .History, number_of(u, "old_message_id"), mut out)
+            status(mut out, .Ready, "Message sent.")
+        }
+        "updateMessageSendFailed" => {
+            let .Some(row) = field(u, "message") else { return }
+            put_message(mut a, row, .Failed, .History, number_of(u, "old_message_id"), mut out)
+            let code = if field(u, "error") is .Some(error) { number_of(error, "code") } else { 0 }
+            status(mut out, .Error, "Telegram did not send the message (TDLib $code).")
+        }
+        "updateMessageInteractionInfo" => {
+            out.tell(.Reactions { conversation: conversation_id(chat), message: message_id(chat, message), reactions: reaction_rows(a, u) })
+        }
+        "updateMessageContent" => {
+            let mapped = map_content(u, "new_content")
+            drop_links(mut a, chat, message)
+            out.tell(.Content { conversation: conversation_id(chat), message: message_id(chat, message), content: mapped.content.clone() })
+            if mapped.scan { find_links(mut a, chat, message, mapped.content, mut out) }
+        }
+        "updateMessageEdited" => {
+            // The new text came just before. The buttons come here: a bot often changes them after a press.
+            out.tell(.Buttons { conversation: conversation_id(chat), message: message_id(chat, message), keyboard: inline_keyboard(u) })
+            out.tell(.Edited { conversation: conversation_id(chat), message: message_id(chat, message) })
+        }
+        "updateDeleteMessages" => {
+            // TDLib drops old messages from its cache. They are still in the chat.
+            if flag_of(u, "from_cache") { return }
+            let messages: Vec<str> = []
+            if field(u, "message_ids") is .Some(ids) { each_in(ids) { id => messages.push(message_id(chat, as_number(id))) } }
+            let _ = a.older.modify(chat) { mut older => older.anchor = 0 }
+            out.tell(.Removed { conversation: conversation_id(chat), messages })
+        }
+        _ => {}
+    }
+}
+
+priv fn on_new_message(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let .Some(message) = field(u, "message") else { return }
+    let chat = number_of(message, "chat_id")
+    put_message(mut a, message, .Listed, .Live, 0, mut out)
+    let line = preview_line(map_content(message, "content").preview)
+    let at = number_of(message, "date")
+    change_chat(mut a, chat, mut out) { mut row =>
+        row.preview = line.clone()
+        row.last_at = at
+    }
+    if flag_of(message, "is_outgoing") { return }
+    let id = number_of(message, "id")
+    let topic = topic_of(a, chat, message)
+    if viewed(a, chat, topic) { mark_viewed(mut a, chat, topic, [id], false, mut out) } else { remember(mut a, chat, topic, id) }
+}
+
+/// The user looks at this thread now.
+priv fn viewed(a: Adapter, chat: i64, topic: Option<tw.Topic>) -> bool {
+    let .Some(view) = a.view else { return false }
+    view.0 == chat && view.1 == topic
+}
+
+/// Keeps the newest message that came while nobody looked at its thread.
+priv fn remember(mut a: Adapter, chat: i64, topic: Option<tw.Topic>, message: i64) {
+    for row in mut a.unseen {
+        if row.chat == chat && row.topic == topic {
+            if message > row.message { row.message = message }
+            return
+        }
+    }
+    a.unseen.push(Unseen { chat, topic, message })
+}
+
+/// Tells Telegram that the user read these messages. The newest one stays in the book until
+/// Telegram takes it.
+priv fn mark_viewed(mut a: Adapter, chat: i64, topic: Option<tw.Topic>, ids: Vec<i64>, page: bool, mut out: tw.Out) {
+    let newest: i64 = 0
+    for id in ids { if id > newest { newest = id } }
+    if newest == 0 { return }
+    remember(mut a, chat, topic, newest)
+    let w = request("viewMessages")
+    w.field_i64("chat_id", chat)
+    numbers(mut w, "message_ids", ids)
+    w.field_bool("force_read", true)
+    send(mut a, w, .Viewed { chat, topic, message: newest, page }, mut out)
+}
+
+priv fn view_answered(mut a: Adapter, chat: i64, topic: Option<tw.Topic>, message: i64, page: bool, code: i64, mut out: tw.Out) {
+    if code == 0 {
+        a.unseen.retain { row => row.chat != chat || row.topic != topic || row.message > message }
+    } else if page {
+        status(mut out, .Error, "Could not mark messages read (TDLib $code).")
+    }
+}
+
+/// The user looks at another thread, or at none.
+priv fn on_view(mut a: Adapter, conversation: Option<str>, topic: Option<tw.Topic>, mut out: tw.Out) {
+    a.view = .None
+    if conversation is .Some(name) {
+        if parse_chat(name) is .Some(chat) { a.view = .Some((chat, topic)) }
+    }
+    catch_up(mut a, mut out)
+}
+
+/// Marks what came to the viewed thread while nobody looked.
+priv fn catch_up(mut a: Adapter, mut out: tw.Out) {
+    if !a.authorized { return }
+    let .Some((chat, topic)) = a.view else { return }
+    let last: i64 = 0
+    for row in a.unseen { if row.chat == chat && row.topic == topic { last = row.message } }
+    if last > 0 { mark_viewed(mut a, chat, topic, [last], false, mut out) }
+}
+
+/// Reads a chat id of the core, or tells the user that it is wrong.
+priv fn chat_or_error(a: Adapter, conversation: str, verb: str, mut out: tw.Out) -> Option<i64> {
+    if !a.authorized {
+        status(mut out, .Error, "Telegram is not ready. $verb after authorization.")
+        return .None
+    }
+    let chat = parse_chat(conversation)
+    if chat is .None { status(mut out, .Error, "That chat id is not a Telegram chat.") }
+    chat
+}
+
+priv fn open_chat(mut a: Adapter, conversation: str, mut out: tw.Out) {
+    let .Some(chat) = chat_or_error(a, conversation, "Open a chat", mut out) else {
+        out.tell(.HistoryLoaded { conversation: conversation.clone(), cursor: .None })
+        return
+    }
+    status(mut out, .Ready, "Loading recent messages.")
+    if has_topics(a, chat) { load_topics(mut a, chat, mut out) }
+    let row = chat_of(a, chat)
+    if row.markup != 0 { load_keyboard(mut a, chat, row.markup, mut out) }
+    ask_history(mut a, chat, "", 0, false, mut out)
+}
+
+priv fn ask_history(mut a: Adapter, chat: i64, kept: str, count: u64, again: bool, mut out: tw.Out) {
+    let w = request("getChatHistory")
+    page_fields(mut w, chat, 0, HISTORY_PAGE)
+    w.field_bool("only_local", false)
+    send(mut a, w, .History { chat, kept: kept.clone(), count, again }, mut out)
+}
+
+priv fn page_fields(mut w: std.json.Writer, chat: i64, from: i64, limit: i64) {
+    w.field_i64("chat_id", chat)
+    w.field_i64("from_message_id", from)
+    w.field_i64("offset", 0)
+    w.field_i64("limit", limit)
+}
+
+priv fn page_len(answer: std.json.DocNode) -> u64 {
+    let count: u64 = 0
+    each(answer, "messages") { _ => count += 1 }
+    count
+}
+
+/// TDLib often answers the first request with only the last message, from its cache. A short page
+/// asks one more time, and the longer page wins.
+priv fn history_came(mut a: Adapter, line: str, answer: std.json.DocNode, chat: i64, kept: str, count: u64, again: bool, mut out: tw.Out) {
+    let len = page_len(answer)
+    if !again && len < HISTORY_PAGE.to_u64() { return ask_history(mut a, chat, line, len, true, mut out) }
+    if again && len <= count { return kept_history(mut a, chat, kept, mut out) }
+    show_history(mut a, chat, answer, mut out)
+}
+
+/// The second request failed or was not longer: the first page shows.
+priv fn kept_history(mut a: Adapter, chat: i64, kept: str, mut out: tw.Out) {
+    let doc = std.json.Doc.parse(kept) catch { std.json.Bad { .. } => return history_done(chat, mut out) }
+    show_history(mut a, chat, doc.root(), mut out)
+}
+
+priv fn show_history(mut a: Adapter, chat: i64, answer: std.json.DocNode, mut out: tw.Out) {
+    let ids = tell_page(mut a, answer, 0, mut out)
+    // The page of a chat with topics has messages of every topic. The user sees the list of topics.
+    if !ids.is_empty() && !has_topics(a, chat) {
+        if viewed(a, chat, .None) {
+            mark_viewed(mut a, chat, .None, ids, true, mut out)
+        } else {
+            remember(mut a, chat, .None, ids[ids.len() - 1])
+        }
+    }
+    history_done(chat, mut out)
+}
+
+priv fn history_done(chat: i64, mut out: tw.Out) {
+    status(mut out, .Ready, "Recent messages loaded.")
+    out.tell(.HistoryLoaded { conversation: conversation_id(chat), cursor: .None })
+}
+
+/// Sends a page, oldest message first. With `before`, only the older messages. Gives the ids.
+priv fn tell_page(mut a: Adapter, answer: std.json.DocNode, before: i64, mut out: tw.Out) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    let .Some(list) = field(answer, "messages") else { return ids }
+    let count: u64 = 0
+    each_all(list) { count += 1 }
+    for step in 0..count {
+        let .Some(message) = list.at(count - 1 - step) else { continue }
+        let id = number_of(message, "id")
+        if id == 0 || before != 0 && id >= before { continue }
+        ids.push(id)
+        tell_message(mut a, message, .Listed, mut out)
+    }
+    ids
+}
+
+/// Calls `f` for each element, also for a null.
+priv fn each_all(list: std.json.DocNode, f: () -> ()) {
+    let it = list.elems()
+    while it.next(list) is .Some(_) { f() }
+}
+
+priv fn history_failed(chat: i64, code: i64, mut out: tw.Out) {
+    status(mut out, .Error, "Could not load messages (TDLib $code).")
+    out.tell(.HistoryLoaded { conversation: conversation_id(chat), cursor: .None })
+}
+
+priv fn open_topic(mut a: Adapter, conversation: str, topic: tw.Topic, mut out: tw.Out) {
+    let found = chat_or_error(a, conversation, "Open a topic", mut out)
+    let .Some(chat) = found else {
+        out.tell(.HistoryLoaded { conversation: conversation.clone(), cursor: .None })
+        return
+    }
+    if !good_topic(.Some(topic)) {
+        out.tell(.HistoryLoaded { conversation: conversation.clone(), cursor: .None })
+        return
+    }
+    status(mut out, .Ready, "Loading recent messages.")
+    ask_topic_page(mut a, chat, topic, 0, .TopicHistory { chat, topic }, mut out)
+}
+
+priv fn ask_topic_page(mut a: Adapter, chat: i64, topic: tw.Topic, from: i64, move then: Asked, mut out: tw.Out) {
+    let w = match topic {
+        .Forum(id) => {
+            let w = request("getForumTopicHistory")
+            w.field_i64("forum_topic_id", id)
+            w
+        }
+        .Thread(id) => {
+            let w = request("getMessageThreadHistory")
+            w.field_i64("message_id", id)
+            w
+        }
+    }
+    page_fields(mut w, chat, from, HISTORY_PAGE)
+    send(mut a, w, move then, mut out)
+}
+
+/// A page of a topic. Gives whether it had a message.
+priv fn topic_page_came(mut a: Adapter, chat: i64, topic: tw.Topic, answer: std.json.DocNode, before: i64, mut out: tw.Out) -> bool {
+    let ids = tell_page(mut a, answer, before, mut out)
+    if ids.is_empty() { return false }
+    if viewed(a, chat, .Some(topic)) {
+        mark_viewed(mut a, chat, .Some(topic), ids, false, mut out)
+    } else if before == 0 {
+        remember(mut a, chat, .Some(topic), ids[ids.len() - 1])
+    }
+    true
+}
+
+priv fn load_older(mut a: Adapter, conversation: str, topic: Option<tw.Topic>, before: str, mut out: tw.Out) {
+    let place = parse_message(before)
+    let mine = parse_chat(conversation)
+    let .Some((chat, message)) = place else { return older_done(conversation, topic, before, false, .None, mut out) }
+    if mine != .Some(chat) || !good_topic(topic) { return older_done(conversation, topic, before, false, .None, mut out) }
+    if !a.authorized { return older_done(conversation, topic, before, true, .None, mut out) }
+    if topic is .Some(topic) {
+        return ask_topic_page(mut a, chat, topic, message, .OlderTopicPage { chat, topic, before: before.clone() }, mut out)
+    }
+    let known = a.older.lookup(chat) ?? Older {}
+    if known.at_start || known.anchor == message { return older_done(conversation, .None, before, !known.at_start, .None, mut out) }
+    ask_older(mut a, chat, message, false, mut out)
+}
+
+priv fn older_done(conversation: str, topic: Option<tw.Topic>, before: str, more: bool, note: Option<str>, mut out: tw.Out) {
+    out.tell(.OlderLoaded { conversation: conversation.clone(), topic, before: before.clone(), more, note: note.clone(), cursor: .None })
+}
+
+priv fn ask_older(mut a: Adapter, chat: i64, before: i64, again: bool, mut out: tw.Out) {
+    let w = request("getChatHistory")
+    page_fields(mut w, chat, before, OLDER_PAGE)
+    w.field_bool("only_local", false)
+    send(mut a, w, .OlderPage { chat, before, again }, mut out)
+}
+
+/// TDLib can answer with only the message that the page goes before. Then it is asked once more,
+/// and that page does not count as the start of the chat.
+priv fn older_came(mut a: Adapter, chat: i64, before: i64, again: bool, answer: std.json.DocNode, mut out: tw.Out) {
+    let ids = tell_page(mut a, answer, before, mut out)
+    let any = page_len(answer) > 0
+    if ids.is_empty() && any && !again { return ask_older(mut a, chat, before, true, mut out) }
+    if !ids.is_empty() || !any { a.older.insert(chat, Older { at_start: !any, anchor: before }) }
+    older_done(conversation_id(chat), .None, message_id(chat, before), any, .None, mut out)
+}
+
+priv fn older_failed(chat: i64, before: i64, code: i64, mut out: tw.Out) {
+    older_done(conversation_id(chat), .None, message_id(chat, before), true, .Some("Could not load older messages (TDLib $code)."), mut out)
+}
+
+/// `updateChatReplyMarkup`: the buttons over the compose field are those of another message.
+priv fn on_reply_markup(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let chat = number_of(u, "chat_id")
+    let message = number_of(u, "reply_markup_message_id")
+    if !a.chats.contains(chat) { return }
+    let _ = a.chats.modify(chat) { mut row => row.markup = message }
+    if message == 0 {
+        out.tell(.ReplyButtons { conversation: conversation_id(chat), keyboard: .None })
+    } else {
+        load_keyboard(mut a, chat, message, mut out)
+    }
+}
+
+priv fn load_keyboard(mut a: Adapter, chat: i64, message: i64, mut out: tw.Out) {
+    if !a.authorized { return }
+    let w = request("getMessage")
+    w.field_i64("chat_id", chat)
+    w.field_i64("message_id", message)
+    send(mut a, w, .Markup { chat }, mut out)
+}
+
+/// `updateChatAction`: a person types, or stopped.
+priv fn on_action(a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let .Some(sender) = field(u, "sender_id") else { return }
+    let chat = number_of(u, "chat_id")
+    let who = sender_of(sender)
+    if who.is_empty() { return }
+    out.tell(.Typing {
+        conversation: conversation_id(chat)
+        topic: topic_of(a, chat, u)
+        who
+        sender: sender_name(a, sender)
+        typing: kind_at(u, "action") == "chatActionTyping"
+    })
+}

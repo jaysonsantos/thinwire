@@ -1,0 +1,503 @@
+/// The window of the running app: the start with the instance lock, the loop, and the end.
+namespace desk
+
+/// How the start stands. One thinwire at a time holds the data folder.
+@derive(Eq)
+pub enum Start {
+    Ready
+    /// The last thinwire still closes.
+    Waiting
+    Failed
+}
+
+pub struct World {
+    a: App
+    w: Wires
+    /// The end of the wait for the lock.
+    until: i64 = 0
+    asked_at: i64 = 0
+    saved_at: i64 = 0
+    /// The window must draw again with no message.
+    again: bool = false
+    cursor: ui.PointerCursor = .Default
+    focused: bool = false
+}
+
+const WINDOW_W: f32 = 1120.0
+const WINDOW_H: f32 = 720.0
+/// The first wait for the lock has no window.
+const SILENT_MS: i64 = 1_000
+const LOCK_MS: i64 = 11_000
+/// The adapters have this long to close.
+const CLOSE_MS: i64 = 5_000
+const SAVE_MS: i64 = 1_000
+/// The exit code after a second signal, which does not wait for the accounts.
+const TWICE: u8 = 130
+
+pub const CLOSING_NOTE: str = "thinwire is still closing…"
+const FAILED_TITLE: str = "thinwire did not start"
+const FAILED_HELP: str = "thinwire is still closing from last time. It usually takes a few seconds. Try again, or quit the old thinwire in your system monitor."
+
+/// Runs the app until its window closes. A name in `demo` shows a demo scenario with no real account.
+fn run_app(demo: str) -> u8 needs { std.sys.Host, host.Native, ui.WindowHost, emoji.Native } {
+    // Before the host starts its threads: they must not take the signals.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("thinwire cannot listen for the signals of the system.")
+        return 1
+    } }
+    let code = run_window(demo, signals)
+    let _ = try std.sys.Signals.close(move signals)
+    code
+}
+
+/// The system asked thinwire to end.
+fn asked_to_end(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } { (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) }
+
+fn run_window(demo: str, signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Host, host.Native, ui.WindowHost, emoji.Native } {
+    let h = host.Host.open(host.Options {}) catch {
+        host.OpenError.Folders => {
+            std.sys.Stdio.eprintln("thinwire cannot use its data folder.")
+            return 1
+        }
+        host.OpenError.System => {
+            std.sys.Stdio.eprintln("The system gave thinwire no thread.")
+            return 1
+        }
+    }
+    let a = App { core: core.Core.new(kinds()) }
+    if !demo.is_empty() {
+        let .Some(shown) = shot_app(demo, true, WINDOW_W, WINDOW_H) else { return 2 }
+        a = shown
+    }
+    a.p.assets = assets_folder()
+    a.now_ms = host.wall_ms()
+    a.ui.ms = host.mono_ms()
+    a.ui.now = a.now_ms / 1000
+    a.ui.start = .Waiting
+    let s = World { a: move a, w: Wires { h, updates: update.Updates.new(build_id()) }, until: host.mono_ms() + LOCK_MS }
+    let silent = host.mono_ms() + SILENT_MS
+    loop {
+        match s.try_lock() {
+            .Go => break
+            .Shown => {
+                s.w.h.close()
+                return 0
+            }
+            .Wait => if host.mono_ms() >= silent { break }
+        }
+        let _ = s.w.h.wait(100)
+        if asked_to_end(signals) {
+            s.w.h.close()
+            return 0
+        }
+    }
+    let code = s.show(signals)
+    if s.finish(signals) { code } else { TWICE }
+}
+
+fn kinds() -> Vec<(tw.Kind, tw.Capabilities)> { [(k, capabilities(k)) for k in tw.KINDS] }
+
+/// The text of the `BUILD_ID` file beside the program. A local build has none.
+fn build_id() -> str needs { std.sys.Fs } {
+    let program = std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => return "" }
+    let folder = std.path.parent(program) catch { std.NotFound {} => return "" }
+    let bytes = std.sys.Fs.read_regular_bounded(std.path.join(folder, "BUILD_ID"), 256) catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+@derive(Copy, Eq)
+enum Try { Go, Shown, Wait }
+
+/// Tries to take the lock. While another thinwire holds it, asks that one to show its window.
+fn World.try_lock(mut s: World) -> Try needs { host.Native, std.sys.Host, ui.WindowHost } {
+    match s.w.h.lock() {
+        .Taken => {
+            let _ = s.w.h.serve_show()
+            // It always listens: while the switch is off, a client reads why it has no answer.
+            let _ = s.w.h.serve_control()
+            s.begin()
+            .Go
+        }
+        .Failed => {
+            std.sys.Stdio.eprintln("No instance lock: thinwire starts without it.")
+            s.begin()
+            .Go
+        }
+        .Held => if host.ask_show(s.w.h.folders().data) is .Shown { .Shown } else { .Wait }
+    }
+}
+
+/// Reads what the disk knows, and starts the accounts.
+fn World.begin(mut s: World) needs { host.Native, std.sys.Host, ui.WindowHost } {
+    s.a.ui.start = .Ready
+    let old = s.w.load()
+    s.a.core.prefs = s.w.prefs.clone()
+    s.a.core.mutes = move old
+    let caches = [paste_folder(s.w), note_folder(s.w)]
+    for folder in caches { let _ = try std.sys.Fs.make_dir_all(folder) }
+    clean_folder(paste_folder(s.w), s.a.now_ms)
+    if s.a.demo is .Some(_) { return }
+    s.a.core.start(s.w.saved.clone())
+    s.w.h.run_app(.SecretGet { name: "telegram.api_id" })
+    s.w.h.watch_desktop()
+    let out = tw.Out.new()
+    let random = some_number(s.w)
+    s.a.ui.build = s.w.updates.build()
+    s.w.updates.wake(.Start { data_dir: "", cache_dir: "" }, random, mut out)
+    s.a.updated(mut s.w, mut out)
+}
+
+/// Deletes pasted pictures that are older than a day.
+fn clean_folder(folder: str, now_ms: i64) needs { std.sys.Fs } {
+    let list = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return }
+    for entry in list {
+        let digits = (entry.name.strip_prefix("pasted-") ?? "").strip_suffix(".png") ?? ""
+        let at = std.text.parse_i64(digits) ?? 0
+        if at > 0 && now_ms - at > 86_400_000 { let _ = try std.sys.Fs.remove(std.path.join(folder, entry.name)) }
+    }
+}
+
+// region: the loop
+
+/// Something moves, so the window draws often.
+fn App.moves(a: App) -> bool { a.ui.flash is .Some(_) || a.p.pics.waiting }
+
+fn World.show(mut s: World, signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Host, host.Native, ui.WindowHost, emoji.Native } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    for i in 0u8..3 { r.font(REGULAR + i, "${s.a.p.assets}/Inter.ttf", i) }
+    while r.next(mut s,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "thinwire", window_spec(s.a))
+            sh.on_change({ info => .Window(info) })
+            sh.on_close(.Close)
+            sh.every("slow", std.time.millis(100), .Tick)
+            if s.a.moves() { sh.every("fast", std.time.millis(16), .Tick) }
+            sh.fd(s.w.h.fd(), .Packets)
+        },
+        { _id, s, mut v =>
+            v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v => s.a.p.scene.draw(s.a.p.pics, mut v) }
+            v.on_input { move e => .Send(.Input(e)) }
+        },
+        { mut s, move m, mut cmds =>
+            s.update(move m)
+            if !s.focused {
+                cmds.focus(ui.key("root"))
+                s.focused = true
+            }
+            if s.a.core.closing || s.a.ui.leave { cmds.quit() }
+        }) {
+        if asked_to_end(signals) {
+            s.a.ui.leave = true
+            r.request_quit()
+        }
+        let opened = r.with_window(ui.app.MAIN) { mut win => s.frame(mut win) }
+        if s.again {
+            s.again = false
+            s.a.settle(mut s.w)
+            r.invalidate(ui.app.MAIN)
+        }
+        if !opened && r.has_open_error(ui.app.MAIN) {
+            std.sys.Stdio.eprintln("thinwire cannot open a window. It needs Wayland or X11, and Vulkan or OpenGL.")
+            return 1
+        }
+    }
+    0
+}
+
+fn window_spec(a: App) -> ui.app.WindowSpec {
+    let size = ui.app.Size { w: WINDOW_W, h: WINDOW_H }
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: size, min: .Some(ui.app.Size { w: 640.0, h: 420.0 }), close: .Ask }
+        theme: if dark(a.core, a.ui) { .Dark } else { .Light }
+    }
+}
+
+fn World.update(mut s: World, move m: Msg) needs { host.Native, std.sys.Host, ui.WindowHost } {
+    let (wall, mono) = (host.wall_ms(), host.mono_ms())
+    s.w.now = wall
+    s.a.tick(wall, mono)
+    match m {
+        .Input(e) => if s.a.ui.start is .Ready { s.a.input(e) } else { s.start_input(e) }
+        .Tick => s.every_tick(mono)
+        .Packets => if s.a.ui.start is .Ready { s.a.drain(mut s.w) }
+        .Window(info) => {
+            if info.w != s.a.ui.w || info.h != s.a.ui.h || info.scale != s.a.p.scale {
+                if info.scale != s.a.p.scale { s.a.p.ink.forget() }
+                s.a.ui.w = info.w
+                s.a.ui.h = info.h
+                s.a.p.scale = info.scale
+                s.a.stale = true
+            }
+            if info.focused != s.a.core.window_focused { s.a.act(.WindowFocus(info.focused)) }
+        }
+        .Close => {
+            s.a.ui.leave = true
+            return
+        }
+    }
+    s.a.settle(mut s.w)
+}
+
+fn World.every_tick(mut s: World, mono: i64) needs { host.Native, std.sys.Host, ui.WindowHost } {
+    if s.a.ui.start is .Waiting && mono - s.asked_at >= 200 {
+        s.asked_at = mono
+        match s.try_lock() {
+            .Go => s.a.stale = true
+            .Shown => s.a.ui.leave = true
+            .Wait => if mono >= s.until {
+                s.a.ui.start = .Failed
+                s.a.stale = true
+            }
+        }
+    }
+    if s.a.ui.start is .Ready && s.a.demo is .None && mono - s.saved_at >= SAVE_MS {
+        s.saved_at = mono
+        s.w.save(s.a.core)
+    }
+}
+
+/// The window before the start has two buttons at most.
+fn World.start_input(mut s: World, e: ui.InputEvent) needs { host.Native } {
+    match e.kind {
+        .Move => {
+            s.a.ui.pointer = .Some((e.x, e.y))
+            s.a.stale = true
+        }
+        .Down { .. } => {
+            let .Some(i) = s.a.zone_under(e.x, e.y) else { return }
+            s.press_start(s.a.p.scene.zones[i].act.clone())
+        }
+        .Key { key, .. } => if key is .Enter { s.press_start(.Nothing) } else if key is .Escape { s.press_start(.Close) }
+        _ => ()
+    }
+}
+
+/// Try again, or Quit.
+fn World.press_start(mut s: World, act: Act) needs { host.Native } {
+    if act is .Close { s.a.ui.leave = true }
+    if act is .Nothing && s.a.ui.start is .Failed {
+        s.a.ui.start = .Waiting
+        s.until = host.mono_ms() + LOCK_MS
+    }
+    s.a.stale = true
+}
+
+/// The window before the lock is ours.
+fn start_screen(u: Ui, mut p: Painter) needs { ui.WindowHost } {
+    let all = ui.Rect.new(0.0, 0.0, u.w, u.h)
+    p.group(all)
+    p.fill(all, p.pal.bg, 0.0)
+    let w = std.f32.min(400.0, u.w - 40.0)
+    let x = std.f32.round((u.w - w) / 2.0)
+    let y = std.f32.round(u.h / 2.0) - 70.0
+    if u.start is .Waiting {
+        let _ = wrapped(mut p, x, y + 40.0, w, CLOSING_NOTE, BODY, REGULAR, p.pal.text2)
+        return
+    }
+    let top = y + wrapped(mut p, x, y, w, FAILED_TITLE, HEADING, SEMIBOLD, p.pal.text) + S
+    top += wrapped(mut p, x, top, w, FAILED_HELP, BODY, REGULAR, p.pal.text2) + M
+    let _ = text_button(mut p, x, top, "Try again", .Nothing, true)
+    let _ = text_button(mut p, x + p.label_w("Try again", BUTTON, REGULAR) + 28.0 + S, top, "Quit", .Close, true)
+}
+
+// endregion
+
+// region: between two frames
+
+/// Everything that needs the window itself: its clipboard, its images, its pointer.
+fn World.frame(mut s: World, mut win: ui.Window) needs { std.sys.Host, host.Native, ui.WindowHost, emoji.Native } {
+    if s.a.p.ink.attach(win.host_text()) {
+        s.a.stale = true
+        s.again = true
+    }
+    if s.a.p.pics.load(mut win) {
+        s.a.stale = true
+        s.again = true
+    }
+    s.show_frames(mut win)
+    for e in std.mem.replace(mut s.w.window, []) {
+        match e {
+            .Copy(text) => { let _ = win.clipboard_write(text) }
+            .Paste => {
+                s.a.paste(s.w, win.clipboard_read() ?? "")
+                s.again = true
+            }
+            _ => ()
+        }
+    }
+    if s.w.raise {
+        s.w.raise = false
+        win.set_visible(true)
+    }
+    if !s.w.shot.is_empty() {
+        // The next frame goes into the file.
+        let _ = win.screenshot(s.w.shot)
+        s.w.shot = ""
+        s.again = true
+    }
+    let cursor = s.a.cursor()
+    if cursor != s.cursor {
+        s.cursor = cursor
+        let _ = win.set_cursor(cursor)
+    }
+}
+
+/// The form of the pointer over a part.
+fn App.cursor(a: App) -> ui.PointerCursor {
+    if a.press is .Some(p) && p.grab is .Divider(_) { return .ResizeEW }
+    let .Some(at) = a.ui.pointer else { return .Default }
+    let .Some(i) = a.zone_under(at.0, at.1) else { return .Default }
+    let z = a.p.scene.zones[i]
+    if z.act is .Divider(_) { return .ResizeEW }
+    if z.act is .Text(_) || z.role is .Field { return .Text }
+    if z.enabled && z.role is .Button | .Toggle(_) { .Pointer } else { .Default }
+}
+
+/// Puts text into the field with the keys. Copied files and a copied picture go to the tray.
+fn App.paste(mut a: App, w: Wires, text: str) needs { host.Native, std.sys.Fs } {
+    let .Some(f) = a.ui.field else { return }
+    if text.is_empty() {
+        if f is .Compose(_) { w.h.read_clipboard(1) }
+        return
+    }
+    if f is .Compose(_) {
+        let files = copied_files(text)
+        if !files.is_empty() {
+            a.add_files(files)
+            return
+        }
+    }
+    a.put_text(f, text, false)
+}
+
+/// The paths of a text that a file manager copied: only `file://` lines. Else none.
+fn copied_files(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let one = line.trim()
+        if one.is_empty() { continue }
+        let rest = one.strip_prefix("file://") catch { std.NotFound {} => return [] }
+        if !rest.starts_with("/") { return [] }
+        out.push(percent_decoded(rest))
+    }
+    out
+}
+
+fn percent_decoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '%' && i + 2 < text.len() {
+            if hex_of(text.byte(i + 1)) is .Some(x) && hex_of(text.byte(i + 2)) is .Some(y) {
+                out.push_byte(x * 16 + y)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn hex_of(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None }
+}
+
+test "a paste of files gives their paths" {
+    assert copied_files("file:///home/a/One%20two.png\nfile:///b.jpg\n") == ["/home/a/One two.png", "/b.jpg"]
+    assert copied_files("hello file:///x").is_empty()
+    assert copied_files("file:///x%2").len() == 1
+    assert copied_files("file://host/x").is_empty()
+}
+
+/// Gives the new pictures of the players to the graphics card.
+fn World.show_frames(mut s: World, mut win: ui.Window) needs { host.Native, ui.WindowHost } {
+    for id in std.mem.replace(mut s.w.old_images, []) { win.release_image(id) }
+    for i in 0..s.w.reels.len() {
+        if !s.w.reels[i].fresh { continue }
+        s.w.reels[i].fresh = false
+        let player = s.w.reels[i].player
+        if !s.w.h.frame(player, mut s.w.reels[i].frame) { continue }
+        let (fw, fh) = (s.w.reels[i].frame.width, s.w.reels[i].frame.height)
+        if fw == 0 || fh == 0 { continue }
+        let old = s.w.reels[i].image
+        let round = if player == CLIP && !s.a.ui.clip_inline { 0 } else { s.a.p.scene.frame_corner(old, fw) }
+        let new = old
+        if round > 0 {
+            let rgba = s.w.reels[i].frame.rgba.view_of().to_vec()
+            round_corners(mut rgba, fw, fh, round)
+            new = put_image(mut win, old, rgba, fw, fh)
+        } else { new = put_image(mut win, old, s.w.reels[i].frame.rgba.view_of(), fw, fh) }
+        s.w.reels[i].image = new
+        if s.a.ui.show_frame(player, new, fw, fh) { s.a.stale = true }
+        s.again = true
+    }
+}
+
+fn put_image(mut win: ui.Window, old: ui.ImageId, rgba: [u8], w: u32, h: u32) -> ui.ImageId needs { ui.WindowHost } {
+    if old == ui.ImageId.none() { win.upload_image(rgba, w.to_u64(), h.to_u64()) } else { win.replace_image(old, rgba, w.to_u64(), h.to_u64()) }
+}
+
+/// The radius, in pixels of the video, that gives the usual corner on the window.
+fn Scene.frame_corner(s: Scene, image: ui.ImageId, w: u32) -> u32 {
+    if image == ui.ImageId.none() { return 0 }
+    for g in s.groups {
+        for one in g.sprites {
+            if one is .Live { at, image: own } && own == image && at.w > 0.0 { return std.f32.round(R_ROW * w.to_f32() / at.w).to_u32() }
+        }
+    }
+    0
+}
+
+/// The new picture of a player. `true` when the layout must change.
+fn Ui.show_frame(mut u: Ui, player: u64, image: ui.ImageId, w: u32, h: u32) -> bool {
+    if player == CLIP {
+        let same = u.clip_shown && u.clip_image == image && u.clip_w == w && u.clip_h == h
+        u.clip_image = image
+        u.clip_w = w
+        u.clip_h = h
+        u.clip_shown = true
+        return !same
+    }
+    for i in 0..u.gifs.len() {
+        if u.gifs[i].player != player { continue }
+        let same = u.gifs[i].image == image && u.gifs[i].w == w && u.gifs[i].h == h
+        u.gifs[i].image = image
+        u.gifs[i].w = w
+        u.gifs[i].h = h
+        return !same
+    }
+    false
+}
+
+// endregion
+
+/// Closes the accounts after the window went away, then the host. `false` when a second signal ended the wait.
+fn World.finish(mut s: World, signals: std.sys.SignalWatcher) -> bool needs { host.Native, std.sys.Host, ui.WindowHost } {
+    if s.a.ui.start is .Ready {
+        s.w.h.badge(0)
+        s.w.h.mark_closing()
+        if s.a.demo is .None { s.w.save(s.a.core) }
+        s.a.core.dispatch(.Shutdown, s.a.now_ms)
+        s.a.serve(mut s.w)
+        let end = host.mono_ms() + CLOSE_MS
+        while s.w.open_accounts() && host.mono_ms() < end {
+            let _ = s.w.h.wait(100)
+            if asked_to_end(signals) {
+                s.w.h.close()
+                return false
+            }
+            s.w.now = host.wall_ms()
+            s.a.now_ms = s.w.now
+            s.a.drain(mut s.w)
+        }
+        if s.a.demo is .None { s.w.save(s.a.core) }
+    }
+    s.w.h.close()
+    true
+}
+
+fn Wires.open_accounts(w: Wires) -> bool { !w.telegram.is_empty() || !w.discord.is_empty() || !w.slack.is_empty() || !w.helpers.is_empty() }

@@ -1,0 +1,131 @@
+/// The C side of the package. Nothing outside the package calls these: a program only provides `Native`.
+namespace host
+
+/// What `thinwire_host_next` tells about the event it took. `split` is where the second part of the data starts.
+@repr(C) @derive(Copy)
+priv struct Head {
+    kind: u32 = 0
+    account: u32 = 0
+    id: u64 = 0
+    a: i64 = 0
+    b: i64 = 0
+    len: u64 = 0
+    split: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct RawProgress {
+    position_ms: i64 = 0
+    duration_ms: i64 = 0
+    state: i32 = 0
+    reason: i32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct RawFrame {
+    serial: u64 = 0
+    len: u64 = 0
+    width: u32 = 0
+    height: u32 = 0
+}
+
+/// The C code of this package. `provide { host.Native }` in `main` or in a test.
+pub extern service Native {
+    /// `texts` is the data, cache, and config folder, the folder of the helpers, and "memory" for a
+    /// keychain in memory, each with a NUL after it.
+    priv fn open(texts: [u8], capacity: u64, mut error: i32) -> u64 = "thinwire_host_open"
+    priv fn close(h: u64) = "thinwire_host_close"
+    priv fn fd(h: u64) -> i32 = "thinwire_host_fd"
+    priv fn wait(h: u64, limit_ms: u32) -> i32 = "thinwire_host_wait"
+    priv fn next(h: u64, mut head: Head) -> i32 = "thinwire_host_next"
+    priv fn take(h: u64, mut out: [u8]) = "thinwire_host_take"
+    priv fn run(h: u64, op: u32, account: u32, id: u64, n: u64, a: [u8], b: [u8]) -> i32 = "thinwire_host_run"
+    /// The length of the path, which goes to `out` when it fits.
+    priv fn folder(h: u64, account: u32, which: u32, mut out: [u8]) -> u64 = "thinwire_host_folder"
+    priv fn clock(which: u32) -> i64 = "thinwire_host_clock"
+    priv fn lock(h: u64) -> i32 = "thinwire_host_lock"
+    priv fn serve(h: u64, which: u32) -> i32 = "thinwire_host_serve"
+    /// Asks another process. The answer waits in C until `answer` copies it.
+    priv fn ask(path: [u8], line: [u8], limit_ms: u32, mut token: u64, mut len: u64) -> i32 = "thinwire_host_ask"
+    priv fn answer(token: u64, mut out: [u8]) = "thinwire_host_answer"
+    priv fn progress(h: u64, player: u64, mut out: RawProgress) -> i32 = "thinwire_host_progress"
+    priv fn frame(h: u64, player: u64, after: u64, mut out: RawFrame) -> i32 = "thinwire_host_frame"
+    priv fn pixels(h: u64, player: u64, mut out: [u8]) -> i32 = "thinwire_host_pixels"
+}
+
+// Keep these numbers equal to `enum Op` and `enum Kind` in c/th.h.
+priv const OP_START: u32 = 1
+priv const OP_STOP: u32 = 2
+priv const OP_TD_OPEN: u32 = 3
+priv const OP_TD_SEND: u32 = 4
+priv const OP_HTTP: u32 = 5
+priv const OP_WS_OPEN: u32 = 6
+priv const OP_WS_SEND: u32 = 7
+priv const OP_WS_CLOSE: u32 = 8
+priv const OP_HELPER_START: u32 = 9
+priv const OP_HELPER_LINE: u32 = 10
+priv const OP_HELPER_CLOSE: u32 = 11
+priv const OP_HELPER_KILL: u32 = 12
+priv const OP_TIMER: u32 = 13
+priv const OP_SECRET_GET: u32 = 14
+priv const OP_SECRET_SET: u32 = 15
+priv const OP_SECRET_DELETE: u32 = 16
+priv const OP_LOOPBACK_OPEN: u32 = 17
+priv const OP_LOOPBACK_CLOSE: u32 = 18
+priv const OP_OPEN_URL: u32 = 19
+priv const OP_DELETE: u32 = 20
+priv const OP_RENAME: u32 = 21
+priv const OP_COPY: u32 = 22
+priv const OP_OPEN_FILE: u32 = 23
+priv const OP_CLIPBOARD: u32 = 24
+priv const OP_REPLY: u32 = 25
+priv const OP_CLOSING: u32 = 26
+priv const OP_WATCH: u32 = 27
+priv const OP_NOTIFY: u32 = 28
+priv const OP_NOTIFY_UPDATE: u32 = 29
+priv const OP_DISMISS: u32 = 30
+priv const OP_BADGE: u32 = 31
+priv const OP_PICK: u32 = 32
+priv const OP_PICK_SAVE: u32 = 33
+priv const OP_PLAY: u32 = 34
+priv const OP_PAUSE: u32 = 35
+priv const OP_RESUME: u32 = 36
+priv const OP_SEEK: u32 = 37
+priv const OP_RATE: u32 = 38
+priv const OP_VOLUME: u32 = 39
+priv const OP_STOP_PLAYER: u32 = 40
+priv const OP_SECRET_MAKE: u32 = 41
+priv const OP_TAKE_FILE: u32 = 42
+
+priv const EV_START: u32 = 1
+priv const EV_TD: u32 = 2
+priv const EV_HTTP: u32 = 3
+priv const EV_HTTP_FAILED: u32 = 4
+priv const EV_WS_OPENED: u32 = 5
+priv const EV_WS_TEXT: u32 = 6
+priv const EV_WS_CLOSED: u32 = 7
+priv const EV_HELPER_STARTED: u32 = 8
+priv const EV_HELPER_MISSING: u32 = 9
+priv const EV_HELPER_LINE: u32 = 10
+priv const EV_HELPER_EXITED: u32 = 11
+priv const EV_TIMER: u32 = 12
+priv const EV_SECRET: u32 = 13
+priv const EV_SECRET_STORED: u32 = 14
+priv const EV_LOOPBACK: u32 = 15
+priv const EV_LOOPBACK_FAILED: u32 = 16
+priv const EV_RENAMED: u32 = 17
+priv const EV_SHOW: u32 = 18
+priv const EV_CONTROL: u32 = 19
+priv const EV_CLICKED: u32 = 20
+priv const EV_COLOR_SCHEME: u32 = 21
+priv const EV_REDUCE_MOTION: u32 = 22
+priv const EV_NETWORK: u32 = 23
+priv const EV_PICKED: u32 = 24
+priv const EV_CLIPBOARD: u32 = 25
+priv const EV_COPIED: u32 = 26
+priv const EV_PLAYER: u32 = 27
+priv const EV_FRAME: u32 = 28
+priv const EV_FILE_TAKEN: u32 = 29
+
+/// The account number of things that belong to the app and to no account.
+priv const NO_ACCOUNT: u32 = 0xFFFF

@@ -1,0 +1,237 @@
+/// The pictures of the window. The graphics card keeps 256 images at most, so a picture that did
+/// not show for the longest time gives its place to a new one. Every picture is made for the size
+/// that it shows in: the card has no small copies of a large image.
+namespace desk
+
+/// Where the pixels of a picture come from.
+@derive(Eq)
+pub enum Source {
+    File(str)
+    Bytes(Vec<u8>)
+    Emoji(str)
+}
+
+@derive(Copy, Eq)
+enum PicState { Wanted, Ready, Failed }
+
+pub struct Pic {
+    key: u64
+    source: Source
+    /// The size in pixels. A picture with another shape loses its longer sides.
+    w: u32
+    h: u32
+    /// The radius of its corners in pixels.
+    round: u32
+    state: PicState = .Wanted
+    id: ui.ImageId = ui.ImageId.none()
+    used: u64
+}
+
+pub struct Pics {
+    all: Vec<Pic> = []
+    /// The number of the frame.
+    frame: u64 = 0
+    /// Something waits to load.
+    waiting: bool = false
+}
+
+const MOST_PICS: u64 = 240
+/// The largest file and the most pixels that the app decodes.
+const MOST_BYTES: u64 = 32 * 1024 * 1024
+const MOST_PIXELS: u64 = 40_000_000
+/// How many pictures load between two frames.
+const LOADS: u32 = 6
+
+/// The place of a picture. `made` gives the source, and runs only for a new picture.
+fn Pics.place(mut s: Pics, key: u64, w: u32, h: u32, round: u32, made: () -> Source) -> u64 {
+    for i in 0..s.all.len() {
+        if s.all[i].key == key && s.all[i].w == w && s.all[i].h == h && s.all[i].round == round {
+            s.all[i].used = s.frame
+            // A picture that left the view before it loaded is wanted again.
+            if s.all[i].state is .Wanted { s.waiting = true }
+            return i
+        }
+    }
+    s.waiting = true
+    let pic = Pic { key, source: made(), w, h, round, used: s.frame }
+    if s.all.len() < MOST_PICS {
+        s.all.push(move pic)
+        return s.all.len() - 1
+    }
+    let oldest: u64 = 0
+    for i in 0..s.all.len() { if s.all[i].used < s.all[oldest].used { oldest = i } }
+    // The new picture draws into the image of the old one.
+    pic.id = s.all[oldest].id
+    s.all[oldest] = move pic
+    oldest
+}
+
+fn Pics.ready(s: Pics, i: u64) -> bool { i < s.all.len() && s.all[i].state is .Ready }
+
+fn Pics.failed(s: Pics, i: u64) -> bool { i < s.all.len() && s.all[i].state is .Failed }
+
+/// Loads some waiting pictures into the window. `true` when the window must draw again.
+fn Pics.load(mut s: Pics, mut win: ui.Window) -> bool needs { std.sys.Fs, ui.WindowHost, emoji.Native } {
+    if !s.waiting { return false }
+    let left = LOADS
+    s.waiting = false
+    for i in 0..s.all.len() {
+        if !(s.all[i].state is .Wanted) || s.all[i].used + 1 < s.frame { continue }
+        if left == 0 {
+            s.waiting = true
+            break
+        }
+        left -= 1
+        let (w, h) = (s.all[i].w, s.all[i].h)
+        let round = s.all[i].round
+        match pixels(s.all[i].source, w, h) {
+            .Some(whole) => {
+                let rgba = move whole
+                if round > 0 { round_corners(mut rgba, w, h, round) }
+                let old = s.all[i].id
+                s.all[i].id = if old == ui.ImageId.none() { win.upload_image(rgba, w.to_u64(), h.to_u64()) }
+                    else { win.replace_image(old, rgba, w.to_u64(), h.to_u64()) }
+                s.all[i].state = if s.all[i].id == ui.ImageId.none() { .Failed } else { .Ready }
+            }
+            .None => { s.all[i].state = .Failed }
+        }
+        // The pixels are on the card now.
+        s.all[i].source = .Emoji("")
+    }
+    true
+}
+
+fn pixels(source: Source, w: u32, h: u32) -> Option<Vec<u8>> needs { std.sys.Fs, emoji.Native } {
+    match source {
+        .Emoji(text) => emoji.draw(text, w)
+        .Bytes(bytes) => decoded(bytes, w, h)
+        .File(path) => {
+            let bytes = std.sys.Fs.read_regular_bounded(path, MOST_BYTES) catch { std.sys.IoError { .. } => return .None }
+            decoded(bytes, w, h)
+        }
+    }
+}
+
+fn decoded(bytes: [u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    let .Ok(whole) = try image.decode(bytes, image.Caps { max_pixels: MOST_PIXELS }) else { return .None }
+    .Some(cover(whole.pixels, whole.w.to_u64(), whole.h.to_u64(), w.to_u64(), h.to_u64()))
+}
+
+/// The size of a picture file with its colors, or none.
+fn picture_size(bytes: [u8]) -> Option<(u32, u32)> {
+    let .Ok(whole) = try image.decode(bytes, image.Caps { max_pixels: MOST_PIXELS }) else { return .None }
+    .Some((whole.w, whole.h))
+}
+
+/// Makes the picture `w` by `h`: it fills the box, and the parts outside go. Each new pixel is the
+/// mean of the old pixels below it.
+fn cover(src: [u8], sw: u64, sh: u64, w: u64, h: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(w * h * 4)
+    if sw == 0 || sh == 0 || w == 0 || h == 0 || src.len() < sw * sh * 4 { return out }
+    // The part of the source that shows, in 1/65536 pixels.
+    let one: u64 = 65536
+    let step = if sw * h < sh * w { sw * one / w } else { sh * one / h }
+    let left = (sw * one - std.num.min(step * w, sw * one)) / 2
+    let top = (sh * one - std.num.min(step * h, sh * one)) / 2
+    if step < one / 2 {
+        smooth(src, sw, sh, left, top, step, mut out, w, h)
+        return out
+    }
+    for y in 0..h {
+        let (y0, y1) = span(top + y * step, step, sh)
+        for x in 0..w {
+            let (x0, x1) = span(left + x * step, step, sw)
+            let (r, g, b, a, n): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+            for sy in y0..y1 {
+                let at = (sy * sw + x0) * 4
+                for _ in x0..x1 {
+                    let alpha = src[at + 3].to_u64()
+                    r += src[at].to_u64() * alpha
+                    g += src[at + 1].to_u64() * alpha
+                    b += src[at + 2].to_u64() * alpha
+                    a += alpha
+                    n += 1
+                    at += 4
+                }
+            }
+            if a == 0 { continue }
+            let to = (y * w + x) * 4
+            out[to] = ((r + a / 2) / a).to_u8()
+            out[to + 1] = ((g + a / 2) / a).to_u8()
+            out[to + 2] = ((b + a / 2) / a).to_u8()
+            out[to + 3] = ((a + n / 2) / n).to_u8()
+        }
+    }
+    out
+}
+
+/// `cover` for a very small picture: the colors between the old pixels are mixed, so it looks blurred.
+fn smooth(src: [u8], sw: u64, sh: u64, left: u64, top: u64, step: u64, mut out: Vec<u8>, w: u64, h: u64) {
+    let one: u64 = 65536
+    for y in 0..h {
+        let (y0, y1, fy) = between(top + y * step + step / 2, sh)
+        for x in 0..w {
+            let (x0, x1, fx) = between(left + x * step + step / 2, sw)
+            let to = (y * w + x) * 4
+            for i in 0u64..4 {
+                let above = src[(y0 * sw + x0) * 4 + i].to_u64() * (one - fx) + src[(y0 * sw + x1) * 4 + i].to_u64() * fx
+                let below = src[(y1 * sw + x0) * 4 + i].to_u64() * (one - fx) + src[(y1 * sw + x1) * 4 + i].to_u64() * fx
+                out[to + i] = ((above / 256 * (one - fy) + below / 256 * fy) / (one * 256)).to_u8()
+            }
+        }
+    }
+}
+
+/// The two old pixels beside a place, and how near the second one is.
+fn between(at: u64, most: u64) -> (u64, u64, u64) {
+    let from = if at > 32768 { at - 32768 } else { 0 }
+    let a = std.num.min(from / 65536, most - 1)
+    (a, std.num.min(a + 1, most - 1), from % 65536)
+}
+
+/// Cuts round corners out of a picture, with a smooth edge.
+fn round_corners(mut rgba: Vec<u8>, w: u32, h: u32, radius: u32) {
+    let r = std.f32.min(radius.to_f32(), std.num.min(w, h).to_f32() / 2.0)
+    let side = std.num.min(std.f32.ceil(r).to_u32(), std.num.min(w, h))
+    for y in 0..side {
+        for x in 0..side {
+            let (dx, dy) = (r - x.to_f32() - 0.5, r - y.to_f32() - 0.5)
+            if dx <= 0.0 || dy <= 0.0 { continue }
+            let part = std.f32.clamp(r - std.f32.sqrt(dx * dx + dy * dy) + 0.5, 0.0, 1.0)
+            if part >= 1.0 { continue }
+            for (px, py) in [(x, y), (w - 1 - x, y), (x, h - 1 - y), (w - 1 - x, h - 1 - y)] {
+                let at = (py.to_u64() * w.to_u64() + px.to_u64()) * 4 + 3
+                rgba[at] = (rgba[at].to_f32() * part).to_u8()
+            }
+        }
+    }
+}
+
+/// The whole source pixels below one new pixel: one at least.
+fn span(from: u64, step: u64, most: u64) -> (u64, u64) {
+    let a = std.num.min((from + 32768) / 65536, most - 1)
+    let b = std.num.min((from + step + 32768) / 65536, most)
+    (a, if b > a { b } else { a + 1 })
+}
+
+test "a picture fills its box and keeps its colors" {
+    // Two pixels: red and blue.
+    let src: [u8; 8] = [255, 0, 0, 255, 0, 0, 255, 255]
+    let same = cover(src, 2, 1, 2, 1)
+    assert same.view_of() == src
+    let wide = cover(src, 2, 1, 4, 2)
+    assert wide.len() == 32
+    assert wide[0] == 255 && wide[12] == 0 && wide[14] == 255
+    // A square of a wide picture is its middle.
+    let small = cover(src, 2, 1, 1, 1)
+    assert small[3] == 255
+}
+
+test "the oldest picture gives its place" {
+    let s = Pics {}
+    for i in 0..MOST_PICS { let _ = s.place(i, 1, 1, 0) { .Emoji("x") } }
+    s.frame = 1
+    let _ = s.place(0, 1, 1, 0) { .Emoji("x") }
+    assert s.place(999, 1, 1, 0) { .Emoji("x") } == 1
+    assert s.all.len() == MOST_PICS
+}

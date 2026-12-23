@@ -1,0 +1,582 @@
+/// Tests of the life of a helper: the scenarios of the Rust tests of `HelperAdapter`.
+namespace helper
+
+fn begin() -> tw.Command { .BeginLink { generation: 1, phone: PHONE } }
+
+test "the helper starts only after the gate" {
+    let r = rig(.WhatsApp)
+    r.wake(.Start { data_dir: "/x", cache_dir: "/y" })
+    assert r.events() == [tw.Event.Status { status: .NotSetUp, detail: about(.WhatsApp) }]
+    r.ask(.Connect)
+    r.ask(.LoadChats)
+    assert r.starts == 0
+    r.events()
+    r.ask(.AcceptGate)
+    assert r.starts == 1
+    assert r.events() == [tw.Event.Helper { state: .Busy }]
+    assert r.commands().is_empty()
+    r.hello()
+    assert r.events() == [tw.Event.Helper { state: .Running }]
+    assert r.commands() == [WireCommand.AcceptGate]
+}
+
+test "with no helper, every command ends" {
+    let r = rig(.Signal)
+    let away = "Signal is not connected. Link a device first."
+    let cases: Vec<(tw.Command, Vec<tw.Event>)> = [
+        (.Connect, [.Status { status: .NotSetUp, detail: "Signal has no linked device." }]),
+        (.LoadChats, [.Failed { conversation: .None, detail: away.clone() }, .ChatListLoaded]),
+        (.OpenChat { conversation: "c" }, [
+            .Failed { conversation: .Some("c"), detail: away.clone() }, .HistoryLoaded { conversation: "c", cursor: .None },
+        ]),
+        (.LoadOlder { conversation: "c", topic: .None, before: "m", cursor: .Some(4) }, [
+            .OlderLoaded { conversation: "c", topic: .None, before: "m", more: false, note: .None, cursor: .None },
+        ]),
+        (.SendText { conversation: "c", topic: .None, body: "b", request: 5, reply_to: .None }, [.SendRejected { conversation: "c", request: 5 }]),
+        (.SendMedia { conversation: "c", topic: .None, files: [], caption: "b", request: 6 }, [.SendRejected { conversation: "c", request: 6 }]),
+        (.Resend { conversation: "c", message: "m", request: 7 }, [.SendRejected { conversation: "c", request: 7 }]),
+        (.Delete { conversation: "c", message: "m", for_everyone: true }, [.Failed { conversation: .Some("c"), detail: away.clone() }]),
+        (.React { conversation: "c", message: "m", emoji: "x", add: true }, [.Failed { conversation: .Some("c"), detail: away.clone() }]),
+        (.Forward { from: "c", messages: ["m"], to: "d", topic: .Chat }, [.Failed { conversation: .Some("c"), detail: away.clone() }]),
+        (.View { conversation: .Some("c"), topic: .None }, []),
+        (.MarkRead { conversation: "c" }, []),
+        (.SetAutoDownload { on: true }, []),
+        (.DownloadVoice { file: 9 }, [.VoiceFailed { file: 9, stop: .Unplayable }]),
+        (.DownloadVideo { file: 9 }, [.VideoFailed { file: 9 }]),
+        (.DownloadDocument { file: 9 }, [.FileFailed { file: 9 }]),
+        (.RetryStoreKey, [.StoreAccess { fault: .KeychainDenied }]),
+        (.CancelLink, [.Link { state: .Unlinked }, .Status { status: .NotSetUp, detail: "Signal has no linked device." }]),
+        (.Disconnect, [.Link { state: .Unlinked }, .Status { status: .NotSetUp, detail: "Signal has no linked device." }]),
+        (.Unlink, [.Failed {
+            conversation: .None
+            detail: "The Signal helper does not run, so thinwire did not unlink the account. Start the helper again, then unlink."
+        }]),
+    ]
+    for case in cases {
+        r.ask(case.0.clone())
+        assert r.events() == case.1
+    }
+    assert r.starts == 0 && r.a.sends.is_empty()
+}
+
+test "a command that no helper takes ends, and does not cross" {
+    let r = linked_rig()
+    let topic: Option<tw.Topic> = .Some(.Forum(1))
+    let cases: Vec<(tw.Command, Vec<tw.Event>)> = [
+        (.Search { conversation: .None, query: "q", request: 1 }, []),
+        (.SetTyping { conversation: "c", topic: .None, typing: true }, []),
+        (.LoadMembers { conversation: "c" }, []),
+        (.PressButton { conversation: "c", message: "m", data: "d" }, []),
+        (.OpenTopic { conversation: "c", topic: .Forum(1) }, []),
+        (.View { conversation: .Some("c"), topic }, []),
+        (.SubmitPhone { phone: PHONE }, []),
+        (.Authorize, []),
+        (.SendText { conversation: "c", topic, body: "b", request: 5, reply_to: .None }, [.SendRejected { conversation: "c", request: 5 }]),
+        (.SendMedia { conversation: "c", topic, files: [], caption: "b", request: 6 }, [.SendRejected { conversation: "c", request: 6 }]),
+        (.LoadOlder { conversation: "c", topic, before: "m", cursor: .None }, [
+            .OlderLoaded { conversation: "c", topic, before: "m", more: false, note: .None, cursor: .None },
+        ]),
+        (.Edit { conversation: "c", message: "m", body: "b" }, [.Failed { conversation: .Some("c"), detail: "WhatsApp cannot do this in thinwire yet." }]),
+        (.Forward { from: "c", messages: ["m"], to: "d", topic: .New("n") }, [
+            .Failed { conversation: .Some("c"), detail: "WhatsApp cannot do this in thinwire yet." },
+        ]),
+        (.DownloadPhoto { file: 3, secret: false }, [.PhotoFailed { file: 3 }]),
+        (.DownloadVoice { file: 2147483648 }, [.VoiceFailed { file: 2147483648, stop: .Unplayable }]),
+        (.DownloadVideo { file: -2147483649 }, [.VideoFailed { file: -2147483649 }]),
+        (.DownloadDocument { file: std.i64.MAX }, [.FileFailed { file: std.i64.MAX }]),
+    ]
+    for case in cases {
+        r.ask(case.0.clone())
+        assert r.events() == case.1
+        assert r.commands().is_empty()
+    }
+}
+
+test "the phone crosses one time, and a restart sends the pairing with no phone" {
+    let r = rig(.WhatsApp)
+    r.ask(.AcceptGate)
+    r.hello()
+    r.ask(begin())
+    assert r.commands() == [WireCommand.AcceptGate, .BeginLink { generation: 1, phone: .Some(PHONE) }]
+    r.exit()
+    r.tick()
+    r.hello()
+    assert r.commands() == [WireCommand.AcceptGate, .BeginLink { generation: 1, phone: .None }]
+}
+
+test "Signal never gets a phone, and an empty phone asks for a QR code" {
+    let r = rig(.Signal)
+    r.ask(.AcceptGate)
+    r.hello()
+    r.ask(begin())
+    assert r.commands() == [WireCommand.AcceptGate, .BeginLink { generation: 1, phone: .None }]
+    let w = rig(.WhatsApp)
+    w.ask(.BeginLink { generation: 2, phone: " " })
+    w.hello()
+    assert w.commands() == [WireCommand.BeginLink { generation: 2, phone: .None }]
+}
+
+test "a pairing that the helper never got keeps its phone" {
+    let r = rig(.WhatsApp)
+    r.ask(.AcceptGate)
+    r.ask(begin())
+    r.exit()
+    assert r.commands().is_empty()
+    r.tick()
+    r.hello()
+    assert r.commands() == [WireCommand.AcceptGate, .BeginLink { generation: 1, phone: .Some(PHONE) }]
+}
+
+test "a cancel before hello keeps the pairing off the pipe" {
+    let r = rig(.WhatsApp)
+    r.ask(.AcceptGate)
+    r.ask(begin())
+    r.ask(.CancelLink)
+    r.hello()
+    assert r.commands() == [WireCommand.AcceptGate, .CancelLink]
+}
+
+test "a cancel before hello wins over the pairing that waited" {
+    let r = rig(.WhatsApp)
+    r.ask(begin())
+    r.ask(.CancelLink)
+    r.exit()
+    let events = r.events()
+    assert events.contains(tw.Event.Link { state: .Unlinked }) && events.contains(tw.Event.Helper { state: .Idle })
+    assert r.a.restart_at is .None && r.a.wake_link is .None
+    assert r.starts == 1
+}
+
+test "a pairing after a cancel before hello stays for the next helper" {
+    let r = rig(.WhatsApp)
+    r.ask(begin())
+    r.ask(.CancelLink)
+    r.ask(.BeginLink { generation: 2, phone: PHONE })
+    r.exit()
+    r.tick()
+    r.hello()
+    assert r.commands() == [WireCommand.BeginLink { generation: 2, phone: .Some(PHONE) }]
+}
+
+test "a pairing that is too long ends with an error" {
+    let r = rig(.WhatsApp)
+    r.ask(.AcceptGate)
+    r.hello()
+    r.commands()
+    r.events()
+    r.ask(.BeginLink { generation: 1, phone: "5".repeat(MAX_LINE_BYTES) })
+    assert r.commands().is_empty()
+    assert r.events() == [
+        tw.Event.Link { state: .Unlinked },
+        .Status { status: .Error, detail: "WhatsApp pairing did not start: the phone number is too long." },
+    ]
+    r.ask(text_command("x".repeat(MAX_LINE_BYTES), 4))
+    assert r.events() == [tw.Event.SendRejected { conversation: CHAT, request: 4 }]
+    r.exit()
+    r.tick()
+    r.hello()
+    assert r.commands() == [WireCommand.AcceptGate]
+}
+
+test "a pairing wakes the helper and replaces the old one" {
+    let r = linked_rig()
+    r.event(.Link { state: .Unlinked })
+    r.ask(.Disconnect)
+    r.exit()
+    r.events()
+    r.ask(.BeginLink { generation: 7, phone: PHONE })
+    r.hello()
+    assert r.commands() == [WireCommand.Disconnect, .BeginLink { generation: 7, phone: .Some(PHONE) }]
+}
+
+test "a linked account links again after a crash" {
+    let r = linked_rig()
+    r.exit()
+    assert r.events() == [
+        tw.Event.Link { state: .Linking }, .Helper { state: .Restarting },
+        .Notice { text: "The WhatsApp helper stopped. thinwire starts it again." },
+    ]
+    r.tick()
+    assert r.now == 1000 && r.starts == 2
+    r.hello()
+    r.linked()
+    assert r.events() == [tw.Event.Helper { state: .Busy }, .Helper { state: .Running }, .Link { state: .Linked }]
+}
+
+test "a saved session that opened with the gate alone links again" {
+    let r = rig(.Signal)
+    r.ask(.AcceptGate)
+    r.hello()
+    r.linked()
+    r.events()
+    r.exit()
+    assert r.events().contains(tw.Event.Link { state: .Linking })
+    r.tick()
+    r.hello()
+    assert r.commands() == [WireCommand.AcceptGate, .AcceptGate]
+}
+
+test "a restart sends the open chat and the download choice again" {
+    let r = rig(.WhatsApp)
+    r.ask(.SetAutoDownload { on: true })
+    r.ask(.AcceptGate)
+    r.hello()
+    r.ask(begin())
+    r.ask(.View { conversation: .Some(CHAT), topic: .None })
+    r.commands()
+    r.exit()
+    r.tick()
+    r.hello()
+    assert r.commands() == [
+        WireCommand.AcceptGate, .SetAutoDownload { on: true }, .BeginLink { generation: 1, phone: .None }, .View { conversation: .Some(CHAT) },
+    ]
+    r.ask(.View { conversation: .None, topic: .None })
+    r.ask(.Unlink)
+    r.commands()
+    assert r.a.replay == Replay { auto_download: .Some(true) }
+}
+
+test "the wait doubles, and after 5 failures the helper stays stopped until Restart" {
+    let r = linked_rig()
+    for wait in [1000i64, 2000, 4000, 8000] {
+        r.exit()
+        let before = r.now
+        r.tick()
+        assert r.now - before == wait
+    }
+    r.events()
+    assert r.starts == 5
+    r.exit()
+    assert r.events() == [
+        tw.Event.Link { state: .Unlinked }, .Helper { state: .Stopped(.Crashed) },
+        .Status { status: .Error, detail: "The WhatsApp helper stopped. Click Restart on the WhatsApp account." },
+    ]
+    assert r.a.next_deadline() is .None
+    r.ask(.Connect)
+    assert r.events() == [tw.Event.Status { status: .Error, detail: "The WhatsApp helper stopped. Click Restart on the WhatsApp account." }]
+    r.ask(.RestartHelper)
+    assert r.starts == 6
+    r.hello()
+    assert r.commands() == [WireCommand.AcceptGate, .BeginLink { generation: 1, phone: .None }]
+    // The count starts again.
+    r.exit()
+    let before = r.now
+    r.tick()
+    assert r.now - before == 1000
+}
+
+test "a run of a minute starts the count of failures again" {
+    let r = linked_rig()
+    for _ in 0..3 {
+        r.exit()
+        r.tick()
+    }
+    r.hello()
+    r.now += STABLE_RUN_MS
+    r.exit()
+    let before = r.now
+    r.tick()
+    assert r.now - before == 1000
+}
+
+test "Restart does not send a pairing that did not link" {
+    let r = rig(.WhatsApp)
+    r.ask(.AcceptGate)
+    r.hello()
+    r.ask(begin())
+    r.line(.Hello { version: 1, helper: "", kinds: [] })
+    for _ in 0..4 {
+        if r.alive == 1 { r.exit() }
+        r.tick()
+        r.exit()
+    }
+    assert r.a.reported == .Some(.Stopped(.Crashed))
+    r.commands()
+    r.ask(.RestartHelper)
+    r.hello()
+    assert r.commands() == [WireCommand.AcceptGate]
+}
+
+test "a pairing that the helper ended is not sent again" {
+    for event in [WireEvent.Link { state: .Unlinked }, .SessionEnded] {
+        let r = linked_rig()
+        r.event(event.clone())
+        r.exit()
+        r.tick()
+        r.hello()
+        assert r.commands() == [WireCommand.AcceptGate]
+    }
+}
+
+test "open sends end when the helper dies" {
+    let r = linked_rig()
+    for i in 1..=3u64 { r.ask(text_command("b", i)) }
+    r.event(.SendAccepted { conversation: CHAT, request: 1 })
+    r.event(.SendRejected { conversation: CHAT, request: 2 })
+    r.ask(.Resend { conversation: CHAT, message: "m", request: 4 })
+    r.events()
+    r.exit()
+    let events = r.events()
+    assert events[0..2] == [tw.Event.SendRejected { conversation: CHAT, request: 3 }, .SendRejected { conversation: CHAT, request: 4 }]
+    assert events.count { e => e is .SendRejected { .. } } == 2
+}
+
+test "a bad line ends the process, and the new one waits for the end of the old one" {
+    for line in ["", "not json", "{\"type\":\"ack\",\"id\":1,\"x\":1}", "x".repeat(MAX_LINE_BYTES + 1)] {
+        let r = linked_rig()
+        r.wake(.HelperLine { line: line.clone() })
+        assert r.kills == 1 && r.alive == 1
+        assert r.events().contains(tw.Event.Helper { state: .Restarting })
+        r.tick()
+        assert r.starts == 1
+        // A line of the old process changes nothing.
+        r.event(.Link { state: .Linked })
+        assert r.events().is_empty()
+        r.exit()
+        assert r.starts == 2
+    }
+}
+
+test "a line out of place ends the process" {
+    let early = rig(.WhatsApp)
+    early.ask(.AcceptGate)
+    early.linked()
+    assert early.kills == 1
+    let other = linked_rig()
+    other.line(.Event { kind: .Signal, event: .ChatListLoaded })
+    assert other.kills == 1
+    let twice = linked_rig()
+    twice.hello()
+    assert twice.kills == 1
+}
+
+test "a cancel ends a start that waits for the old process" {
+    let r = linked_rig()
+    r.wake(.HelperLine { line: "" })
+    r.tick()
+    assert r.a.start_waits
+    r.events()
+    r.ask(.CancelLink)
+    assert r.events() == [
+        tw.Event.Helper { state: .Idle }, .Link { state: .Unlinked }, .Status { status: .NotSetUp, detail: "WhatsApp has no linked device." },
+    ]
+    r.exit()
+    assert r.starts == 1 && r.a.next_deadline() is .None
+}
+
+test "a process that never ends stops the restart" {
+    let r = linked_rig()
+    r.wake(.HelperLine { line: "" })
+    r.tick()
+    let before = r.now
+    r.tick()
+    assert r.now - before == KILL_WAIT_MS
+    assert r.a.reported == .Some(.Stopped(.StillRunning)) && r.starts == 1
+    r.ask(.RestartHelper)
+    r.exit()
+    assert r.starts == 2
+}
+
+test "no hello in time is a failure" {
+    let r = rig(.WhatsApp)
+    r.ask(.AcceptGate)
+    r.tick()
+    assert r.now == HELLO_WAIT_MS && r.kills == 1
+    assert r.a.reported == .Some(.Restarting)
+}
+
+test "an unlink reaches the helper and ends the link" {
+    let r = linked_rig()
+    r.ask(.Unlink)
+    assert r.commands() == [WireCommand.Unlink]
+    r.event(.Link { state: .Unlinked })
+    assert r.events() == [tw.Event.Link { state: .Unlinked }]
+    r.exit()
+    assert r.events() == [tw.Event.Helper { state: .Idle }]
+    assert r.a.next_deadline() is .None
+}
+
+test "an unlink with no helper changes nothing" {
+    let r = linked_rig()
+    r.exit()
+    r.events()
+    let before = r.a.clone()
+    r.ask(.Unlink)
+    assert r.events().len() == 1 && r.a == before
+    r.tick()
+    r.ask(.Unlink)
+    r.exit()
+    // The unlink did not cross, so the account stays and links again.
+    let events = r.events()
+    assert events.any { e => e is .Failed { .. } } && !events.contains(tw.Event.Link { state: .Unlinked })
+    r.tick()
+    r.hello()
+    assert r.commands() == [WireCommand.AcceptGate, .BeginLink { generation: 1, phone: .None }]
+}
+
+test "a cancel that the helper did not confirm still unlinks the account" {
+    let r = linked_rig()
+    r.ask(.CancelLink)
+    r.events()
+    r.exit()
+    assert r.events() == [tw.Event.Link { state: .Unlinked }, .Helper { state: .Idle }]
+    assert r.a.next_deadline() is .None
+}
+
+test "a missing helper is reported" {
+    let r = rig(.WhatsApp)
+    r.ask(text_command("b", 1))
+    r.events()
+    r.ask(begin())
+    r.ask(text_command("b", 2))
+    r.wake(.HelperMissing)
+    let status = tw.Event.Status { status: .Error, detail: "WhatsApp helper missing. Reinstall thinwire." }
+    assert r.events() == [
+        tw.Event.Helper { state: .Busy }, .SendRejected { conversation: CHAT, request: 2 }, .Helper { state: .Missing }, status.clone(),
+    ]
+    assert r.kills == 0 && r.a.next_deadline() is .None && r.a.wake_link is .None && r.a.replay.pairing is .None
+    r.ask(.Connect)
+    assert r.events() == [status.clone()]
+    r.ask(.AcceptGate)
+    assert r.starts == 2
+    // The host can also look for the program at the start of the app.
+    let early = rig(.Signal)
+    early.wake(.HelperMissing)
+    assert early.events() == [tw.Event.Helper { state: .Missing }]
+}
+
+test "a helper that cannot run stops with its reason" {
+    let cases: Vec<(HelperLine, tw.HelperFault)> = [
+        (.Hello { version: 16, helper: "0", kinds: [.WhatsApp] }, .VersionMismatch),
+        (.Hello { version: PROTOCOL_VERSION, helper: "0", kinds: [.Signal] }, .VersionMismatch),
+        (.Refused { reason: .SessionInUse }, .SessionInUse),
+        (.Refused { reason: .NoDataDir }, .StartFailed),
+        (.Refused { reason: .NoClient }, .NoClient),
+    ]
+    for case in cases {
+        let r = rig(.WhatsApp)
+        r.ask(.AcceptGate)
+        r.ask(.LoadChats)
+        r.line(case.0)
+        assert r.kills == 1 && r.a.reported == .Some(.Stopped(case.1))
+        // The load that waited ends too.
+        assert r.events().contains(tw.Event.ChatListLoaded)
+        r.exit()
+        assert r.starts == 1 && r.a.next_deadline() is .None
+        assert r.commands().is_empty()
+    }
+}
+
+test "a slow helper makes the account busy" {
+    let r = linked_rig()
+    r.ask(.LoadChats)
+    r.ask(.MarkRead { conversation: CHAT })
+    r.tick()
+    assert r.now == BUSY_AFTER_MS
+    assert r.events() == [tw.Event.Helper { state: .Busy }]
+    // An `ack` also confirms the requests before it.
+    r.commands()
+    assert r.events() == [tw.Event.Helper { state: .Running }]
+    assert r.a.unacked.is_empty() && r.a.next_deadline() is .None
+}
+
+test "shutdown reports the end one time" {
+    let r = linked_rig()
+    r.ask(.Shutdown)
+    assert r.said_shutdown && r.events().is_empty()
+    r.ask(text_command("b", 1))
+    r.ask(.RestartHelper)
+    assert r.commands().is_empty()
+    r.line(.Stopped { kind: .WhatsApp })
+    r.ask(.Shutdown)
+    r.exit()
+    assert r.events() == [tw.Event.Stopped]
+    assert r.starts == 1 && r.a.next_deadline() is .None
+    let none = rig(.Signal)
+    none.ask(.Shutdown)
+    none.ask(.AcceptGate)
+    assert none.events() == [tw.Event.Stopped] && none.starts == 0
+}
+
+test "a helper that does not confirm the shutdown gets its kill in time" {
+    let r = linked_rig()
+    r.ask(.Shutdown)
+    r.tick()
+    assert r.now == STOP_WAIT_MS && r.kills == 1
+    assert r.events() == [tw.Event.Stopped]
+    let ends = linked_rig()
+    ends.ask(.Shutdown)
+    ends.exit()
+    assert ends.events() == [tw.Event.Stopped] && ends.kills == 0
+    // A helper that did not say hello yet is late for the shutdown first, not for its hello.
+    let young = rig(.Signal)
+    young.ask(.AcceptGate)
+    young.events()
+    young.now = 9000
+    young.ask(.Shutdown)
+    young.tick()
+    assert young.events() == [tw.Event.Stopped] && young.a.restart_at is .None
+}
+
+test "a store that could not be moved has its own fault" {
+    for name in ["Signal", "WhatsApp"] {
+        let r = linked_rig()
+        let detail = "The saved $name session could not be moved aside. It was left in place. Nothing was deleted."
+        r.event(.Status { status: .Error, detail: detail.clone() })
+        assert r.events() == [tw.Event.Status { status: .Error, detail }, .StoreAccess { fault: .MoveFailed }]
+    }
+    let r = linked_rig()
+    r.ask(.RetryStoreKey)
+    assert r.commands() == [WireCommand.RetryStoreKey]
+    r.event(.StoreAccess { fault: .WrongKey })
+    assert r.events() == [tw.Event.StoreAccess { fault: .WrongKey }]
+}
+
+test "the second account has its own name in each text" {
+    let a = Adapter.new(tw.Account { kind: .WhatsApp, slot: 1 })
+    let out = tw.Out.new()
+    a.ask(.Connect, 0, mut out)
+    assert out.take_events() == [tw.Event.Status { status: .NotSetUp, detail: "WhatsApp 2 has no linked device." }]
+}
+
+test "the clients can do what the Rust app says" {
+    let whatsapp = capabilities(.WhatsApp)
+    assert whatsapp.support is .Experimental && whatsapp.sends_media && whatsapp.mark_read && whatsapp.actions.forward
+    assert !whatsapp.actions.edit && !whatsapp.typing && !whatsapp.mentions && !whatsapp.message_search
+    let signal = capabilities(.Signal).actions
+    assert signal == tw.Actions { reply: true, react: true, delete_for_everyone: true, one_reaction: true }
+}
+
+/// The texts of an event that the user or a log can see, with no message, chat, or code in them.
+fn note_of(event: tw.Event) -> str {
+    match event {
+        .Status { detail, .. } => detail.clone()
+        .Failed { detail, .. } => detail.clone()
+        .Notice { text } => text.clone()
+        _ => ""
+    }
+}
+
+const SECRET: str = "SECRET"
+
+test "no own text has a phone, a chat, or a message in it" (seed: u64, mut t: std.Tape) {
+    let r = rig(.WhatsApp)
+    for _ in 0..12 {
+        match t.pick(12) {
+            0 => r.ask(.AcceptGate)
+            1 => r.ask(.BeginLink { generation: 1, phone: SECRET })
+            2 => r.ask(.Resend { conversation: SECRET, message: SECRET, request: 2 })
+            3 => r.ask(.SendText { conversation: SECRET, topic: .None, body: SECRET, request: 1, reply_to: .Some(SECRET) })
+            4 => r.ask(.OpenChat { conversation: SECRET })
+            5 => r.ask(.Edit { conversation: SECRET, message: SECRET, body: SECRET })
+            6 => r.ask(.Forward { from: SECRET, messages: [SECRET], to: SECRET, topic: .Chat })
+            7 => r.ask(.Unlink)
+            8 => r.ask(.LoadChats)
+            9 => if r.alive == 1 { r.hello() }
+            10 => if r.alive == 1 { r.wake(.HelperLine { line: SECRET }) }
+            _ => if r.alive == 1 { r.exit() } else if r.timer is .Some(_) { r.tick() }
+        }
+    }
+    for event in r.events() { assert !note_of(event).contains(SECRET) }
+    assert r.starts <= 12
+}

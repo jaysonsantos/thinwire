@@ -1,0 +1,122 @@
+namespace telegram
+
+const SPOT: str = "telegram:5:9"
+
+fn refused_with(detail: str) -> tw.Event { .Failed { conversation: .Some("telegram:5"), detail: detail.clone() } }
+
+test "delete and react" {
+    let r = chatting()
+    r.ask(.Delete { conversation: "telegram:5", message: SPOT, for_everyone: true })
+    assert r.refuse("deleteMessages", 400, "x").contains(quoted("'chat_id':5,'message_ids':[9],'revoke':true"))
+    assert r.told() == [refused_with("Telegram did not delete the message.")]
+    r.ask(.React { conversation: "telegram:5", message: SPOT, emoji: "👍", add: true })
+    let add = r.ok("addMessageReaction")
+    assert add.contains(quoted("'reaction_type':{'@type':'reactionTypeEmoji','emoji':'👍'},'is_big':false,'update_recent_reactions':true"))
+    r.ask(.React { conversation: "telegram:5", message: SPOT, emoji: "👍", add: false })
+    let _ = r.refuse("removeMessageReaction", 400, "x")
+    assert r.told() == [refused_with("Telegram did not take the reaction.")]
+}
+
+test "an edit asks first" {
+    let r = chatting()
+    r.ask(.Edit { conversation: "telegram:5", message: SPOT, body: " new " })
+    let _ = r.reply("getMessageProperties", "{'@type':'messageProperties','can_be_edited':true}")
+    assert r.request("editMessageText").contains(quoted("'message_id':9,'input_message_content':{'@type':'inputMessageText','text':{'@type':'formattedText','text':'new'"))
+    let _ = r.reply("editMessageText", message_json(5, 9, 1, "new", ""))
+    assert r.told() == [.Content { conversation: "telegram:5", message: SPOT, content: tw.Content { body: "new" } }, .Edited { conversation: "telegram:5", message: SPOT }]
+}
+
+test "an edit that does not work" {
+    let r = chatting()
+    r.ask(.Edit { conversation: "telegram:5", message: SPOT, body: " " })
+    r.ask(.Edit { conversation: "telegram:5", message: SPOT, body: "a" })
+    let _ = r.reply("getMessageProperties", "{'@type':'messageProperties','can_be_edited':false}")
+    r.ask(.Edit { conversation: "telegram:5", message: SPOT, body: "a" })
+    let _ = r.refuse("getMessageProperties", 400, "x")
+    r.ask(.Edit { conversation: "telegram:5", message: SPOT, body: "a" })
+    let _ = r.reply("getMessageProperties", "{'@type':'messageProperties','can_be_edited':true}")
+    let _ = r.refuse("editMessageText", 400, "x")
+    assert r.told() == [
+        refused_with("Telegram does not save an empty message."), refused_with("Telegram does not let you edit this message."),
+        refused_with(NOT_SAVED), refused_with(NOT_SAVED),
+    ]
+}
+
+fn forward_to(messages: Vec<str>, topic: tw.ForwardTo) -> tw.Command {
+    .Forward { from: "telegram:5", messages: messages.clone(), to: "telegram:-3", topic: topic.clone() }
+}
+
+test "a forward goes out in order, each message one time" {
+    let r = chatting()
+    r.ask(forward_to(["telegram:5:9", "telegram:5:7", "telegram:5:9", "telegram:6:1"], .Topic(.Forum(2))))
+    let asked = r.reply("forwardMessages", page([own(20, ""), "null"]))
+    assert asked.contains(quoted("'chat_id':-3,'topic_id':{'@type':'messageTopicForum','forum_topic_id':2},'from_chat_id':5,'message_ids':[7,9],'send_copy':false"))
+    assert r.told() == [.Notice("1 of 2 messages forwarded. Telegram does not let you forward the others.")]
+    r.ask(forward_to(["telegram:5:9"], .Chat))
+    let _ = r.reply("forwardMessages", page([own(20, "")]))
+    assert r.told() == [.Notice("Message forwarded.")]
+}
+
+test "a large forward goes out in batches of 100" {
+    let r = chatting()
+    r.ask(forward_to(["telegram:5:${i + 1}" for i in 0..150], .Chat))
+    let hundred: Vec<str> = [own(i.to_i64() + 1, "") for i in 0..100]
+    let _ = r.reply("forwardMessages", page(hundred))
+    assert r.told() == [] && r.request("forwardMessages").contains("[101,")
+    let fifty: Vec<str> = [own(i.to_i64() + 1, "") for i in 0..50]
+    let _ = r.reply("forwardMessages", page(fifty))
+    assert r.told() == [.Notice("150 messages forwarded.")]
+}
+
+test "a forward into a new topic makes the topic first" {
+    let r = chatting()
+    r.ask(forward_to(["telegram:5:9"], .New(" Tea ")))
+    let made = r.reply("createForumTopic", "{'@type':'forumTopicInfo','forum_topic_id':12}")
+    assert made.contains(quoted("'chat_id':-3,'name':'Tea','is_name_implicit':false,'icon':{'@type':'forumTopicIcon','color':7322096"))
+    assert r.request("forwardMessages").contains(quoted("'forum_topic_id':12"))
+    let _ = r.refuse("forwardMessages", 400, "x")
+    assert r.told() == [refused_with(NOT_FORWARDED)]
+    r.ask(forward_to(["telegram:5:9"], .New("Tea")))
+    let _ = r.refuse("createForumTopic", 400, "x")
+    r.ask(forward_to(["telegram:5:9"], .Topic(.Thread(4))))
+    r.ask(forward_to(["telegram:6:9"], .Chat))
+    assert r.waits() == []
+    assert r.told() == [
+        refused_with("Telegram did not make the topic. You may not have the right to make topics in this chat."),
+        refused_with("Telegram cannot forward into this topic."), refused_with("Select a message to forward."),
+    ]
+}
+
+test "the typing state" {
+    let r = chatting()
+    r.ask(.SetTyping { conversation: "telegram:5", topic: .None, typing: true })
+    r.ask(.SetTyping { conversation: "telegram:5", topic: .Some(.Forum(3)), typing: false })
+    r.ask(.SetTyping { conversation: "telegram:5", topic: .Some(.Forum(0)), typing: true })
+    assert r.waits() == ["sendChatAction", "sendChatAction"]
+    assert r.sent[0].json.contains(quoted("'action':{'@type':'chatActionTyping'}"))
+    assert r.sent[1].json.contains(quoted("'action':{'@type':'chatActionCancel'}")) && r.sent[1].json.contains(quoted("'forum_topic_id':3"))
+}
+
+test "a press of a button always has an answer" {
+    let r = chatting()
+    r.ask(.PressButton { conversation: "telegram:5", message: SPOT, data: "QQ==" })
+    let asked = r.reply("getCallbackQueryAnswer", "{'@type':'callbackQueryAnswer','text':'Done','show_alert':true,'url':'https://a.example'}")
+    assert asked.contains(quoted("'payload':{'@type':'callbackQueryPayloadData','data':'QQ=='}"))
+    assert r.told() == [.ButtonAnswer { conversation: "telegram:5", message: SPOT, text: "Done", alert: true, url: .Some("https://a.example") }]
+    r.ask(.PressButton { conversation: "telegram:5", message: SPOT, data: "QQ==" })
+    let _ = r.refuse("getCallbackQueryAnswer", 502, "x")
+    assert r.told() == [.ButtonAnswer { conversation: "telegram:5", message: SPOT, text: "", alert: false, url: .None }]
+}
+
+test "mark as read" {
+    let r = chatting()
+    r.ask(.MarkRead("telegram:5"))
+    let _ = r.reply("getChat", "{'@type':'chat','id':5,'last_message':{'id':77},'is_marked_as_unread':true,'unread_mention_count':1}")
+    assert r.waits() == ["viewMessages", "toggleChatIsMarkedAsUnread", "readAllChatMentions"]
+    assert r.request("viewMessages").contains(quoted("'message_ids':[77],'force_read':true"))
+    assert r.request("toggleChatIsMarkedAsUnread").contains(quoted("'is_marked_as_unread':false"))
+    r.sent = []
+    r.ask(.MarkRead("telegram:5"))
+    let _ = r.reply("getChat", "{'@type':'chat','id':5}")
+    assert r.waits() == [] && r.told() == []
+}

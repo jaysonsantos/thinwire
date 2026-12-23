@@ -1,0 +1,122 @@
+/// What the user did. The window makes these values, and `Core.dispatch` runs them.
+namespace core
+
+@derive(Eq)
+pub enum Intent {
+    SelectAccount(tw.Account)
+    SelectAll
+    AddAccount(tw.Kind)
+    LinkAccount(tw.Account)
+    RemoveAccount(tw.Account)
+    UnlinkAccount(tw.Account)
+    MoveAccount { account: tw.Account, up: bool }
+    SelectRetained(u32)
+    /// A row of the chat list, by its key.
+    SelectChat { row: str }
+    JumpToChat { account: tw.Account, chat: str }
+    SelectTopic { chat: str, topic: tw.Topic }
+    CloseTopic
+    MoveInbox { down: bool }
+    FocusInbox { row: str }
+    SetSearch(str)
+    SetFind(str)
+    SetFindOpen(bool)
+    SetFindAt(u64)
+    Refresh
+    DismissError
+    /// Enter and Escape in the middle of the window.
+    Enter
+    Escape
+
+    SetDraft(str)
+    SendDraft
+    AddFiles { files: Vec<tw.Outgoing>, refused: bool }
+    RemoveFile { at: u64 }
+    Retry { message: str }
+    LoadOlder
+
+    ReplyTo { message: str }
+    CancelReply
+    JumpToMessage { message: str }
+    OpenFound { account: tw.Account, chat: str, topic: Option<tw.Topic>, message: str }
+    Delete { message: str, for_everyone: bool }
+    React { message: str, emoji: str, add: bool }
+    Edit { message: str }
+    CancelEdit
+    Select { message: str }
+    ClearSelection
+    /// With no message, the selected ones.
+    OpenForward { message: Option<str> }
+    SetForwardQuery(str)
+    ForwardTo { chat: str }
+    ForwardToTopic(tw.Topic)
+    ForwardToNew { name: str }
+    ForwardBack
+    CancelForward
+
+    PressButton { message: str, data: str }
+    SendKeyboardText { text: str }
+    CloseButtonNotice
+    SetMute { account: tw.Account, id: str, muted: bool }
+    MarkRead { account: tw.Account, chat: str }
+    LoadPhoto { account: tw.Account, message: str, file: i64 }
+    LoadAvatar { account: tw.Account, chat: str }
+    LoadSenderAvatar { account: tw.Account, chat: str, sender: str }
+    PlayAudio { account: tw.Account, message: str }
+    PlayVideo { account: tw.Account, message: str }
+    DownloadFile { account: tw.Account, message: str }
+
+    OpenSplit(tw.Account)
+    CloseSplit
+    FocusOther
+    WindowFocus(bool)
+    SeenNewest
+    OpenNotification { account: tw.Account, chat: str, topic: Option<tw.Topic> }
+
+    SetTheme(prefs.Theme)
+    SetNotifications(bool)
+    SetPreview(bool)
+    SetRailCollapsed(bool)
+    SetSendTyping(bool)
+    SetLinkPreviews(bool)
+    SetUnreadBadge(bool)
+    SetControl(bool)
+    SetControlUi(bool)
+    SetControlSend(bool)
+    SetPersonColors(bool)
+    SetMedia(prefs.MediaDownload)
+    SetNetworkCost(NetworkCost)
+    UseEmoji(str)
+
+    RestartHelper(tw.Account)
+    RetryStoreKey(tw.Account)
+    ShowReview(tw.Kind)
+    CloseReview
+    Shutdown
+
+    /// Telegram login. The text goes to the adapter only.
+    AddTelegram
+    OpenApiKeys
+    SubmitApiKeys { id: str, hash: str }
+    SubmitPhone(str)
+    SubmitCode(str)
+    SubmitPassword(str)
+    ResendCode
+    ChangeNumber
+    CancelLogin
+    ReconnectLogin
+
+    /// The gate and the pairing of WhatsApp and Signal.
+    OpenGate(tw.Kind)
+    AcceptGate(tw.Kind)
+    CloseGate(tw.Kind)
+    /// An empty phone asks for a QR code.
+    BeginLink { kind: tw.Kind, phone: str }
+    /// Back to the phone field.
+    LinkWithPhone
+    Relink
+    /// Discord reads its token again, and Slack opens the browser.
+    Authorize(tw.Account)
+    /// Ends the browser install of Slack.
+    CancelAuthorize(tw.Account)
+}

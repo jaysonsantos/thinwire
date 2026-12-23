@@ -1,0 +1,787 @@
+namespace slack
+
+/// The adapter with a workspace that the test plays.
+struct Rig {
+    a: Adapter
+    now: i64 = 1700000400000
+    /// Requests with no answer yet.
+    sent: Vec<tw.Request> = []
+    effects: Vec<tw.Effect> = []
+    events: Vec<tw.Event> = []
+}
+
+const GENERAL: str = "slack:C1"
+const PRIVATE: str = "slack:G1"
+const BOT: str = "bot-token-test"
+
+fn rig() -> Rig { Rig { a: Adapter.new(tw.first(.Slack)) } }
+
+fn Rig.take(mut r: Rig, move out: tw.Out) {
+    for effect in out.take_effects() {
+        if effect is .Http { request } { r.sent.push(request.clone()) } else { r.effects.push(effect.clone()) }
+    }
+    for event in out.take_events() { r.events.push(event.clone()) }
+}
+
+fn Rig.ask(mut r: Rig, move command: tw.Command) {
+    let out = tw.Out.new()
+    r.a.ask(move command, r.now, mut out)
+    r.take(move out)
+}
+
+fn Rig.wake(mut r: Rig, move event: tw.HostEvent) {
+    let out = tw.Out.new()
+    r.a.wake(move event, r.now, mut out)
+    r.take(move out)
+}
+
+fn Rig.find(r: Rig, part: str) -> Option<u64> { r.sent.find_index({ q => q.url.contains(part) }) }
+
+fn Rig.waits(r: Rig, part: str) -> bool { r.find(part) is .Some(_) }
+
+/// The request whose address has `part`. The test fails when there is none.
+fn Rig.pull(mut r: Rig, part: str) -> tw.Request {
+    assert r.waits(part)
+    r.sent.remove(r.find(part) ?? 0) catch { std.NotFound {} => return tw.Request { id: 0, url: "" } }
+}
+
+fn Rig.answer(mut r: Rig, part: str, status: u32, headers: Vec<tw.Header>, json: str) {
+    let request = r.pull(part)
+    r.wake(.Http { id: request.id, status, headers: headers.clone(), body: std.bytes.of_str(json) })
+}
+
+fn Rig.reply(mut r: Rig, part: str, json: str) { r.answer(part, 200, [], json) }
+
+fn Rig.refuse(mut r: Rig, part: str, code: str) { r.reply(part, "{\"ok\":false,\"error\":\"$code\"}") }
+
+fn Rig.clear(mut r: Rig) {
+    r.events = []
+    r.effects = []
+}
+
+fn Rig.has(r: Rig, event: tw.Event) -> bool { r.events.any({ e => e == event }) }
+
+fn Rig.at(r: Rig, event: tw.Event) -> u64 { r.events.find_index({ e => e == event }) ?? 999999 }
+
+fn Rig.did(r: Rig, effect: tw.Effect) -> bool { r.effects.any({ e => e == effect }) }
+
+fn Rig.messages(r: Rig) -> Vec<tw.Message> {
+    let rows: Vec<tw.Message> = []
+    for e in r.events { if e is .Message { message } { rows.push(message.clone()) } }
+    rows
+}
+
+/// The newest row of a chat, or an empty one.
+fn Rig.chat(r: Rig, id: str) -> tw.Conversation {
+    let last = tw.Conversation { id: "", title: "" }
+    for e in r.events { if e is .Chat { chat } && chat.id == id { last = chat.clone() } }
+    last
+}
+
+fn Rig.detail(r: Rig, status: tw.Status) -> str {
+    let last = ""
+    for e in r.events { if e is .Status { status: s, detail } && s == status { last = detail.clone() } }
+    last
+}
+
+fn Rig.secret(mut r: Rig, name: str, value: str) {
+    r.wake(.Secret { name: name.clone(), value: if value.is_empty() { .None } else { .Some(value.clone()) }, denied: false })
+}
+
+/// Starts the app with these secrets.
+fn started(bot: str, app: str) -> Rig {
+    let r = rig()
+    r.wake(.Start { data_dir: "/d", cache_dir: "/c" })
+    r.keys(bot, app)
+    r
+}
+
+fn Rig.keys(mut r: Rig, bot: str, app: str) {
+    r.secret("slack.bot_token", bot)
+    r.secret("slack.app_id", "A1")
+    r.secret("slack.app_token", app)
+    r.secret("slack.client_id", "client-id-test")
+    r.secret("slack.client_secret", "client-secret-test")
+}
+
+const IDENTITY: str = "{\"ok\":true,\"team\":\"Club\",\"team_id\":\"T1\",\"user_id\":\"UBOT\",\"bot_id\":\"B1\"}"
+const LIST: str = "{\"ok\":true,\"channels\":[{\"id\":\"C1\",\"name\":\"general\",\"is_channel\":true,\"is_member\":true},{\"id\":\"C2\",\"name\":\"random\",\"is_channel\":true,\"is_member\":false},{\"id\":\"G1\",\"name\":\"secret\",\"is_private\":true,\"is_member\":true}]}"
+
+/// A linked workspace with `#general` and a private channel, and with live events.
+fn linked() -> Rig {
+    let r = started(BOT, "app-token-test")
+    r.reply("auth.test", IDENTITY)
+    r.reply("conversations.list", LIST)
+    r.reply("apps.connections.open", "{\"ok\":true,\"url\":\"wss://wss.example/1\"}")
+    r.line("{\"type\":\"hello\"}")
+    r.clear()
+    r
+}
+
+/// A line of the socket in use.
+fn Rig.line(mut r: Rig, json: str) { r.wake(.WsText { id: r.a.socket.main, text: json.clone() }) }
+
+fn Rig.event(mut r: Rig, json: str) {
+    r.line("{\"envelope_id\":\"e1\",\"type\":\"events_api\",\"payload\":{\"team_id\":\"T1\",\"api_app_id\":\"A1\",\"event\":$json}}")
+}
+
+fn post_json(ts: str, user: str, text: str) -> str { "{\"type\":\"message\",\"ts\":\"$ts\",\"user\":\"$user\",\"text\":\"$text\"}" }
+
+fn live_json(channel: str, ts: str, user: str, text: str, more: str) -> str {
+    "{\"type\":\"message\",\"channel\":\"$channel\",\"ts\":\"$ts\",\"user\":\"$user\",\"text\":\"$text\"$more}"
+}
+
+fn Rig.name(mut r: Rig, user: str, name: str) {
+    r.reply("users.info?user=$user", "{\"ok\":true,\"user\":{\"id\":\"$user\",\"name\":\"x\",\"profile\":{\"display_name\":\"$name\"}}}")
+}
+
+/// Ada writes in a channel.
+fn Rig.live(mut r: Rig, channel: str, ts: str, text: str) {
+    r.event(live_json(channel, ts, "U1", text, ""))
+    if r.waits("users.info?user=U1") { r.name("U1", "Ada") }
+}
+
+fn page_json(posts: Vec<str>, more: bool) -> str { "{\"ok\":true,\"messages\":[${std.text.join(posts, ",")}],\"has_more\":$more}" }
+
+fn Rig.open(mut r: Rig, posts: Vec<str>, more: bool) {
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.reply("conversations.history?channel=C1&limit=50", page_json(posts, more))
+    if r.waits("users.info?user=U1") { r.name("U1", "Ada") }
+}
+
+fn send(body: str, request: u64) -> tw.Command {
+    .SendText { conversation: GENERAL, topic: .None, body: body.clone(), request, reply_to: .None }
+}
+
+fn removed(id: str) -> tw.Event { .Removed { conversation: GENERAL, messages: [id.clone()] } }
+
+const LOADED: tw.Event = .HistoryLoaded { conversation: "slack:C1", cursor: .None }
+
+// The session.
+
+test "with no token the app waits for the user" {
+    let r = started("", "")
+    assert r.effects[0] == .Delete { paths: ["/c/slack/voice"] }
+    assert r.detail(.NotSetUp) == NOT_CONNECTED && r.has(.Link { state: .Unlinked })
+    assert r.sent.is_empty()
+    r.ask(.LoadChats)
+    assert r.has(.Failed { conversation: .None, detail: NOT_READY }) && r.has(.ChatListLoaded)
+    r.ask(.OpenChat { conversation: GENERAL })
+    assert r.has(.Failed { conversation: .Some(GENERAL), detail: NOT_READY })
+    r.ask(send("x", 1))
+    assert r.has(.SendRejected { conversation: GENERAL, request: 1 }) && r.detail(.Error) == NOT_READY
+}
+
+test "another account has its own folder" {
+    let r = Rig { a: Adapter.new(tw.Account { kind: .Slack, slot: 1 }) }
+    r.wake(.Start { data_dir: "/d", cache_dir: "/c" })
+    assert r.did(.Delete { paths: ["/c/slack-1/voice"] })
+}
+
+test "a saved token links and loads the channels" {
+    let r = started(BOT, "")
+    assert r.detail(.Connecting) == CONNECTING
+    let request = r.sent[0].clone()
+    assert request.url == "https://slack.com/api/auth.test" && request.headers.contains(tw.Header { name: "Authorization", value: "Bearer $BOT" })
+    r.reply("auth.test", IDENTITY)
+    assert r.detail(.Ready) == "Slack workspace Club. Workspace app: it reads only the channels the app was added to. $NO_LIVE_EVENTS"
+    assert !r.waits("apps.connections.open")
+    assert r.sent[0].url.ends_with("conversations.list?limit=200&exclude_archived=true&types=public_channel%2Cprivate_channel%2Cim%2Cmpim")
+    r.reply("conversations.list", LIST)
+    assert r.at(.Link { state: .Linked }) < r.at(.ChatListLoaded)
+    let general = r.chat(GENERAL)
+    assert general.title == "#general" && general.participant == "channel" && general.group && general.writable
+    assert r.chat(PRIVATE).participant == "private channel"
+    assert r.chat("slack:C2").id.is_empty()
+}
+
+test "a list has pages, and people have names" {
+    let r = started(BOT, "")
+    r.reply("auth.test", IDENTITY)
+    r.reply("conversations.list", "{\"ok\":true,\"channels\":[{\"id\":\"D1\",\"is_im\":true},{\"id\":\"D2\",\"is_im\":true,\"user\":\"U2\"},{\"id\":\"M1\",\"is_mpim\":true,\"name\":\"mpdm-ana--bo-1\"}],\"response_metadata\":{\"next_cursor\":\"n=1\"}}")
+    r.reply("conversations.members?channel=D1&limit=10", "{\"ok\":true,\"members\":[\"UBOT\",\"U1\"]}")
+    r.name("U1", "Ada")
+    r.refuse("users.info?user=U2", "user_not_found")
+    assert r.chat("slack:D1").title == "Ada" && !r.chat("slack:D1").group && r.chat("slack:D1").participant == "direct message"
+    assert r.chat("slack:D2").title == "U2" && r.chat("slack:M1").title == "ana, bo" && r.chat("slack:M1").group
+    assert !r.has(.ChatListLoaded)
+    r.reply("conversations.list?cursor=n%3D1&", LIST)
+    assert r.has(.ChatListLoaded) && r.chat(GENERAL).title == "#general"
+}
+
+test "a refresh drops a channel that the app left" {
+    let r = linked()
+    r.live("C1", "1700000300.000100", "hello")
+    r.clear()
+    r.ask(.LoadChats)
+    r.reply("conversations.list", "{\"ok\":true,\"channels\":[{\"id\":\"C1\",\"name\":\"lounge\",\"is_member\":true}]}")
+    assert r.has(.ChatRemoved { conversation: PRIVATE }) && r.has(.ChatListLoaded)
+    let row = r.chat(GENERAL)
+    assert row.title == "#lounge" && row.preview == "hello" && row.unread == 1 && row.last_at == 1700000300
+    assert r.detail(.Ready).contains("Club") && !r.detail(.Ready).contains(NO_LIVE_EVENTS)
+}
+
+test "a list load stops at its limit and goes on later" {
+    let r = started(BOT, "")
+    r.reply("auth.test", IDENTITY)
+    let page = "{\"ok\":true,\"channels\":[],\"response_metadata\":{\"next_cursor\":\"more\"}}"
+    for _ in 0..50 { r.reply("conversations.list", page) }
+    assert r.has(.ChatListLoaded) && r.sent.is_empty()
+    r.ask(.LoadChats)
+    assert r.waits("conversations.list?cursor=more")
+}
+
+test "a list that fails keeps the install" {
+    let r = started(BOT, "")
+    r.reply("auth.test", IDENTITY)
+    let request = r.pull("conversations.list")
+    r.wake(.HttpFailed { id: request.id, error: "no route" })
+    assert r.has(.Failed { conversation: .None, detail: "could not reach Slack." }) && r.has(.ChatListLoaded)
+    assert !r.has(.Link { state: .Unlinked })
+}
+
+test "the install asks the browser and stores the tokens" {
+    let r = started("", "")
+    r.ask(.Connect)
+    r.keys("", "")
+    assert r.did(.LoopbackOpen { port: 8976 }) && r.did(.SecretMake { name: "slack.oauth_state" })
+    r.secret("slack.oauth_state", "st")
+    assert r.did(.SecretDelete { name: "slack.oauth_state" }) && r.did(.OpenUrl { url: authorize_url("client-id-test", "st") })
+    assert r.detail(.Connecting) == WAITING
+    r.wake(.Loopback { target: "/slack/oauth/callback?code=stolen&state=other" })
+    r.wake(.Loopback { target: "/favicon.ico" })
+    assert r.sent.is_empty() && !r.did(.LoopbackClose)
+    r.wake(.Loopback { target: "/slack/oauth/callback?code=c%2F1&state=st" })
+    assert r.did(.LoopbackClose)
+    let exchange = r.sent[0].clone()
+    assert exchange.method == "POST" && exchange.url == "https://slack.com/api/oauth.v2.access"
+    assert exchange.body == std.bytes.of_str("client_id=client-id-test&client_secret=client-secret-test&code=c%2F1&redirect_uri=http%3A%2F%2F127.0.0.1%3A8976%2Fslack%2Foauth%2Fcallback")
+    r.reply("oauth.v2.access", "{\"ok\":true,\"access_token\":\"new-token\",\"token_type\":\"bot\",\"bot_user_id\":\"UBOT\",\"app_id\":\"A9\",\"team\":{\"id\":\"T1\",\"name\":\"Club\"}}")
+    assert r.did(.SecretSet { name: "slack.bot_token", value: "new-token" }) && r.did(.SecretSet { name: "slack.team_id", value: "T1" }) && r.did(.SecretSet { name: "slack.app_id", value: "A9" })
+    assert r.sent[0].headers.contains(tw.Header { name: "Authorization", value: "Bearer new-token" })
+    r.reply("auth.test", IDENTITY)
+    assert r.has(.Link { state: .Linked })
+}
+
+fn approving() -> Rig {
+    let r = started("", "")
+    r.ask(.Connect)
+    r.keys("", "")
+    r.secret("slack.oauth_state", "st")
+    r.clear()
+    r
+}
+
+test "an install that ends says why" {
+    let declined = approving()
+    declined.wake(.Loopback { target: "/slack/oauth/callback?error=access_denied&state=st" })
+    assert declined.detail(.Error) == DECLINED && declined.has(.Link { state: .Unlinked }) && declined.did(.LoopbackClose)
+    let late = approving()
+    late.wake(.Timer { id: TIMER_INSTALL })
+    assert late.detail(.Error) == TIMED_OUT
+    let busy = approving()
+    busy.wake(.LoopbackFailed)
+    assert busy.detail(.Error) == PORT_BUSY
+    let refused = approving()
+    refused.wake(.Loopback { target: "/slack/oauth/callback?code=c&state=st" })
+    refused.refuse("oauth.v2.access", "invalid_code")
+    assert refused.detail(.Error) == "Slack install failed: Slack returned invalid_code."
+    let person = approving()
+    person.wake(.Loopback { target: "/slack/oauth/callback?code=c&state=st" })
+    person.reply("oauth.v2.access", "{\"ok\":true,\"access_token\":\"user-token\",\"token_type\":\"user\"}")
+    assert person.detail(.Error).contains("not_a_bot_token") && !person.effects.any({ e => e is .SecretSet { .. } })
+    let cancelled = approving()
+    cancelled.ask(.Disconnect)
+    assert cancelled.did(.LoopbackClose) && cancelled.detail(.NotSetUp) == DISCONNECTED
+    cancelled.wake(.Loopback { target: "/slack/oauth/callback?code=c&state=st" })
+    assert cancelled.sent.is_empty()
+}
+
+test "a second connect does not start a second install" {
+    let r = approving()
+    r.ask(.Connect)
+    assert r.detail(.Connecting) == WAITING && r.effects.is_empty()
+}
+
+test "an install needs the keys of the app and the keychain" {
+    let r = rig()
+    r.ask(.Connect)
+    for name in ["slack.bot_token", "slack.app_id", "slack.app_token", "slack.client_id", "slack.client_secret"] { r.secret(name, "") }
+    assert r.detail(.Error) == NO_CREDENTIALS && r.has(.Link { state: .Unlinked })
+    let locked = rig()
+    locked.ask(.Connect)
+    locked.wake(.Secret { name: "slack.bot_token", value: .None, denied: true })
+    for name in ["slack.app_id", "slack.app_token", "slack.client_id", "slack.client_secret"] { locked.secret(name, "x") }
+    assert locked.detail(.Error) == NO_KEYCHAIN && !locked.did(.LoopbackOpen { port: 8976 })
+}
+
+test "a token that is not of a bot does not link" {
+    let r = started("user-token", "")
+    r.reply("auth.test", "{\"ok\":true,\"team\":\"Club\",\"team_id\":\"T1\",\"user_id\":\"U1\"}")
+    assert r.has(.Link { state: .Unlinked }) && !r.has(.Link { state: .Linked }) && r.detail(.Error).contains("not_a_bot_token")
+}
+
+test "a revoked token ends the access and keeps the keys of the app" {
+    let r = linked()
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.refuse("conversations.history", "token_revoked")
+    assert r.has(.ChatRemoved { conversation: GENERAL }) && r.has(.ChatRemoved { conversation: PRIVATE })
+    assert r.detail(.Error) == ENDED && r.has(LOADED)
+    for name in ["slack.bot_token", "slack.team_id", "slack.app_id"] { assert r.did(.SecretDelete { name: name.clone() }) }
+    assert r.effects.count({ e => e is .SecretDelete { .. } }) == 3
+    assert r.effects.any({ e => e is .WsClose { .. } }) && r.did(.Delete { paths: ["/c/slack/voice"] })
+}
+
+test "an uninstall ends the access" {
+    let r = linked()
+    r.event("{\"type\":\"app_uninstalled\"}")
+    assert r.detail(.Error) == ENDED && r.has(.Link { state: .Unlinked })
+}
+
+test "unlink and disconnect" {
+    let r = linked()
+    r.ask(.Unlink)
+    assert r.detail(.NotSetUp) == UNLINKED && r.did(.SecretDelete { name: "slack.bot_token" }) && !r.did(.SecretDelete { name: "slack.client_id" })
+    let d = linked()
+    d.ask(.Disconnect)
+    assert d.detail(.NotSetUp) == DISCONNECTED && d.has(.ChatRemoved { conversation: GENERAL })
+    assert !d.effects.any({ e => e is .SecretDelete { .. } })
+    d.ask(.Connect)
+    assert d.did(.SecretGet { name: "slack.bot_token" }) && d.has(.Link { state: .Linking })
+}
+
+test "the end waits a short time for a post on its way" {
+    let r = linked()
+    r.ask(send("one", 1))
+    r.ask(send("two", 2))
+    r.ask(.Shutdown)
+    assert r.has(.SendRejected { conversation: GENERAL, request: 2 }) && !r.has(.Stopped)
+    r.reply("chat.postMessage", "{\"ok\":true,\"ts\":\"1700000400.000100\"}")
+    assert r.has(.SendAccepted { conversation: GENERAL, request: 1 })
+    assert r.events[r.events.len() - 1] == .Stopped
+    let slow = linked()
+    slow.ask(send("one", 1))
+    slow.ask(.Shutdown)
+    slow.wake(.Timer { id: TIMER_END })
+    assert slow.has(.SendRejected { conversation: GENERAL, request: 1 }) && slow.events[slow.events.len() - 1] == .Stopped
+}
+
+// Messages.
+
+test "history is oldest first with names and links" {
+    let r = linked()
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.reply("conversations.history", page_json([
+        post_json("1700000003.000100", "UBOT", "from the app"), "{\"type\":\"message\",\"subtype\":\"channel_join\",\"ts\":\"1700000002.500000\",\"user\":\"U1\",\"text\":\"joined\"}",
+        "{\"type\":\"message\",\"ts\":\"1700000002.400000\",\"thread_ts\":\"1700000001.000100\",\"user\":\"U1\",\"text\":\"in a thread\"}",
+        "{\"type\":\"message\",\"subtype\":\"bot_message\",\"ts\":\"1700000002.000100\",\"username\":\"Robot\",\"text\":\"beep\"}",
+        post_json("1700000001.000100", "U1", "hi <@U2>, see <https://a.example|this>"),
+    ], false))
+    assert r.messages().is_empty()
+    r.name("U1", "Ada")
+    r.name("U2", "Bo")
+    r.name("UBOT", "thinwire")
+    let rows = r.messages()
+    assert rows.len() == 3
+    assert rows[0].id == "slack:C1:1700000001000100" && rows[0].sender == "Ada" && rows[0].body == "hi @Bo, see this" && rows[0].links.len() == 2 && !rows[0].outbound
+    assert rows[1].sender == "Robot" && rows[1].arrival == .History
+    assert rows[2].outbound && rows[2].sender == "thinwire" && rows[2].sent_at == 1700000003
+    assert r.chat(GENERAL).preview == "from the app" && r.chat(GENERAL).order == 1700000003000100
+    assert r.events[r.events.len() - 1] == LOADED
+}
+
+test "a name that did not load is asked again later" {
+    let r = linked()
+    r.event(live_json("C1", "1700000300.000100", "U1", "one", ""))
+    r.refuse("users.info", "internal_error")
+    assert r.messages()[0].sender == "U1"
+    r.live("C1", "1700000301.000100", "two")
+    assert r.messages()[1].sender == "Ada"
+}
+
+test "an older page goes above the open rows" {
+    let r = linked()
+    let posts: Vec<str> = []
+    for i in 0..50 { posts.push(post_json("17000001${50 - i + 10}.000100", "U1", "n$i")) }
+    r.open(posts, true)
+    r.clear()
+    let before = "slack:C1:1700000111000100"
+    r.ask(.LoadOlder { conversation: GENERAL, topic: .None, before: before.clone(), cursor: .None })
+    r.reply("conversations.history?channel=C1&limit=50&latest=1700000111.000100&inclusive=false", page_json([post_json("1700000050.000100", "U1", "old")], true))
+    assert r.messages().len() == 1 && r.messages()[0].body == "old"
+    assert r.has(.OlderLoaded { conversation: GENERAL, topic: .None, before, more: true, note: .None, cursor: .None })
+    assert !r.events.any({ e => e is .Removed { .. } })
+    r.clear()
+    r.ask(.LoadOlder { conversation: GENERAL, topic: .None, before: "slack:C1:0", cursor: .None })
+    assert r.events.len() == 1 && r.sent.is_empty()
+}
+
+test "a new page is the truth" {
+    let r = linked()
+    r.live("C1", "1700000300.000100", "gone")
+    r.clear()
+    r.open([post_json("1700000200.000100", "U1", "stays")], false)
+    assert r.has(removed("slack:C1:1700000300000100"))
+    assert r.chat(GENERAL).preview == "stays" && r.chat(GENERAL).last_at == 1700000200 && r.chat(GENERAL).unread == 0
+    r.clear()
+    r.open([], false)
+    assert r.has(removed("slack:C1:1700000200000100")) && r.chat(GENERAL).preview.is_empty() && r.chat(GENERAL).last_at == 0
+}
+
+test "a page of other events keeps the older message" {
+    let r = linked()
+    r.live("C1", "1700000300.000100", "kept")
+    r.clear()
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.reply("conversations.history", page_json(["{\"subtype\":\"channel_join\",\"ts\":\"1700000301.000100\",\"user\":\"U1\"}"], true))
+    assert !r.events.any({ e => e is .Removed { .. } }) && r.chat(GENERAL).preview == "kept"
+}
+
+test "a live message notifies one time" {
+    let r = linked()
+    r.event(live_json("C1", "1700000300.000100", "U1", "hello", ",\"client_msg_id\":\"m1\""))
+    assert r.did(.WsSend { id: r.a.socket.main, text: "{\"envelope_id\":\"e1\"}" })
+    r.name("U1", "Ada")
+    assert r.messages()[0].arrival == .Live && r.chat(GENERAL).unread == 1 && r.chat(GENERAL).preview == "hello"
+    r.clear()
+    // The same event again: the row stays, and nothing notifies.
+    r.event(live_json("C1", "1700000300.000100", "U1", "hello", ",\"client_msg_id\":\"m1\""))
+    assert r.messages()[0].arrival == .History && r.chat(GENERAL).unread == 1
+    r.clear()
+    // The same message with a new time stamp.
+    r.event(live_json("C1", "1700000301.000100", "U1", "hello", ",\"client_msg_id\":\"m1\""))
+    assert r.messages().is_empty()
+    r.event(live_json("C1", "1700000299.000100", "U1", "late", ""))
+    assert r.chat(GENERAL).preview == "hello" && r.chat(GENERAL).unread == 2
+}
+
+test "a full list drops its oldest message" {
+    let r = linked()
+    r.live("C1", "1700000100.000100", "first")
+    for i in 0..49 { r.live("C1", "17000002${i + 10}.000100", "n") }
+    assert r.chat(GENERAL).unread == 50 && !r.events.any({ e => e is .Removed { .. } })
+    r.live("C1", "1700000300.000100", "last")
+    assert r.has(removed("slack:C1:1700000100000100")) && r.chat(GENERAL).unread == 50
+    r.clear()
+    r.live("C1", "1700000050.000100", "too old")
+    assert r.events.is_empty()
+    // The message that left the list is known for some time.
+    r.now = 1700000200000
+    r.live("C1", "1700000100.000100", "first")
+    assert r.messages().is_empty()
+}
+
+test "the first message of a new chat comes after its row" {
+    let r = linked()
+    r.live("D9", "1700000300.000100", "hey")
+    let row = r.chat("slack:D9")
+    assert row.title == "Ada" && !row.group && row.unread == 1 && row.participant == "workspace"
+    assert r.events[0] is .Chat { .. } && r.events[1] is .Message { .. }
+    r.live("C9", "1700000301.000100", "hey")
+    assert r.chat("slack:C9").title == "#C9"
+    // The next load reads the list again from its start.
+    r.ask(.LoadChats)
+    r.reply("conversations.list?limit=200", "{\"ok\":true,\"channels\":[{\"id\":\"C9\",\"name\":\"new\",\"is_member\":true}]}")
+    assert r.chat("slack:C9").title == "#new" && r.chat("slack:C9").unread == 1
+}
+
+test "an edit and a delete" {
+    let r = linked()
+    r.live("C1", "1700000300.000100", "one")
+    r.live("C1", "1700000301.000100", "two")
+    r.clear()
+    let edit = "{\"type\":\"message\",\"subtype\":\"message_changed\",\"channel\":\"C1\",\"ts\":\"9.9\",\"message\":{\"ts\":\"1700000301.000100\",\"user\":\"U1\",\"text\":\"two &amp; more\",\"edited\":{\"user\":\"U1\"}}}"
+    r.event(edit)
+    let id = "slack:C1:1700000301000100"
+    assert r.has(.Content { conversation: GENERAL, message: id.clone(), content: tw.Content { body: "two & more" } })
+    assert r.has(.Edited { conversation: GENERAL, message: id.clone() }) && r.chat(GENERAL).preview == "two & more"
+    r.event("{\"type\":\"message\",\"subtype\":\"message_deleted\",\"channel\":\"C1\",\"ts\":\"9.9\",\"deleted_ts\":\"1700000301.000100\"}")
+    assert r.has(removed(id)) && r.chat(GENERAL).preview == "one" && r.chat(GENERAL).unread == 1
+}
+
+test "a chat that the user reads has no unread count" {
+    let r = linked()
+    r.live("C1", "1700000300.000100", "one")
+    r.ask(.View { conversation: .Some(GENERAL), topic: .None })
+    assert r.chat(GENERAL).unread == 0
+    r.live("C1", "1700000301.000100", "two")
+    assert r.chat(GENERAL).unread == 0
+    r.ask(.View { conversation: .None, topic: .None })
+    r.live("C1", "1700000302.000100", "three")
+    assert r.chat(GENERAL).unread == 1
+    r.ask(.MarkRead { conversation: GENERAL })
+    assert r.chat(GENERAL).unread == 0
+    r.clear()
+    r.ask(.MarkRead { conversation: GENERAL })
+    assert r.events.is_empty()
+}
+
+test "a send shows the message that Slack made" {
+    let r = linked()
+    r.ask(send("a < \"b\"", 7))
+    let request = r.sent[0].clone()
+    assert request.method == "POST" && request.body == std.bytes.of_str("{\"channel\":\"C1\",\"text\":\"a < \\\"b\\\"\"}")
+    r.reply("chat.postMessage", "{\"ok\":true,\"channel\":\"C1\",\"ts\":\"1700000400.000100\",\"message\":{\"text\":\"a &lt; \\\"b\\\"\"}}")
+    r.name("UBOT", "thinwire")
+    let row = r.messages()[0].clone()
+    assert row.outbound && row.body == "a < \"b\"" && row.sender == "thinwire"
+    assert r.at(.SendAccepted { conversation: GENERAL, request: 7 }) < r.at(.Message { message: row })
+    assert r.chat(GENERAL).preview == "a < \"b\"" && r.chat(GENERAL).unread == 0
+    r.clear()
+    // Socket Mode brings the same message.
+    r.event(live_json("C1", "1700000400.000100", "UBOT", "a &lt; b", ""))
+    assert r.messages()[0].arrival == .History
+    r.ask(.Resend { conversation: GENERAL, message: "slack:C1:1700000400000100", request: 8 })
+    assert r.waits("chat.postMessage")
+    r.ask(.Resend { conversation: GENERAL, message: "slack:C1:5", request: 9 })
+    assert r.has(.SendRejected { conversation: GENERAL, request: 9 })
+}
+
+test "a rate limit waits and tries again" {
+    let r = linked()
+    r.ask(send("x", 1))
+    let id = r.sent[0].id
+    r.answer("chat.postMessage", 429, [tw.Header { name: "retry-after", value: "3" }], "")
+    assert r.did(.Timer { id, after_ms: 4000 }) && r.sent.is_empty()
+    r.wake(.Timer { id })
+    for _ in 0..2 {
+        r.answer("chat.postMessage", 429, [], "")
+        r.wake(.Timer { id })
+    }
+    assert !r.has(.SendRejected { conversation: GENERAL, request: 1 })
+    r.answer("chat.postMessage", 429, [], "")
+    assert r.has(.SendRejected { conversation: GENERAL, request: 1 })
+    assert r.has(.Failed { conversation: .None, detail: "Slack rate limit; try again soon." }) && !r.has(.Link { state: .Unlinked })
+}
+
+test "a refused post closes the channel until Slack takes one" {
+    let r = linked()
+    r.ask(send("x", 1))
+    r.refuse("chat.postMessage", "not_in_channel")
+    assert r.has(.Notice { text: NOT_IN_CHANNEL }) && !r.chat(GENERAL).writable
+    r.ask(.LoadChats)
+    r.reply("conversations.list", LIST)
+    assert !r.chat(GENERAL).writable && r.chat(PRIVATE).writable
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.reply("conversations.info?channel=C1", "{\"ok\":true,\"channel\":{\"id\":\"C1\",\"name\":\"general\",\"is_member\":true}}")
+    r.reply("conversations.history", page_json([], false))
+    assert r.chat(GENERAL).writable && r.has(LOADED)
+}
+
+test "a policy of the workspace closes every channel and opens them again" {
+    let r = linked()
+    r.ask(send("x", 1))
+    r.refuse("chat.postMessage", "restricted_action")
+    assert !r.chat(GENERAL).writable && !r.chat(PRIVATE).writable
+    r.live("C9", "1700000300.000100", "new")
+    assert !r.chat("slack:C9").writable
+    r.ask(.LoadChats)
+    r.reply("conversations.list", "{\"ok\":true,\"channels\":[{\"id\":\"C1\",\"name\":\"general\",\"is_member\":true},{\"id\":\"G1\",\"name\":\"g\",\"is_private\":true,\"is_member\":true},{\"id\":\"C9\",\"name\":\"new\",\"is_member\":true},{\"id\":\"C7\",\"name\":\"quiet\",\"is_member\":true,\"is_read_only\":true}]}")
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.reply("conversations.info", "{\"ok\":true,\"channel\":{\"id\":\"C1\",\"is_member\":true}}")
+    r.reply("conversations.history", page_json([], false))
+    assert r.chat(GENERAL).writable && r.chat(PRIVATE).writable && r.chat("slack:C9").writable && !r.chat("slack:C7").writable
+}
+
+// Files.
+
+const CLIP: str = "{\"type\":\"message\",\"subtype\":\"file_share\",\"channel\":\"C1\",\"ts\":\"1700000300.000100\",\"user\":\"UBOT\",\"username\":\"x\",\"text\":\"\",\"files\":[{\"mimetype\":\"audio/webm\",\"name\":\"audio_message.webm\",\"url_private\":\"https://files.slack.com/a\"},{\"mimetype\":\"image/gif\",\"name\":\"cat.gif\",\"url_private\":\"https://files.slack.com/v\"}]}"
+
+fn with_clip() -> (Rig, i64, i64) {
+    let r = linked()
+    r.event(CLIP)
+    let row = r.messages()[0].clone()
+    assert row.body == "[voice message]"
+    let (audio, video) = (0i64, 0i64)
+    if row.audio is .Some(a) { audio = a.file }
+    if row.video is .Some(v) {
+        video = v.file
+        assert v.clip == .Gif
+    }
+    r.clear()
+    (r, audio, video)
+}
+
+test "a voice file downloads with the token into the private folder" {
+    let (r, audio, video) = with_clip()
+    r.ask(.DownloadVoice { file: audio })
+    r.ask(.DownloadVoice { file: audio })
+    assert r.sent.len() == 1
+    let request = r.sent[0].clone()
+    assert request.url == "https://files.slack.com/a" && request.save_as == "/c/slack/voice/$audio.audio" && request.max_bytes == VOICE_MAX && request.public_only && request.redirects == 0
+    assert request.headers.contains(tw.Header { name: "Authorization", value: "Bearer $BOT" })
+    r.reply("files.slack.com/a", "")
+    assert r.has(.VoiceReady { file: audio, path: "/c/slack/voice/$audio.audio" })
+    r.ask(.DownloadVideo { file: video })
+    r.answer("files.slack.com/v", 404, [], "")
+    assert r.has(.VideoFailed { file: video })
+    r.ask(.DownloadVoice { file: 5 })
+    assert r.has(.VoiceFailed { file: 5, stop: .Unplayable })
+}
+
+test "a download that ends after the unlink leaves no file" {
+    let (r, audio, _) = with_clip()
+    r.ask(.DownloadVoice { file: audio })
+    r.ask(.Unlink)
+    assert r.has(.VoiceFailed { file: audio, stop: .Unplayable })
+    r.clear()
+    r.reply("files.slack.com/a", "")
+    assert r.did(.Delete { paths: ["/c/slack/voice/$audio.audio"] }) && r.events.is_empty()
+}
+
+test "a missing file scope has its own words" {
+    let (r, audio, _) = with_clip()
+    r.ask(.DownloadVoice { file: audio })
+    r.answer("files.slack.com/a", 403, [], "")
+    assert r.has(.VoiceFailed { file: audio, stop: .SlackFilesDenied })
+    r.clear()
+    r.ask(.DownloadVoice { file: audio })
+    r.answer("files.slack.com/a", 200, [tw.Header { name: "content-type", value: "application/json; charset=utf-8" }], "")
+    let path = "/c/slack/voice/$audio.audio"
+    assert r.did(.TakeFile { path: path.clone() }) && r.events.is_empty()
+    r.wake(.FileTaken { path, bytes: std.bytes.of_str("{\"ok\":false,\"error\":\"missing_scope\"}") })
+    assert r.has(.VoiceFailed { file: audio, stop: .SlackFilesDenied })
+}
+
+// Socket Mode.
+
+test "the socket comes back" {
+    let r = linked()
+    let first = r.a.socket.main
+    r.line("{\"type\":\"disconnect\",\"reason\":\"warning\"}")
+    assert r.did(.Timer { id: TIMER_SOCKET, after_ms: 1000 })
+    r.wake(.Timer { id: TIMER_SOCKET })
+    r.reply("apps.connections.open", "{\"ok\":true,\"url\":\"wss://wss.example/2\"}")
+    let second = r.a.socket.main
+    assert second != first && r.did(.WsOpen { id: second, url: "wss://wss.example/2" })
+    // The old socket still brings events until the new one says hello.
+    r.wake(.WsText { id: first, text: "{\"envelope_id\":\"e7\",\"type\":\"slash_commands\",\"payload\":{}}" })
+    assert r.did(.WsSend { id: first, text: "{\"envelope_id\":\"e7\"}" })
+    r.line("{\"type\":\"hello\"}")
+    assert r.did(.WsClose { id: first })
+    r.clear()
+    r.wake(.WsClosed { id: second })
+    r.wake(.Timer { id: TIMER_SOCKET })
+    let request = r.pull("apps.connections.open")
+    assert request.method == "POST" && request.headers.contains(tw.Header { name: "Authorization", value: "Bearer app-token-test" })
+    r.wake(.HttpFailed { id: request.id, error: "x" })
+    assert r.did(.Timer { id: TIMER_SOCKET, after_ms: 4000 })
+}
+
+test "an app token that Slack refuses turns live events off" {
+    let r = started(BOT, "bad")
+    r.reply("auth.test", IDENTITY)
+    assert !r.detail(.Ready).contains(NO_LIVE_EVENTS)
+    r.refuse("apps.connections.open", "invalid_auth")
+    assert r.detail(.Ready).contains(NO_LIVE_EVENTS) && !r.has(.Link { state: .Unlinked })
+}
+
+test "an event of another install gets no answer" {
+    let r = linked()
+    for ids in ["\"team_id\":\"T2\",\"api_app_id\":\"A1\"", "\"team_id\":\"T1\",\"api_app_id\":\"A2\""] {
+        r.line("{\"envelope_id\":\"e1\",\"type\":\"events_api\",\"payload\":{$ids,\"event\":{\"type\":\"app_uninstalled\"}}}")
+    }
+    assert r.effects.is_empty() && r.events.is_empty()
+    r.line("{\"envelope_id\":\"e2\",\"type\":\"events_api\",\"payload\":7}")
+    assert r.effects.len() == 1
+    r.wake(.WsText { id: 77777, text: "{\"envelope_id\":\"e3\",\"type\":\"x\"}" })
+    assert r.effects.len() == 1
+}
+
+// Odd input.
+
+fn odd_json(mut t: std.Tape, depth: u64) -> str {
+    let keys: [str; 32] = [
+        "ok", "error", "id", "name", "user", "ts", "text", "channel", "channels", "messages", "message", "type", "subtype", "files", "mimetype", "url_private", "members",
+        "is_im", "is_member", "is_private", "response_metadata", "next_cursor", "has_more", "thread_ts", "deleted_ts", "client_msg_id", "envelope_id", "payload", "event", "team_id",
+        "profile", "url",
+    ]
+    let plain: [str; 20] = [
+        "null", "true", "true", "false", "0", "-1", "1e308", "18446744073709551616", "\"\"", "\"C1\"", "\"U1\"", "\"1700000300.000100\"", "\"9223372036854775807.9\"", "\"message\"",
+        "\"message_changed\"", "\"message_deleted\"", "\"video/mp4\"", "\"https://files.slack.com/x\"", "\"<@U1> &lt; <\"", "\"\\ud800\"",
+    ]
+    if depth == 0 || t.pick(3) == 0 { return plain[t.pick(20)].clone() }
+    let list = t.bool()
+    let out = if list { "[" } else { "{" }
+    for i in 0..t.pick(6) {
+        if i > 0 { out.push(",") }
+        if !list { out.push("\"${keys[t.pick(32)]}\":") }
+        out.push(odd_json(mut t, depth - 1))
+    }
+    out.push(if list { "]" } else { "}" })
+    out
+}
+
+/// An answer that says that it is good, with odd parts.
+fn odd_answer(mut t: std.Tape) -> str {
+    let post = "{\"ts\":\"17000003${t.pick(90) + 10}.000100\",\"user\":\"U${t.pick(4)}\",\"text\":${odd_json(mut t, 0)},\"files\":${odd_json(mut t, 2)},\"subtype\":${odd_json(mut t, 0)}}"
+    match t.pick(6) {
+        0 => odd_json(mut t, 4)
+        1 => "{\"ok\":true,\"messages\":[$post,${odd_json(mut t, 2)}],\"has_more\":${odd_json(mut t, 0)}}"
+        2 => "{\"ok\":true,\"channels\":[{\"id\":\"C${t.pick(4)}\",\"is_member\":true,\"is_im\":${t.bool()},\"name\":${odd_json(mut t, 0)}},${odd_json(mut t, 2)}]}"
+        3 => IDENTITY
+        4 => "{\"ok\":true,\"ts\":\"17000004${t.pick(90) + 10}.1\",\"url\":\"wss://x\",\"user\":${odd_json(mut t, 2)},\"members\":${odd_json(mut t, 1)}}"
+        _ => "{\"ok\":false,\"error\":\"${["not_in_channel", "restricted_action", "token_revoked", "x"][t.pick(4)]}\"}"
+    }
+}
+
+/// No answer and no event stops the adapter, each request of the core gets one end, and no
+/// message of a chat with no row goes out live.
+test "odd answers never stop the adapter" (seed: u64, mut t: std.Tape) {
+    let r = if t.bool() { linked() } else { rig() }
+    let known: Vec<str> = [row.chat.id.clone() for row in r.a.rows]
+    let status: [u32; 6] = [200, 200, 200, 200, 429, 500]
+    let (sends, opens, olders) = (0u64, 0u64, 0u64)
+    for _ in 0..t.pick(40) {
+        match t.pick(12) {
+            0 => {
+                sends += 1
+                r.ask(send("x", sends))
+            }
+            1 => {
+                opens += 1
+                r.ask(.OpenChat { conversation: GENERAL })
+            }
+            2 => r.ask(if t.bool() { .LoadChats } else { .Connect })
+            3 => {
+                olders += 1
+                r.ask(.LoadOlder { conversation: GENERAL, topic: .None, before: "slack:C1:1700000300000100", cursor: .None })
+            }
+            4 => {
+                r.keys(["", BOT][t.pick(2)], ["", "app"][t.pick(2)])
+                r.secret("slack.oauth_state", "st")
+            }
+            5 => if t.pick(3) == 0 { r.ask(if t.bool() { .Disconnect } else { .Unlink }) }
+            6 => {
+                r.now += 1000
+                r.wake(.Timer { id: if t.bool() { 1 + t.pick(3) } else { 100 + t.pick(40) } })
+            }
+            7 => r.event(odd_json(mut t, 3))
+            8 => r.event("{\"type\":\"message\",\"channel\":\"C${t.pick(4)}\",\"ts\":\"17000003${t.pick(90) + 10}.000100\",\"user\":\"U${t.pick(3)}\",\"text\":${odd_json(mut t, 0)},\"files\":${odd_json(mut t, 2)}}")
+            9 => r.line(["{\"type\":\"hello\"}", "{\"type\":\"disconnect\"}", "x"][t.pick(3)])
+            _ => if !r.sent.is_empty() {
+                let request = r.sent.remove(t.pick(r.sent.len())) catch { std.NotFound {} => continue }
+                r.wake(.Http { id: request.id, status: status[t.pick(6)], headers: [], body: std.bytes.of_str(odd_answer(mut t)) })
+            }
+        }
+    }
+    r.ask(.Shutdown)
+    r.wake(.Timer { id: TIMER_END })
+    for e in r.events {
+        match e {
+            .SendAccepted { .. } | .SendRejected { .. } => sends = std.u64.saturating_sub(sends, 1)
+            .HistoryLoaded { .. } => opens = std.u64.saturating_sub(opens, 1)
+            .Failed { conversation: .Some(_), detail: _ } => opens = std.u64.saturating_sub(opens, 1)
+            .OlderLoaded { .. } => olders = std.u64.saturating_sub(olders, 1)
+            .Chat { chat } => if !known.contains(chat.id) { known.push(chat.id.clone()) }
+            .ChatRemoved { conversation } => {
+                assert known.contains(conversation)
+                known.retain { id => id != conversation }
+            }
+            .Message { message } => assert !(message.arrival is .Live) || known.contains(message.conversation)
+            _ => {}
+        }
+    }
+    assert "$sends $opens $olders ${known.len()}" == "0 0 0 0"
+    assert r.events[r.events.len() - 1] == .Stopped
+}

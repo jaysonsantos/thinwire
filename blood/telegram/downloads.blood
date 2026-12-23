@@ -1,0 +1,83 @@
+/// Files: photos, voice notes, videos, and documents. TDLib downloads them into its folder.
+namespace telegram
+
+/// Starts a download. A file that is on its way is not asked again.
+priv fn download(mut a: Adapter, file: i64, media: Media, mut out: tw.Out) {
+    if a.downloads.contains(file) || a.taken.any({ row => row.0 == file }) { return }
+    if !a.authorized || file <= 0 || file > 2147483647 { return download_failed(file, media, mut out) }
+    a.downloads.insert(file, Download { media })
+    let w = request("downloadFile")
+    w.field_i64("file_id", file)
+    w.field_i64("priority", 1)
+    w.field_i64("offset", 0)
+    w.field_i64("limit", 0)
+    w.field_bool("synchronous", false)
+    send(mut a, w, .Download { file }, mut out)
+}
+
+/// The answer to `downloadFile`: a file that does not load now failed.
+priv fn download_began(mut a: Adapter, file: i64, answer: std.json.DocNode, mut out: tw.Out) {
+    let _ = a.downloads.modify(file) { mut row => row.active = true }
+    note_file(mut a, file, answer, mut out)
+}
+
+/// `updateFile`. A state from before the download started is not a failure.
+priv fn on_file(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let .Some(file) = field(u, "file") else { return }
+    note_file(mut a, number_of(file, "id"), file, mut out)
+}
+
+priv fn note_file(mut a: Adapter, id: i64, file: std.json.DocNode, mut out: tw.Out) {
+    let .Some(row) = a.downloads.lookup(id) else { return }
+    let done = false
+    let loading = false
+    if field(file, "local") is .Some(local) {
+        done = flag_of(local, "is_downloading_completed")
+        loading = flag_of(local, "is_downloading_active")
+    }
+    if done {
+        a.downloads.remove(id)
+        download_done(mut a, id, row.media, local_path(file), mut out)
+    } else if loading {
+        let _ = a.downloads.modify(id) { mut row => row.active = true }
+    } else if row.active {
+        a.downloads.remove(id)
+        download_failed(id, row.media, mut out)
+    }
+}
+
+/// `path` is empty when TDLib gave no absolute path.
+priv fn download_done(mut a: Adapter, file: i64, media: Media, path: str, mut out: tw.Out) {
+    if path.is_empty() { return download_failed(file, media, mut out) }
+    match media {
+        .Photo => out.tell(.PhotoReady { file, path: path.clone(), bytes: [] })
+        .SecretPhoto => {
+            a.taken.push((file, path.clone()))
+            out.run(.TakeFile(path.clone()))
+        }
+        .Voice => out.tell(.VoiceReady { file, path: path.clone() })
+        .Video => out.tell(.VideoReady { file, path: path.clone() })
+        .Document => out.tell(.FileReady { file, path: path.clone() })
+    }
+}
+
+/// The host read a secret photo and deleted its file. TDLib forgets the file too.
+priv fn on_file_taken(mut a: Adapter, path: str, move bytes: Vec<u8>, mut out: tw.Out) {
+    let .Some(at) = a.taken.find_index({ row => row.1 == path }) else { return }
+    let .Some((file, _)) = a.taken.try_remove(at) else { return }
+    if a.stage is .Open {
+        let w = request("deleteFile")
+        w.field_i64("file_id", file)
+        send(mut a, w, .Nothing, mut out)
+    }
+    if bytes.is_empty() { out.tell(.PhotoFailed(file)) } else { out.tell(.PhotoReady { file, path: "", bytes: move bytes }) }
+}
+
+priv fn download_failed(file: i64, media: Media, mut out: tw.Out) {
+    match media {
+        .Photo | .SecretPhoto => out.tell(.PhotoFailed(file))
+        .Voice => out.tell(.VoiceFailed { file, stop: .Unplayable })
+        .Video => out.tell(.VideoFailed(file))
+        .Document => out.tell(.FileFailed(file))
+    }
+}

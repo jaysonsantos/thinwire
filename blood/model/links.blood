@@ -1,0 +1,199 @@
+/// Links and mentions in the text of a message, and the text of a search result.
+namespace tw
+
+const PREFIXES: [str; 3] = ["https://", "http://", "www."]
+
+/// The address that a click opens, or none when the app must not open it.
+/// Only `http` and `https`, with a host, no user name, and no white space or control character.
+pub fn openable_url(text: str) -> Option<str> {
+    let label = text.trim()
+    let url = if prefix_ignore_case(label, "www.") { "https://$label" } else { label }
+    let rest = if prefix_ignore_case(url, "https://") { url[8..] }
+        else if prefix_ignore_case(url, "http://") { url[7..] }
+        else { return .None }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 { return .None }
+        // The control characters U+0080 to U+009F.
+        if b == 0xC2 && url.byte(i + 1) < 0xA0 { return .None }
+    }
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let authority = rest[0..end]
+    if authority.is_empty() || authority.contains("@") || authority.contains("\\") || authority.starts_with(":") { return .None }
+    .Some(url)
+}
+
+fn prefix_ignore_case(text: str, prefix: str) -> bool {
+    text.len() >= prefix.len() && text.is_char_boundary(prefix.len())
+        && std.text.eq_ignore_ascii_case(text[0..prefix.len()], prefix)
+}
+
+/// The host of an address that `openable_url` gave.
+pub fn url_host(url: str) -> str {
+    let at = (url.find("://") ?? 0) + 3
+    if at > url.len() { return "" }
+    let end = url.len()
+    for i in at..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let host = url[at..end]
+    if host.starts_with("www.") { host[4..].clone() } else { host }
+}
+
+fn char_before(text: str, at: u64) -> Option<std.text.Char> {
+    if at == 0 { return .None }
+    .Some(text.decode_char(text.char_start_before(at)).c)
+}
+
+/// The first web address at or after `from`: its start and the length of its prefix.
+fn next_address(body: str, from: u64) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    for prefix in PREFIXES {
+        let search = from
+        loop {
+            let index = body.find_fold_from(prefix, search) catch { std.NotFound {} => break }
+            let boundary = match char_before(body, index) {
+                .Some(c) => !std.text.is_alphanumeric(c) && c != '/' && c != '.'
+                .None => true
+            }
+            if boundary {
+                let better = if best is .Some(b) { index < b.0 } else { true }
+                if better { best = .Some((index, prefix.len())) }
+                break
+            }
+            search = index + prefix.len()
+        }
+    }
+    best
+}
+
+fn trim_closing_marks(label: str) -> u64 {
+    let end = label.len()
+    while end > 0 {
+        let b = label.byte(end - 1)
+        let part = label[0..end]
+        let drop = match b {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_' => true
+            ')' => part.count("(") < part.count(")")
+            ']' => part.count("[") < part.count("]")
+            '}' => part.count("{") < part.count("}")
+            _ => false
+        }
+        if !drop { break }
+        end -= 1
+    }
+    end
+}
+
+/// The web addresses in a text.
+pub fn web_links(body: str) -> Vec<Link> {
+    let links: Vec<Link> = []
+    let cursor: u64 = 0
+    while cursor < body.len() {
+        let .Some(found) = next_address(body, cursor) else { break }
+        let (start, prefix) = found
+        let end = body.len()
+        for (at, c) in body[start..].char_indices() {
+            if std.text.is_whitespace(c) || c == '<' || c == '>' || c == '"' {
+                end = start + at
+                break
+            }
+        }
+        let len = trim_closing_marks(body[start..end])
+        if len > prefix && openable_url(body[start..start + len]) is .Some(url) {
+            links.push(Link { start, end: start + len, target: .Web(url) })
+        }
+        cursor = if end > start + prefix { end } else { start + prefix }
+    }
+    links
+}
+
+/// `links`, and each web address of the text that no link covers, in text order.
+pub fn with_web_links(body: str, move links: Vec<Link>) -> Vec<Link> {
+    let all = move links
+    for link in web_links(body) {
+        let covered = all.any { other => link.start < other.end && other.start < link.end }
+        if !covered { all.push(link.clone()) }
+    }
+    all.sort_by { a, b => a.start.cmp(b.start) }
+    all
+}
+
+/// The mentions that lie on the text: each starts with "@", and none overlaps the one before.
+pub fn mention_links(body: str, mentions: Vec<(u64, u64, Option<str>)>) -> Vec<Link> {
+    let links: Vec<Link> = []
+    let cursor: u64 = 0
+    for m in mentions {
+        let (start, end) = (m.0, m.1)
+        let valid = start >= cursor && start < end && end <= body.len()
+            && body.is_char_boundary(start) && body.is_char_boundary(end) && body.byte(start) == '@'
+        if valid {
+            links.push(Link { start, end, target: .Mention(m.2.clone()) })
+            cursor = end
+        }
+    }
+    links
+}
+
+const FOUND_TEXT_CHARS: u64 = 400
+const SNIPPET_LEAD: u64 = 10
+const SNIPPET_WHOLE: u64 = 32
+const SNIPPET_CHARS: u64 = 160
+
+/// Where the shown text starts, so that the match is near the start. `true` when text is cut before it.
+fn match_window(text: [std.text.Char], query: str, lead: u64) -> (u64, bool) {
+    let needle: Vec<std.text.Char> = [c for c in query.trim().lower().chars()]
+    if needle.is_empty() || needle.len() > text.len() { return (0, false) }
+    for at in 0..text.len() - needle.len() + 1 {
+        let same = true
+        for i in 0..needle.len() {
+            if std.text.lower_char(text[at + i]) != needle[i] {
+                same = false
+                break
+            }
+        }
+        if same {
+            if at <= lead { return (0, false) }
+            for i in at - lead..at {
+                if std.text.is_whitespace(text[i]) { return (i + 1, true) }
+            }
+            return (at - lead, true)
+        }
+    }
+    (0, false)
+}
+
+fn take_chars(text: [std.text.Char], from: u64, most: u64) -> str {
+    let out = ""
+    let end = if text.len() - from > most { from + most } else { text.len() }
+    for i in from..end { out.push_char(text[i]) }
+    out
+}
+
+/// The part of a long message that a search result keeps.
+pub fn cut_found(text: str, query: str) -> str {
+    let chars: Vec<std.text.Char> = [c for c in text.chars()]
+    let (start, _) = match_window(chars, query, FOUND_TEXT_CHARS / 4)
+    take_chars(chars, start, FOUND_TEXT_CHARS)
+}
+
+/// One line of a found message around the match.
+pub fn snippet(text: str, query: str) -> str {
+    let flat = std.text.join(text.split_whitespace(), " ")
+    let chars: Vec<std.text.Char> = [c for c in flat.chars()]
+    if chars.len() <= SNIPPET_WHOLE { return flat }
+    let (start, cut) = match_window(chars, query, SNIPPET_LEAD)
+    let line = take_chars(chars, start, SNIPPET_CHARS)
+    if cut { "…$line" } else { line }
+}

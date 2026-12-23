@@ -1,0 +1,189 @@
+/// Writes the lines of the app, byte for byte as the Rust app does.
+namespace helper
+
+/// Writes one JSON value. Each `put` adds a member to the open object.
+struct Writer {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    comma: bool = false
+}
+
+fn Writer.key(mut w: Writer, name: str) {
+    if w.comma { w.out.push_byte(',') }
+    std.json.push_str(mut w.out, name)
+    w.out.push_byte(':')
+    w.comma = true
+}
+
+/// Opens an object or a list with `mark`.
+fn Writer.open(mut w: Writer, mark: u8) {
+    w.out.push_byte(mark)
+    w.comma = false
+}
+
+fn Writer.close(mut w: Writer, mark: u8) {
+    w.out.push_byte(mark)
+    w.comma = true
+}
+
+/// Starts the next item of a list.
+fn Writer.item(mut w: Writer) {
+    if w.comma { w.out.push_byte(',') }
+    w.comma = true
+}
+
+fn Writer.put(mut w: Writer, name: str, value: str) {
+    w.key(name)
+    std.json.push_str(mut w.out, value)
+}
+
+fn Writer.put_u64(mut w: Writer, name: str, value: u64) {
+    w.key(name)
+    w.out.push_u64(value)
+}
+
+fn Writer.put_i64(mut w: Writer, name: str, value: i64) {
+    w.key(name)
+    w.out.push_i64(value)
+}
+
+fn Writer.put_bool(mut w: Writer, name: str, value: bool) {
+    w.key(name)
+    w.out.push_str(if value { "true" } else { "false" })
+}
+
+/// Writes `null` for none.
+fn Writer.put_opt(mut w: Writer, name: str, value: Option<str>) {
+    match value {
+        .Some(text) => w.put(name, text)
+        .None => {
+            w.key(name)
+            w.out.push_str("null")
+        }
+    }
+}
+
+fn Writer.put_strs(mut w: Writer, name: str, values: Vec<str>) {
+    w.key(name)
+    w.open('[')
+    for value in values {
+        w.item()
+        std.json.push_str(mut w.out, value)
+    }
+    w.close(']')
+}
+
+/// The text of the line, or none when it is over the size limit.
+fn Writer.line(w: Writer) -> Option<str> {
+    if w.out.len() > MAX_LINE_BYTES { return .None }
+    .Some(w.out.to_str() catch { std.Malformed { .. } => return .None })
+}
+
+/// Closes the session and ends the helper. The saved session stays.
+const SHUTDOWN_LINE: str = "{\"type\":\"shutdown\"}"
+
+/// The line of one command, with no line end, or none when it is over the size limit.
+fn encode_request(id: u64, kind: tw.Kind, command: WireCommand) -> Option<str> {
+    let w = Writer {}
+    w.open('{')
+    w.put("type", "request")
+    w.put_u64("id", id)
+    w.put("protocol", kind.key())
+    w.key("command")
+    w.open('{')
+    put_command(mut w, command)
+    w.close('}')
+    w.close('}')
+    w.line()
+}
+
+fn put_command(mut w: Writer, command: WireCommand) {
+    w.put("name", command.name())
+    match command {
+        .Connect | .Disconnect | .Unlink | .LoadChats | .AcceptGate | .CancelLink | .RetryStoreKey => {}
+        .OpenChat { conversation } | .MarkRead { conversation } => w.put("conversation_id", conversation)
+        .LoadOlder { conversation, before, cursor } => {
+            w.put("conversation_id", conversation)
+            w.put("before_message_id", before)
+            if cursor is .Some(at) { w.put_u64("store_cursor", at) } else { w.put_opt("store_cursor", .None) }
+        }
+        .SendText { conversation, body, request, reply_to } => {
+            w.put("conversation_id", conversation)
+            w.put("body", body)
+            w.put_u64("request", request)
+            if reply_to is .Some(id) { w.put("reply_to", id) }
+        }
+        .Delete { conversation, message, for_everyone } => {
+            w.put("conversation_id", conversation)
+            w.put("message_id", message)
+            w.put_bool("for_everyone", for_everyone)
+        }
+        .React { conversation, message, emoji, add } => {
+            w.put("conversation_id", conversation)
+            w.put("message_id", message)
+            w.put("emoji", emoji)
+            w.put_bool("add", add)
+        }
+        .Resend { conversation, message, request } => {
+            w.put("conversation_id", conversation)
+            w.put("message_id", message)
+            w.put_u64("request", request)
+        }
+        .SendMedia { conversation, files, caption, request } => {
+            w.put("conversation_id", conversation)
+            w.key("files")
+            w.open('[')
+            for file in files {
+                w.item()
+                w.open('{')
+                w.put("path", file.path)
+                w.put("kind", if file.kind is .Photo { "photo" } else { "video" })
+                w.close('}')
+            }
+            w.close(']')
+            w.put("caption", caption)
+            w.put_u64("request", request)
+        }
+        .View { conversation } => w.put_opt("conversation_id", conversation)
+        .Forward { from, messages, to } => {
+            w.put("from_conversation_id", from)
+            w.put_strs("message_ids", messages)
+            w.put("to_conversation_id", to)
+        }
+        .SetAutoDownload { on } => w.put_bool("on", on)
+        .DownloadVoice { file } | .DownloadVideo { file } | .DownloadDocument { file } => {
+            w.put_i64("file_id", file.to_i64())
+        }
+        .BeginLink { generation, phone } => {
+            w.put_u64("generation", generation)
+            w.put_opt("phone", phone)
+        }
+    }
+}
+
+/// The name of the command on the wire. It has no user data.
+fn WireCommand.name(c: WireCommand) -> str {
+    match c {
+        .Connect => "connect"
+        .Disconnect => "disconnect"
+        .Unlink => "unlink"
+        .LoadChats => "load_chats"
+        .OpenChat { .. } => "open_chat"
+        .LoadOlder { .. } => "load_older_messages"
+        .SendText { .. } => "send_text"
+        .Delete { .. } => "delete_message"
+        .React { .. } => "react"
+        .Resend { .. } => "resend_message"
+        .SendMedia { .. } => "send_media"
+        .View { .. } => "view_chat"
+        .MarkRead { .. } => "mark_read"
+        .Forward { .. } => "forward_messages"
+        .SetAutoDownload { .. } => "set_auto_download"
+        .DownloadVoice { .. } => "download_voice"
+        .DownloadVideo { .. } => "download_video"
+        .DownloadDocument { .. } => "download_document"
+        .AcceptGate => "acknowledge_gate"
+        .BeginLink { .. } => "begin_link"
+        .CancelLink => "cancel_link"
+        .RetryStoreKey => "retry_store_key"
+    }
+}

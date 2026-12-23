@@ -1,0 +1,129 @@
+namespace telegram
+
+/// The content `json` of a message.
+fn mapped(json: str) -> Mapped {
+    let doc = std.json.Doc.parse(quoted("{'content':$json}")) catch { std.json.Bad { .. } => return label("not JSON") }
+    map_content(doc.root(), "content")
+}
+
+fn local(id: i64, path: str) -> str {
+    "{'id':$id,'size':9,'local':{'path':'$path','is_downloading_completed':${!path.is_empty()}}}"
+}
+
+test "a text keeps the links of its entities" {
+    let m = mapped("{'@type':'messageText','text':{'text':'😀 see here and a.example','entities':[{'offset':3,'length':8,'type':{'@type':'textEntityTypeTextUrl','url':'https://b.example/x'}},{'offset':16,'length':9,'type':{'@type':'textEntityTypeUrl'}}]}}")
+    assert m.content.body == "😀 see here and a.example" && !m.scan
+    assert m.content.links == [
+        tw.Link { start: 5, end: 13, target: .Web("https://b.example/x") },
+        tw.Link { start: 18, end: 27, target: .Web("https://a.example") },
+    ]
+}
+
+test "a text with no entities can be scanned, and its plain addresses are links at once" {
+    let m = mapped("{'@type':'messageText','text':{'text':'go https://a.example/b now','entities':[]}}")
+    assert m.scan && m.content.links == [tw.Link { start: 3, end: 22, target: .Web("https://a.example/b") }]
+}
+
+test "a photo keeps its sizes, its spoiler, and its caption" {
+    let m = mapped("{'@type':'messagePhoto','has_spoiler':true,'caption':{'text':'sea'},'photo':{'minithumbnail':{'data':'AQID'},'sizes':[{'width':90,'height':60,'photo':${local(7, "")}},{'width':900,'height':600,'photo':${local(8, "/f/8.jpg")}}]}}")
+    let .Some(photo) = m.content.photo else { assert false; return }
+    assert m.content.body == "sea" && photo.width == 900 && photo.height == 600 && photo.spoiler && !photo.secret
+    assert photo.mini == [1, 2, 3]
+    assert photo.sizes.len() == 2 && photo.sizes[0].file == .Some(7) && photo.sizes[1].path == "/f/8.jpg"
+    assert mapped("{'@type':'messagePhoto','photo':{}}").preview == "Photo"
+}
+
+test "a secret photo gives no path" {
+    let m = mapped("{'@type':'messagePhoto','is_secret':true,'photo':{'sizes':[{'width':9,'height':6,'photo':${local(7, "/f/7.jpg")}}]}}")
+    let .Some(photo) = m.content.photo else { assert false; return }
+    assert photo.secret && photo.sizes[0].path == ""
+}
+
+test "stickers" {
+    let still = mapped("{'@type':'messageSticker','sticker':{'emoji':'🐱','width':512,'height':256,'format':{'@type':'stickerFormatWebp'},'sticker':${local(4, "")}}}")
+    let .Some(photo) = still.content.photo else { assert false; return }
+    assert still.content.body == "🐱" && still.preview == "🐱 Sticker"
+    assert photo.width == 192 && photo.height == 96 && photo.sizes[0].file == .Some(4)
+    assert still.content.video is .None
+
+    let moving = mapped("{'@type':'messageSticker','sticker':{'emoji':'🐱','width':512,'height':512,'format':{'@type':'stickerFormatWebm'},'sticker':${local(4, "")},'thumbnail':{'width':128,'height':128,'format':{'@type':'thumbnailFormatJpeg'},'file':${local(5, "")}}}}")
+    let .Some(video) = moving.content.video else { assert false; return }
+    assert video.clip is .Note && video.file == 4 && video.width == 192
+
+    let vector = mapped("{'@type':'messageSticker','sticker':{'emoji':'','format':{'@type':'stickerFormatTgs'},'sticker':${local(4, "")}}}")
+    assert vector.content.photo is .None && vector.content.body == "Sticker"
+}
+
+test "clips" {
+    let video = mapped("{'@type':'messageVideo','caption':{'text':''},'video':{'duration':12,'width':640,'height':360,'video':${local(4, "/f/4.mp4")}}}")
+    assert video.content.body == "Video"
+    assert video.content.video == .Some(tw.Video { secs: 12, width: 640, height: 360, file: 4, path: "/f/4.mp4", clip: .File })
+    let gif = mapped("{'@type':'messageAnimation','animation':{'duration':2,'width':64,'height':36,'animation':${local(4, "")}}}")
+    let .Some(clip) = gif.content.video else { assert false; return }
+    assert clip.clip is .Gif && gif.preview == "Animation"
+    let note = mapped("{'@type':'messageVideoNote','video_note':{'duration':2,'length':384,'video':${local(4, "")}}}")
+    let .Some(round) = note.content.video else { assert false; return }
+    assert round.clip is .Note && round.width == 384 && round.height == 384
+    let secret = mapped("{'@type':'messageVideo','is_secret':true,'video':{'video':${local(4, "")}}}")
+    assert secret.content.video is .None && secret.content.body == "Video"
+}
+
+test "audio" {
+    let voice = mapped("{'@type':'messageVoiceNote','voice_note':{'duration':5,'voice':${local(4, "")}}}")
+    assert voice.content.body == "Voice message" && voice.content.audio == .Some(tw.Audio { secs: 5, file: 4 })
+    assert mapped("{'@type':'messageAudio','caption':{'text':'song'},'audio':{'duration':5,'audio':${local(4, "")}}}").content.body == "song"
+}
+
+test "a document shows its name with no folder" {
+    let m = mapped("{'@type':'messageDocument','document':{'file_name':'../a/b\\\\c.pdf','mime_type':'application/pdf','document':${local(4, "")}}}")
+    let .Some(file) = m.content.file else { assert false; return }
+    assert file.name == "c.pdf" && file.size == 9 && file.file == 4 && m.preview == "c.pdf" && m.content.body == ""
+    assert base_name("a/") == "File" && base_name(" x\n.txt ") == "x .txt"
+    let gif = mapped("{'@type':'messageDocument','document':{'file_name':'a.gif','mime_type':'image/gif','document':${local(4, "")}}}")
+    let .Some(clip) = gif.content.video else { assert false; return }
+    assert clip.clip is .Gif && gif.content.file is .Some(_)
+}
+
+test "labels" {
+    let cases: Vec<(str, str)> = [
+        ("{'@type':'messageAnimatedEmoji','emoji':'🎉'}", "🎉"),
+        ("{'@type':'messageDice','emoji':'🎲','value':4}", "🎲 4"),
+        ("{'@type':'messageDice','emoji':'🎲','value':0}", "🎲"),
+        ("{'@type':'messageCall','duration':75}", "Call, 1:15"),
+        ("{'@type':'messageCall','is_video':true,'discard_reason':{'@type':'callDiscardReasonMissed'}}", "Video call, not answered"),
+        ("{'@type':'messageCall','discard_reason':{'@type':'callDiscardReasonDeclined'}}", "Call, declined"),
+        ("{'@type':'messageLocation'}", "Location"),
+        ("{'@type':'messageContact','contact':{'first_name':'Ada','last_name':''}}", "Contact: Ada"),
+        ("{'@type':'messagePoll','poll':{'question':{'text':'Tea?'}}}", "Poll: Tea?"),
+        ("{'@type':'messageUnheardOf'}", "Message"),
+        ("null", "Message"),
+        ("[]", "Message"),
+    ]
+    for (json, text) in cases {
+        let m = mapped(json)
+        assert m.content.body == text && m.preview == text
+    }
+}
+
+test "a link card opens only a web address" {
+    let card = "'type':{'@type':'linkPreviewTypeVideo','cover':{'sizes':[{'width':9,'height':6,'photo':${local(7, "")}}]}},'site_name':'Site','title':' A  title ','description':{'text':'About'}"
+    let m = mapped("{'@type':'messageText','text':{'text':'x'},'link_preview':{'url':'https://a.example/v',$card}}")
+    let .Some(preview) = m.content.preview else { assert false; return }
+    assert preview.video && preview.title == "A title" && preview.url == "https://a.example/v" && preview.photo is .Some(_)
+    let odd = mapped("{'@type':'messageText','text':{'text':'x'},'link_preview':{'url':'javascript:1',$card}}")
+    assert odd.content.preview is .None
+}
+
+test "buttons under a message, and over the compose field" {
+    let row = "[{'text':'Go','type':{'@type':'inlineKeyboardButtonTypeCallback','data':'QQ=='}},{'text':'Web','type':{'@type':'inlineKeyboardButtonTypeUrl','url':'a.example'}},{'text':'Bad','type':{'@type':'inlineKeyboardButtonTypeUrl','url':'tg://x'}},{'text':'Copy','type':{'@type':'inlineKeyboardButtonTypeCopyText','text':'code'}},{'text':'Pay','type':{'@type':'inlineKeyboardButtonTypeBuy'}}]"
+    let doc = std.json.Doc.parse(quoted("{'reply_markup':{'@type':'replyMarkupInlineKeyboard','rows':[$row]}}"))?
+    let .Some(keyboard) = inline_keyboard(doc.root()) else { assert false; return }
+    let presses: Vec<tw.Press> = [button.press.clone() for button in keyboard.rows[0]]
+    assert presses == [.Callback("QQ=="), .Url("https://a.example"), .Unsupported, .Copy("code"), .Unsupported]
+    assert reply_keyboard(doc.root()) is .None
+
+    let doc = std.json.Doc.parse(quoted("{'id':9,'chat_id':5,'reply_markup':{'@type':'replyMarkupShowKeyboard','one_time':true,'rows':[[{'text':'Yes','type':{'@type':'keyboardButtonTypeText'}},{'text':'Phone','type':{'@type':'keyboardButtonTypeRequestPhoneNumber'}}]]}}"))?
+    let .Some(reply) = reply_keyboard(doc.root()) else { assert false; return }
+    assert reply.one_time && reply.message == "telegram:5:9"
+    assert reply.keyboard.rows[0][0].press is .SendText && reply.keyboard.rows[0][1].press is .Unsupported
+}

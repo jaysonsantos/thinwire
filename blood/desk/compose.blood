@@ -1,0 +1,284 @@
+/// The bar under the messages: who types, the buttons of a bot, the selection, the reply, the files,
+/// and the field.
+namespace desk
+
+/// The list of names after "@".
+struct Mention {
+    /// Where the "@" is, while the list shows.
+    open: Option<u64> = .None
+    /// Escape closed the list for this "@".
+    closed: Option<u64> = .None
+    query: str = ""
+    row: u64 = 0
+}
+
+const MENTION_ROWS: u64 = 6
+
+/// The bar at the bottom of `at`. Gives its height.
+fn compose_bar(c: core.Core, mut u: Ui, mut p: Painter, pane: core.Pane, r: core.ChatRef, right: bool, at: ui.Rect) -> f32 needs { ui.WindowHost } {
+    if pane.retained is .Some(_) { return 0.0 }
+    let mine = right == c.right
+    let sending_off = pane.account.kind is .Signal && c.linker(.Signal).removed && c.linker(.Signal).account == pane.account
+    let closed = c.topic_closed(pane)
+    let row = c.chat(r)
+    let open = !closed && !sending_off && row.writable
+    let f: Field = .Compose(right)
+    let i = u.typed(f)
+    u.fields[i].e.sync(c.compose(pane))
+    let x = at.x + INSET
+    let w = std.f32.max(at.w - 2.0 * INSET, 80.0)
+    let field_w = std.f32.max(w - 46.0 - S, 40.0)
+
+    // The heights, from the bottom.
+    let para = p.ink.lines(u.fields[i].e.text, BODY, REGULAR, field_w - 2.0 * L)
+    let lines = std.f32.clamp(p.ink.paras[para].lines.to_f32(), 1.0, 5.0)
+    let field_h = lines * line_h(BODY) + 26.0
+    let typing = c.typing_line(pane)
+    let keys = c.reply_keyboard(pane)
+    let keys_h: f32 = if keys is .Some(k) { std.f32.min(keyboard_h(k.keyboard), 3.0 * 39.0) + 6.0 } else { 0.0 }
+    let answer = if mine && c.button_notice is .Some(n) { n.account == pane.account && pane.chat == .Some(n.chat.clone()) } else { false }
+    let answer_h: f32 = if answer && c.button_notice is .Some(n) {
+        let para = p.ink.lines(n.text, BODY, REGULAR, w - 100.0)
+        p.ink.paras[para].h() + 2.0 * S + 12.0
+    } else { 0.0 }
+    let picked = pane.selected.len()
+    let files = c.files(pane)
+    let replies = pane.editing is .Some(_) || pane.reply is .Some(_)
+    let tray = files_h(mut p, files, w)
+    let note = if mine { c.attach_note.clone() } else { "" }
+    let above = (if typing is .Some(_) { 21.0 } else { 0.0 }) + answer_h + keys_h + (if picked > 0 { 42.0 } else { 0.0 })
+        + (if replies { 46.0 } else { 0.0 }) + tray + (if note.is_empty() { 0.0 } else { 21.0 }) + (if closed { 26.0 } else { 0.0 })
+    let whole = 1.0 + 14.0 + above + field_h + 14.0
+    let top = at.y + at.h - whole
+    p.group(ui.Rect.new(at.x, top, at.w, whole))
+    p.fill(ui.Rect.new(at.x, top, at.w, whole), p.pal.bg, 0.0)
+    p.fill(ui.Rect.new(at.x, top, at.w, 1.0), p.pal.border, 0.0)
+    p.zone(ui.Rect.new(at.x, top, at.w, whole), .Nothing, "", .Back)
+    let y = top + 1.0 + 14.0
+    if closed {
+        let _ = p.label(x, y - 4.0, w, "This topic is closed.", BODY, REGULAR, p.pal.text2)
+        y += 26.0
+    }
+    if typing is .Some(line) {
+        let _ = p.label(x, y, w, line, CAPTION, REGULAR, p.pal.text2)
+        y += 21.0
+    }
+    if answer && c.button_notice is .Some(n) {
+        let box = ui.Rect.new(x, y, w, answer_h - 12.0)
+        p.frame(box, p.pal.surface, R_CARD, 1.0, p.pal.border_strong)
+        wrapped(mut p, x + M, y + S, w - 100.0, n.text, BODY, REGULAR, p.pal.text)
+        let _ = link_button(mut p, x + w - 50.0, y + S, if n.alert { "OK" } else { "Close" }, p.pal.accent, .Do(.CloseButtonNotice))
+        y += answer_h
+    }
+    if keys is .Some(k) {
+        keyboard(mut p, k.keyboard, k.message, .None, picked == 0, x, y, w)
+        y += keys_h
+    }
+    if picked > 0 {
+        let _ = p.label(x, y + 8.0, 200.0, "$picked selected", CAPTION, SEMIBOLD, p.pal.accent)
+        let cancel_w = p.label_w("Cancel", BUTTON, REGULAR) + 28.0
+        let forward_w = p.label_w("Forward…", BUTTON, REGULAR) + 28.0
+        let _ = text_button(mut p, x + w - cancel_w, y, "Cancel", .Do(.ClearSelection), true)
+        let _ = text_button(mut p, x + w - cancel_w - S - forward_w, y, "Forward…", .Do(.OpenForward { message: .None }), true)
+        y += 42.0
+    }
+    if replies {
+        let id = if pane.editing is .Some(e) { e.message.clone() } else { pane.reply.clone() ?? "" }
+        let editing = pane.editing is .Some(_)
+        let (who, text) = if c.row_at(pane, id) is .Some(k) { (c.rows(pane)[k].sender.clone(), first_line(c.rows(pane)[k].body)) } else { ("", "An older message") }
+        p.fill(ui.Rect.new(x, y, 3.0, 36.0), p.pal.accent, 1.0)
+        let _ = p.label(x + 3.0 + S, y, w - 60.0, if editing { "Edit message" } else { "Reply to $who" }, CAPTION, SEMIBOLD, p.pal.accent)
+        let _ = p.label(x + 3.0 + S, y + 21.0, w - 60.0, text, CAPTION, REGULAR, p.pal.text2)
+        let cross = ui.Rect.new(x + w - 24.0, y + 6.0, 24.0, 24.0)
+        icon_button(mut p, cross, .Cross, 24.0, p.pal.text2, .Do(if editing { .CancelEdit } else { .CancelReply }), if editing { "Cancel edit" } else { "Cancel reply" })
+        y += 46.0
+    }
+    if tray > 0.0 {
+        file_tray(mut p, files, x, y, w)
+        y += tray
+    }
+    if !note.is_empty() {
+        let _ = p.label(x, y, w, note, CAPTION, REGULAR, p.pal.warn)
+        y += 21.0
+    }
+    let media = c.inboxes[r.inbox].caps.sends_media && open
+    let hint = if c.open_topic(pane) is .Some(t) { "Message in ${t.name}" } else { "Message" }
+    let at_field = ui.Rect.new(x, y, field_w, field_h)
+    field(mut u, mut p, f, at_field, FieldLook { hint, name: if pane.editing is .Some(_) { "Edit message" } else { "Message" }, radius: R_FIELD, pad_x: L, pad_y: 13.0, lines: true, enabled: open })
+    let send = ui.Rect.new(x + w - 46.0, y + field_h - 42.0, 46.0, 40.0)
+    let can = c.can_send(pane)
+    if can || !media || pane.editing is .Some(_) || !c.compose(pane).is_empty() {
+        p.fill(send, if can { p.pal.accent } else { p.pal.surface }, 20.0)
+        p.icon(send, .Send, 18.0, if can { p.pal.on_accent } else { p.pal.text3 })
+        p.zone_with(send, .Do(.SendDraft), .Nothing, if pane.editing is .Some(_) { "Save edit" } else { "Send" }, .Button, can)
+    } else {
+        // An empty field has no text to send, so its button adds photos and videos.
+        p.fill(send, if p.hot(.PickFiles) { p.pal.hover } else { p.pal.surface }, 20.0)
+        p.icon(send, .Plus, 18.0, p.pal.text2)
+        p.tip(send, "Attach photos and videos")
+        p.zone(send, .PickFiles, "Attach photos and videos", .Button)
+    }
+    u.sides[if right { 1u64 } else { 0u64 }].field = at_field
+    whole
+}
+
+/// The height of the row of files.
+fn files_h(mut p: Painter, files: [tw.Outgoing], w: f32) -> f32 needs { ui.WindowHost } {
+    if files.is_empty() { return 0.0 }
+    let (x, rows): (f32, f32) = (0.0, 1.0)
+    for f in files {
+        let cw = chip_w(mut p, f, w)
+        if x > 0.0 && x + cw > w {
+            rows += 1.0
+            x = 0.0
+        }
+        x += cw + S
+    }
+    rows * 34.0 + XS
+}
+
+fn out_kind(f: tw.Outgoing) -> str { if f.kind is .Video { "Video" } else { "Photo" } }
+
+fn chip_w(mut p: Painter, f: tw.Outgoing, w: f32) -> f32 needs { ui.WindowHost } {
+    std.f32.min(p.label_w(out_kind(f), CAPTION, REGULAR) + std.f32.min(p.label_w(f.name, CAPTION, REGULAR), 180.0) + 2.0 * S + 2.0 * XS + 22.0, w)
+}
+
+fn file_tray(mut p: Painter, files: [tw.Outgoing], x: f32, y: f32, w: f32) needs { ui.WindowHost } {
+    let left = x
+    let top = y
+    for i in 0..files.len() {
+        let cw = chip_w(mut p, files[i], w)
+        if left > x && left + cw > x + w {
+            left = x
+            top += 34.0
+        }
+        let at = ui.Rect.new(left, top, cw, 28.0)
+        p.frame(at, p.pal.surface, R_CONTROL, 1.0, p.pal.border)
+        let used = p.label(left + S, top + 6.0, 60.0, out_kind(files[i]), CAPTION, REGULAR, p.pal.text3)
+        let _ = p.label(left + S + used + XS, top + 6.0, cw - used - 2.0 * S - 26.0, files[i].name, CAPTION, REGULAR, p.pal.text)
+        icon_button(mut p, ui.Rect.new(left + cw - 26.0, top + 3.0, 22.0, 22.0), .Cross, 18.0, p.pal.text2, .Do(.RemoveFile { at: i }), "Remove ${files[i].name}")
+        left += cw + S
+    }
+}
+
+/// The "@" before the caret and the letters after it, when they ask for a name.
+fn mention_token(text: str, caret: u64) -> Option<(u64, str)> {
+    let start: Option<u64> = .None
+    let i: u64 = 0
+    let free = true
+    while i < caret {
+        let c = text.decode_char(i)
+        if c.c == '@' && free { start = .Some(i) }
+        else if start is .Some(_) && !(std.text.is_alphanumeric(c.c) || c.c == '_') { start = .None }
+        free = std.text.is_whitespace(c.c)
+        i += c.len
+    }
+    match start {
+        .Some(at) => .Some((at, text[at + 1..caret].clone()))
+        .None => .None
+    }
+}
+
+/// How well a person fits what the user typed, or none.
+fn mention_rank(m: tw.Member, query: str) -> Option<u8> {
+    let name = m.name.lower()
+    let handle = if m.handle is .Some(h) { h.lower() } else { "" }
+    if name.starts_with(query) || handle.starts_with(query) { return .Some(0) }
+    for word in name.split_whitespace() { if word.starts_with(query) { return .Some(1) } }
+    if name.contains(query) || handle.contains(query) { .Some(2) } else { .None }
+}
+
+/// The people that fit, the best first.
+fn mention_matches(people: Vec<tw.Member>, query: str) -> Vec<tw.Member> {
+    let low = query.lower()
+    let out: Vec<tw.Member> = []
+    for rank in 0u8..3 {
+        for m in people { if out.len() < MENTION_ROWS && mention_rank(m, low) == .Some(rank) { out.push(m.clone()) } }
+    }
+    out
+}
+
+/// The names that show for the caret of the compose field.
+fn mention_rows(c: core.Core, mut u: Ui, pane: core.Pane, right: bool) -> Vec<tw.Member> {
+    let side: u64 = if right { 1 } else { 0 }
+    let f: Field = .Compose(right)
+    let i = u.typed(f)
+    u.sides[side].mention.open = .None
+    if u.field != .Some(f) || u.fields[i].e.has_span() { return [] }
+    let token = mention_token(u.fields[i].e.text, u.fields[i].e.at)
+    let .Some((at, query)) = token else {
+        u.sides[side].mention.closed = .None
+        return []
+    }
+    if u.sides[side].mention.closed == .Some(at) { return [] }
+    u.sides[side].mention.closed = .None
+    let found = mention_matches(c.members(pane), query)
+    if found.is_empty() { return [] }
+    if u.sides[side].mention.query != query {
+        u.sides[side].mention.query = query.clone()
+        u.sides[side].mention.row = 0
+    }
+    if u.sides[side].mention.row >= found.len() { u.sides[side].mention.row = found.len() - 1 }
+    u.sides[side].mention.open = .Some(at)
+    found
+}
+
+fn mention_list(c: core.Core, mut u: Ui, mut p: Painter, pane: core.Pane, right: bool) needs { ui.WindowHost } {
+    let people = mention_rows(c, mut u, pane, right)
+    if people.is_empty() { return }
+    let side: u64 = if right { 1 } else { 0 }
+    let under = u.sides[side].field
+    let marked = u.sides[side].mention.row
+    let h = people.len().to_f32() * 30.0 + 2.0 * XS
+    let at = ui.Rect.new(under.x, under.y - 14.0 - XS - h, 300.0 + 2.0 * XS, h)
+    p.group(ui.Rect.new(0.0, 0.0, u.w, u.h))
+    p.frame(at, p.pal.surface, R_CONTROL, 1.0, p.pal.border_strong)
+    p.zone(at, .Nothing, "", .Back)
+    for i in 0..people.len() {
+        let row = ui.Rect.new(at.x + XS, at.y + XS + i.to_f32() * 30.0, 300.0, 30.0)
+        let act: Act = .Mention(i)
+        if i == marked || p.hot(act) { p.fill(row, if i == marked { p.pal.selected } else { p.pal.hover }, R_CONTROL) }
+        let used = p.label(row.x + S, row.y + 6.0, 200.0, people[i].name, BODY, REGULAR, p.pal.text)
+        if people[i].handle is .Some(handle) { let _ = p.label(row.x + S + used + S, row.y + 8.0, 300.0 - used - 3.0 * S, "@$handle", CAPTION, REGULAR, p.pal.text3) }
+        p.zone(row, move act, "Mention ${people[i].name}", .Button)
+    }
+}
+
+/// Puts the name in the place of the "@" and its letters.
+fn App.complete_mention(mut a: App, row: u64) {
+    let right = a.core.right
+    let side: u64 = if right { 1 } else { 0 }
+    let people = mention_rows(a.core, mut a.ui, a.core.pane, right)
+    let .Some(at) = a.ui.sides[side].mention.open else { return }
+    if row >= people.len() { return }
+    let i = a.ui.typed(.Compose(right))
+    let end = a.ui.fields[i].e.at
+    if end < a.ui.fields[i].e.text.len() && a.ui.fields[i].e.text.byte(end) == ' ' { end += 1 }
+    a.ui.fields[i].e.remember(false)
+    a.ui.fields[i].e.put(at, end, "${people[row].mention()} ")
+    a.ui.sides[side].mention = Mention {}
+    let text = a.ui.fields[i].e.text.clone()
+    a.act(.SetDraft(text))
+}
+
+/// Random texts: a completed "@" is gone, and the text before and after it stays.
+test "a mention starts at a free @ and ends at the caret" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let parts: [str; 6] = ["@", "a", " ", "é", "_", "."]
+    let text = ""
+    for _ in 0..t.pick(12) { text.push(parts[t.pick(6)]) }
+    let caret = text.len()
+    let found = mention_token(text, caret)
+    if found is .Some((at, query)) {
+        assert text.byte(at) == '@'
+        assert "${text[0..at]}@$query" == text
+        assert at == 0 || std.text.is_whitespace(text.decode_char(at - 1).c)
+        assert !query.contains(" ") && !query.contains("@") && !query.contains(".")
+    } else {
+        // Every "@" at the start or after a space has something after it that ends the name.
+        let end = text.len()
+        while end > 0 && !(text.byte(end - 1) == ' ' || text.byte(end - 1) == '.') { end -= 1 }
+        let last = text[end..]
+        assert !(last.starts_with("@") && (end == 0 || text.byte(end - 1) == ' ') && !last[1..].contains("@"))
+    }
+}

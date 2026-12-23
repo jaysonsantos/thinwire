@@ -1,0 +1,30 @@
+/// `host`: runs the effects of the adapters and the services of the desktop. It is the only package
+/// with C code. Every thread lives in `c/`; Blood reads one queue. See README.md.
+///
+/// A program that uses it needs `Dep { name: "host", allow_ffi: true }` and `provide { host.Native }`.
+Package {
+    name: "host"
+    caps: []
+    test_caps: [.Env, .Fs, .Net, .Scheduler]
+    deps: [Dep { name: "tw" }]
+    test_deps: [Dep { name: "verify" }]
+    ffi: Ffi {
+        symbols: ["thinwire_host_*"]
+        linux: Link {
+            c_sources: [
+                "c/queue.c", "c/host.c", "c/io.c", "c/sockets.c", "c/files.c", "c/net.c", "c/td.c",
+                "c/keys.c", "c/desktop.c", "c/notify.c", "c/media.c",
+            ]
+            include_dirs: ["c"]
+            c_flags: [
+                "-std=c23", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-pthread",
+                "-I/usr/include/glib-2.0", "-I/usr/lib/glib-2.0/include",
+                "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include", "-I/usr/include/libsecret-1",
+                "-I/usr/include/gio-unix-2.0", "-I/usr/include/gstreamer-1.0",
+            ]
+            libs: [
+                "curl", "secret-1", "gio-2.0", "gobject-2.0", "glib-2.0", "gstreamer-1.0", "gstapp-1.0",
+            ]
+        }
+    }
+}

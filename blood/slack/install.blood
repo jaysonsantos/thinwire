@@ -1,0 +1,95 @@
+/// The install of the workspace app: the address for the browser, and what the browser brings back.
+namespace slack
+
+/// The port of the browser redirect.
+pub const PORT: u16 = 8976
+const CALLBACK_PATH: str = "/slack/oauth/callback"
+const REDIRECT: str = "http://127.0.0.1:8976/slack/oauth/callback"
+const AUTHORIZE: str = "https://slack.com/oauth/v2/authorize"
+const SCOPES: str = "channels:history,channels:read,chat:write,files:read,groups:history,groups:read,im:history,im:read,mpim:history,mpim:read,users:read"
+const HEX: str = "0123456789ABCDEF"
+
+/// `text` for a part of an address: each byte that is not plain is `%` and two digits.
+pub fn percent(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain {
+            out.push(text[i..i + 1])
+        } else {
+            let high = (b >> 4).to_u64()
+            let low = (b & 15).to_u64()
+            out.push("%")
+            out.push(HEX[high..high + 1])
+            out.push(HEX[low..low + 1])
+        }
+    }
+    out
+}
+
+/// The page where a person approves the app. The client secret is not in it.
+pub fn authorize_url(client: str, state: str) -> str {
+    "$AUTHORIZE?client_id=${percent(client)}&scope=${percent(SCOPES)}&redirect_uri=${percent(REDIRECT)}&state=${percent(state)}"
+}
+
+/// What a browser redirect means for an install.
+@derive(Eq, Show)
+pub enum Callback {
+    /// Not the answer to this install. The wait goes on.
+    Other
+    Code(str)
+    Refused(str)
+}
+
+const DECLINED: str = "The Slack install was cancelled in the browser."
+const MISSING_CODE: str = "slack oauth callback is missing the code"
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if is_digit(b) { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// `text` with its `%` parts as bytes, or none when one is not valid.
+pub fn unpercent(text: str) -> Option<str> {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        i += 1
+        if b == '%' {
+            if i + 2 > text.len() { return .None }
+            let high = hex_digit(text.byte(i)) ?? return .None
+            let low = hex_digit(text.byte(i + 1)) ?? return .None
+            b = high << 4 | low
+            i += 2
+        }
+        bytes.push(b)
+    }
+    let decoded = std.bytes.Bytes.from_vec(move bytes).into_str() catch { std.Malformed { .. } => return .None }
+    .Some(decoded)
+}
+
+/// Reads the path and query of a redirect. The state comes first: an answer with another state, or
+/// with none, is not an answer to this install, also when it says that the person declined.
+pub fn read_callback(target: str, state: str) -> Callback {
+    let mark = target.find("?") ?? return .Other
+    if target[0..mark] != CALLBACK_PATH || state.is_empty() { return .Other }
+    let (code, got, declined) = ("", "", false)
+    let query = target[mark + 1..].clone()
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let at = pair.find("=") ?? return .Other
+        let name = unpercent(pair[0..at]) ?? return .Other
+        let value = unpercent(pair[at + 1..]) ?? return .Other
+        if name == "code" { code = value }
+        else if name == "state" { got = value }
+        else if name == "error" && !value.is_empty() { declined = true }
+    }
+    if got != state { return .Other }
+    if declined { return .Refused(DECLINED) }
+    if code.is_empty() { return .Refused(MISSING_CODE) }
+    .Code(code)
+}

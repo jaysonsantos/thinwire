@@ -1,0 +1,186 @@
+namespace control
+
+fn refused(line: str) -> Option<Refusal> {
+    if parse_request(std.bytes.of_str(line).clone()) is .Err(r) { .Some(r) } else { .None }
+}
+
+fn request(line: str) -> Option<Command> {
+    if parse_request(std.bytes.of_str(line).clone()) is .Ok(c) { .Some(c.clone()) } else { .None }
+}
+
+test "a request line has the version and the command" {
+    let c = Command.Messages { account: "telegram", chat: "42", limit: .Some(5) }
+    assert request_line(c) == "{\"version\":1,\"command\":\"messages\",\"account\":\"telegram\",\"chat\":\"42\",\"limit\":5}"
+    assert request(request_line(c)) == .Some(c)
+    assert request_line(.Status) == "{\"version\":1,\"command\":\"status\"}"
+    assert request_line(.Chats {}) == "{\"version\":1,\"command\":\"chats\"}"
+    assert request_line(.UiKey { key: "Enter" }) == "{\"version\":1,\"command\":\"ui_key\",\"key\":\"Enter\"}"
+    assert request_line(.UiScroll { target: Target {}, dy: -300 }) == "{\"version\":1,\"command\":\"ui_scroll\",\"dx\":0,\"dy\":-300}"
+    assert request_line(.UiClick { target: Target { name: .Some("Send"), index: .Some(2) }, button: .Some("double") }) == "{\"version\":1,\"command\":\"ui_click\",\"name\":\"Send\",\"index\":2,\"button\":\"double\"}"
+}
+
+test "the lines of the Rust program" {
+    assert request("{\"version\":1,\"command\":\"send\",\"account\":\"telegram\",\"chat\":\"42\",\"text\":\"secret words\"}") == .Some(.Send { account: "telegram", chat: "42", text: "secret words" })
+    assert request("{\"version\":1,\"command\":\"ui_type\",\"text\":\"secret words\",\"name\":\"Message\",\"index\":1}") == .Some(.UiType { text: "secret words", target: Target { name: .Some("Message"), index: .Some(1) } })
+    assert request("{\"version\":1,\"command\":\"ui_scroll\",\"dy\":-300}") == .Some(.UiScroll { target: Target {}, dy: -300 })
+    assert request("{\"command\":\"chats\",\"later\":{\"a\":[1]},\"version\":1,\"account\":null}") == .Some(.Chats {})
+}
+
+test "a bad line and another version are refused" {
+    for line in ["show", "", "{\"version\":1}", "{\"version\":1,\"command\":\"send\",\"text\":\"x\"}", "{\"version\":1,\"command\":\"delete\"}", "{\"version\":1,\"command\":\"chats\",\"limit\":-1}", "{\"version\":1,\"command\":\"chats\",\"limit\":4294967296}"] {
+        assert refused(line) == .Some(.BadLine)
+    }
+    for line in ["{\"version\":2,\"command\":\"status\"}", "{\"command\":\"status\"}", "{\"version\":\"1\"}", "5", "[]"] {
+        assert refused(line) == .Some(.OtherVersion)
+    }
+    assert parse_request(b"\xff") == .Err(.BadLine)
+    assert Refusal.OtherVersion.text() == "This thinwire has control version 1. Use the thinwire program of the app that runs."
+}
+
+test "the switches" {
+    let click = Command.UiClick { target: Target { name: .Some("Send") } }
+    let send = Command.Send { account: "telegram", chat: "1", text: "hi" }
+    let every: Vec<Command> = [.Status, .Chats {}, .Messages { account: "telegram", chat: "x" }, .Screenshot, .UiTree, click.clone(), send.clone()]
+    for c in every { assert Switches { window: true, send: true }.refuse(c) == .Some(.Off) }
+    let on = Switches { on: true }
+    assert on.refuse(.Status) is .None && on.refuse(.Screenshot) is .None
+    assert on.refuse(click) == .Some(.WindowOff) && on.refuse(send) == .Some(.SendOff)
+    assert Switches { on: true, window: true }.refuse(send) == .Some(.SendOff)
+    assert Switches { on: true, window: true }.refuse(click) is .None && Switches { on: true, send: true }.refuse(send) is .None
+    assert Refusal.WindowOff.reply() == .Error { code: .WindowOff, message: "Window control is off. Turn it on in thinwire: Settings > Local control > Let the CLI and MCP use the window." }
+}
+
+test "reply lines" {
+    assert reply_line(Refusal.Off.reply()) == "{\"reply\":\"error\",\"code\":\"off\",\"message\":\"Local control is off. Turn it on in thinwire: Settings > Local control.\"}"
+    assert reply_line(.Done) == "{\"reply\":\"done\"}"
+    assert reply_line(.Messages { loaded: false, messages: [] }) == "{\"reply\":\"messages\",\"loaded\":false,\"messages\":[]}"
+    assert reply_line(.Messages { loaded: true, messages: [MessageInfo { id: "1", sender: "", text: "a\"b", outbound: true, sent_at: 5, edited: false, delivery: .Some("sent") }] })
+        == "{\"reply\":\"messages\",\"loaded\":true,\"messages\":[{\"id\":\"1\",\"sender\":\"\",\"text\":\"a\\\"b\",\"outbound\":true,\"sent_at\":5,\"edited\":false,\"delivery\":\"sent\"}]}"
+    let codes: Vec<(Code, str)> = [(.Off, "off"), (.BadRequest, "bad_request"), (.Version, "version"), (.NotFound, "not_found"), (.Closing, "closing"), (.Timeout, "timeout"), (.Unsupported, "unsupported"), (.WindowOff, "window_off"), (.SendOff, "send_off"), (.NotSent, "not_sent")]
+    for x in codes { assert std.json.encode(x.0) == "\"${x.1}\"" }
+}
+
+test "the replies of the Rust program" {
+    let shot = b"{\"reply\":\"screenshot\",\"width\":2,\"height\":1,\"pixels_per_point\":1.5,\"png_base64\":\"QUJD\"}"
+    assert parse_reply(shot) == .Ok(.Screenshot { width: 2, height: 1, pixels_per_point: 1.5, png_base64: "QUJD" })
+    let tree = b"{\"reply\":\"ui_tree\",\"widgets\":[{\"id\":7,\"role\":\"Button\",\"name\":\"Send\",\"x\":0.0,\"y\":1.25,\"width\":10.0,\"height\":3.0,\"focused\":false,\"disabled\":true,\"actions\":[\"click\"]}]}"
+    assert parse_reply(tree) == .Ok(.UiTree { widgets: [WidgetInfo { id: 7, role: "Button", name: "Send", x: 0.0, y: 1.25, width: 10.0, height: 3.0, focused: false, disabled: true, actions: ["click"] }] })
+    assert parse_reply([]) == .Err(.Ended) && parse_reply(b"{}") == .Err(.BadReply) && parse_reply(b"hi") == .Err(.BadReply)
+}
+
+test "no answer in time" {
+    assert Command.Status.no_answer() == .Error { code: .Timeout, message: "thinwire did not answer in time." }
+    assert Command.Send { account: "", chat: "", text: "" }.no_answer() == Refusal.SendUnknown.reply()
+    assert not_accepted(.Telegram) == .Error { code: .NotSent, message: "Telegram did not accept the message." }
+}
+
+test "rows" {
+    assert row_count(.None) == 50 && row_count(.Some(0)) == 0 && row_count(.Some(7)) == 7 && row_count(.Some(std.u32.MAX)) == 500
+}
+
+fn widget(id: u64, name: str) -> WidgetInfo {
+    WidgetInfo { id, role: "Button", name: name.clone(), x: 0.0, y: 0.0, width: 1.0, height: 1.0, focused: false, disabled: false, actions: [] }
+}
+
+test "the widget of a target" {
+    let list: Vec<WidgetInfo> = [widget(4, "Send"), widget(5, "Ada"), widget(6, "Send")]
+    assert find(list, Target {}) == .Ok(.None) && find(list, Target { index: .Some(3) }) == .Ok(.None)
+    assert find(list, Target { name: .Some("Send") }) == .Ok(.Some(0)) && find(list, Target { name: .Some("Send"), index: .Some(1) }) == .Ok(.Some(2))
+    assert find(list, Target { name: .Some("Send"), index: .Some(2) }) == .Err(.NoWidget) && find(list, Target { name: .Some("send") }) == .Err(.NoWidget)
+    assert find(list, Target { id: .Some(5), name: .Some("Send"), index: .Some(9) }) == .Ok(.Some(1)) && find(list, Target { id: .Some(1) }) == .Err(.NoWidget)
+}
+
+test "buttons and modifiers" {
+    assert parse_button(.None) == .Ok(.Primary) && parse_button(.Some("double")) == .Ok(.Double) && parse_button(.Some("left")) == .Err(.BadButton)
+    assert parse_modifiers(["Ctrl", "option"]) == .Ok(Held { ctrl: true, alt: true }) && parse_modifiers(["cmd", "shift"]) == .Ok(Held { command: true, shift: true })
+    assert parse_modifiers(["hyper"]) == .Err(.BadModifier)
+}
+
+fn maybe(mut t: std.Tape) -> Option<str> { if t.bool() { .Some(t.utf8(12)) } else { .None } }
+
+fn draw_target(mut t: std.Tape) -> Target {
+    Target { id: if t.bool() { .Some(t.draw<u64>()) } else { .None }, name: maybe(mut t), index: if t.bool() { .Some(t.draw<u32>()) } else { .None } }
+}
+
+fn draw_command(mut t: std.Tape) -> Command {
+    let limit: Option<u32> = if t.bool() { .Some(t.draw<u32>()) } else { .None }
+    match t.pick(10) {
+        0 => .Status
+        1 => .Chats { account: maybe(mut t), limit }
+        2 => .Messages { account: t.utf8(8), chat: t.utf8(8), limit }
+        3 => .Screenshot
+        4 => .Send { account: t.utf8(8), chat: t.utf8(8), text: t.utf8(40) }
+        5 => .UiTree
+        6 => .UiClick { target: draw_target(mut t), button: maybe(mut t) }
+        7 => .UiType { text: t.utf8(20), target: draw_target(mut t) }
+        8 => .UiKey { key: t.utf8(8), modifiers: [t.utf8(5) for _ in 0..t.pick(4)] }
+        _ => .UiScroll { target: draw_target(mut t), dx: t.draw<i32>(), dy: t.draw<i32>() }
+    }
+}
+
+fn draw_reply(mut t: std.Tape) -> Reply {
+    match t.pick(7) {
+        0 => .Status { version: t.draw<u32>(), accounts: [AccountInfo { account: t.utf8(8), name: t.utf8(8), state: "linked", unread: t.draw<u32>() } for _ in 0..t.pick(3)], unread: t.draw<u32>() }
+        1 => .Chats { chats: [ChatInfo { account: t.utf8(8), id: t.utf8(8), title: t.utf8(20), preview: t.utf8(20), unread: t.draw<u32>(), muted: t.bool(), group: t.bool(), last_at: t.draw<i64>() } for _ in 0..t.pick(3)] }
+        2 => .Messages { loaded: t.bool(), messages: [MessageInfo { id: t.utf8(8), sender: t.utf8(8), text: t.utf8(30), outbound: t.bool(), sent_at: t.draw<i64>(), edited: t.bool(), delivery: maybe(mut t), reply_to: maybe(mut t), media: maybe(mut t) } for _ in 0..t.pick(3)] }
+        3 => .Screenshot { width: t.draw<u32>(), height: t.draw<u32>(), pixels_per_point: t.pick(100).to_f32() / 7.0, png_base64: t.ascii(20) }
+        4 => .UiTree { widgets: [WidgetInfo { id: t.draw<u64>(), role: t.utf8(5), name: t.utf8(20), value: maybe(mut t), x: t.pick(9999).to_f32() / 3.0, y: 0.0, width: 1.5, height: 2.0, focused: t.bool(), disabled: t.bool(), actions: [t.utf8(5) for _ in 0..t.pick(3)] } for _ in 0..t.pick(3)] }
+        5 => .Done
+        _ => .Error { code: .NotSent, message: t.utf8(30) }
+    }
+}
+
+test "requests round trip" (seed: u64, mut t: std.Tape) {
+    let c = draw_command(mut t)
+    let line = request_line(c)
+    assert !line.contains("\n") && line.starts_with("{\"version\":1,\"command\":\"${c.name()}\"")
+    assert request(line) == .Some(c)
+}
+
+test "replies round trip" (seed: u64, mut t: std.Tape) {
+    let r = draw_reply(mut t)
+    let line = reply_line(r)
+    assert !line.contains("\n") && parse_reply(std.bytes.of_str(line).clone()) == .Ok(r)
+}
+
+/// Draws a line that is almost JSON: a good one with a few changed bytes, or any bytes.
+fn draw_line(mut t: std.Tape, good: str) -> Vec<u8> {
+    if t.pick(4) == 0 { return t.bytes(80) }
+    let line = std.bytes.of_str(good).clone()
+    let marks: Vec<u8> = b"{}[]\",:0-e\\\xff "
+    for _ in 0..1 + t.pick(3) {
+        if line.is_empty() { break }
+        let at = t.pick(line.len())
+        match t.pick(3) {
+            0 => line[at] = marks[t.pick(marks.len())]
+            1 => line.truncate(at)
+            _ => {
+                let _ = try line.remove(at)
+            }
+        }
+    }
+    line
+}
+
+test "any bytes are a request or a refusal" (seed: u64, mut t: std.Tape) {
+    let line = draw_line(mut t, request_line(draw_command(mut t)))
+    match parse_request(line) {
+        .Ok(c) => {
+            assert request(request_line(c)) == .Some(c)
+        }
+        .Err(r) => {
+            assert r is .BadLine | .OtherVersion
+        }
+    }
+}
+
+test "any bytes are a reply or an error" (seed: u64, mut t: std.Tape) {
+    let line = draw_line(mut t, reply_line(draw_reply(mut t)))
+    assert parse_reply(line) is .Ok(_) | .Err(.BadReply) | .Err(.Ended)
+}
+
+test "a line with deep brackets" {
+    let deep = "[".repeat(60000)
+    assert refused(deep) is .Some(_)
+    assert refused("{\"version\":1,\"command\":\"status\",\"x\":${deep}${"]".repeat(60000)}}") is .None | .Some(.BadLine)
+}

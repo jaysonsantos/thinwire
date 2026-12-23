@@ -1,0 +1,107 @@
+namespace control
+
+fn say(asked: str) -> str { if mcp_line(asked) is .Say { line } { line.clone() } else { "" } }
+
+fn command_of(line: str) -> Option<Command> { if mcp_line(line) is .Ask { command, .. } { .Some(command.clone()) } else { .None } }
+
+fn call(name: str, arguments: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${arguments}}}" }
+
+test "the handshake answers with the version of the client" {
+    let hi = say("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}}")
+    assert hi.starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"thinwire\",\"version\":\"0.1.0\"},\"instructions\":\"Tools for the thinwire desktop messenger of the user.")
+    let doc = std.json.Doc.parse(hi)?
+    assert (doc.root().get("result") ?? return assert false).get("instructions") is .Some(_)
+    let newer = say("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}")
+    assert newer.contains("\"id\":\"a\"") && newer.contains("\"protocolVersion\":\"2025-06-18\"")
+    assert say("{\"id\":2,\"method\":\"initialize\"}").contains("\"protocolVersion\":\"2025-06-18\"")
+}
+
+test "a notification gets no reply" {
+    for line in ["{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}", "", "  ", "{\"method\":\"ping\"}"] {
+        assert mcp_line(line) is .Quiet
+    }
+}
+
+test "ping, an unknown method, and a bad line get the JSON-RPC answer" {
+    assert say("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}") == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+    assert say("{\"id\":null,\"method\":\"ping\"}") == "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}"
+    assert say("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\"}") == "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"This server has tools only.\"}}"
+    assert say("not json") == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"The line is not JSON.\"}}"
+    assert say("{\"id\":[1]}") == "{\"jsonrpc\":\"2.0\",\"id\":[1],\"error\":{\"code\":-32600,\"message\":\"The message has no method.\"}}"
+}
+
+test "the read tools read and the other tools say that they act" {
+    let line = say("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}")
+    assert !line.contains("\n")
+    let doc = std.json.Doc.parse(line)?
+    let result = doc.root().get("result") ?? return assert false
+    let tools = result.get("tools") ?? return assert false
+    let names: Vec<str> = []
+    let each = tools.elems()
+    while each.next(tools) is .Some(tool) {
+        let name = text_of(tool, "name") ?? ""
+        let schema = tool.get("inputSchema") ?? return assert false
+        assert text_of(schema, "type") == .Some("object") && text_of(tool, "description") is .Some(_)
+        let hints = tool.get("annotations") ?? return assert false
+        let acts = name == "thinwire_send" || (name.starts_with("thinwire_ui_") && name != "thinwire_ui_tree")
+        assert (hints.get("readOnlyHint") ?? return assert false).as_bool() == .Some(!acts)
+        if acts { assert (hints.get("destructiveHint") ?? return assert false).as_bool() == .Some(true) }
+        names.push(name)
+    }
+    assert std.text.join(names, " ") == "thinwire_status thinwire_chats thinwire_messages thinwire_screenshot thinwire_send thinwire_ui_tree thinwire_ui_click thinwire_ui_type thinwire_ui_key thinwire_ui_scroll"
+}
+
+test "a tool call asks its command" {
+    let cases: Vec<(str, str, Command)> = [
+        ("thinwire_status", "null", .Status)
+        ("thinwire_chats", "{\"account\":\"telegram\",\"limit\":3}", .Chats { account: .Some("telegram"), limit: .Some(3) })
+        ("thinwire_chats", "{\"limit\":99999999999}", .Chats { limit: .Some(4294967295) })
+        ("thinwire_messages", "{\"account\":\"telegram\",\"chat\":\"42\"}", .Messages { account: "telegram", chat: "42" })
+        ("thinwire_screenshot", "{}", .Screenshot)
+        ("thinwire_send", "{\"account\":\"telegram\",\"chat\":\"42\",\"text\":\"hi\"}", .Send { account: "telegram", chat: "42", text: "hi" })
+        ("thinwire_ui_tree", "{}", .UiTree)
+        ("thinwire_ui_click", "{\"name\":\"Send\",\"button\":\"secondary\"}", .UiClick { target: Target { name: .Some("Send") }, button: .Some("secondary") })
+        ("thinwire_ui_type", "{\"text\":\"hi\",\"id\":9}", .UiType { text: "hi", target: Target { id: .Some(9) } })
+        ("thinwire_ui_key", "{\"key\":\"Enter\",\"modifiers\":[\"shift\",4]}", .UiKey { key: "Enter", modifiers: ["shift"] })
+        ("thinwire_ui_scroll", "{\"dy\":120,\"dx\":-99999999999}", .UiScroll { target: Target {}, dx: std.i32.MIN, dy: 120 })
+    ]
+    for x in cases { assert command_of(call(x.0, x.1)) == .Some(x.2.clone()) }
+    assert command_of("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"thinwire_screenshot\"}}") == .Some(.Screenshot)
+}
+
+test "a call with a missing argument is a tool error" {
+    let cases: Vec<(str, str)> = [
+        ("thinwire_send", "\\\"account\\\", \\\"chat\\\", and \\\"text\\\"")
+        ("thinwire_messages", "\\\"account\\\" and \\\"chat\\\"")
+        ("thinwire_ui_click", "\\\"name\\\" or \\\"id\\\"")
+        ("thinwire_ui_type", "\\\"text\\\"")
+        ("thinwire_ui_key", "\\\"key\\\"")
+    ]
+    for x in cases {
+        assert say(call(x.0, "{\"account\":\"telegram\"}")) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${x.0} needs ${x.1}.\"}],\"isError\":true}}"
+    }
+    assert say(call("thinwire_nope", "{}")).contains("\"code\":-32602,\"message\":\"This server has no such tool.\"")
+    assert say("{\"id\":1,\"method\":\"tools/call\"}").contains("\"code\":-32602,\"message\":\"The call has no tool name.\"")
+}
+
+test "the reply of the app as a tool result" {
+    assert mcp_answer("5", .Ok(.Chats { chats: [] })) == "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"reply\\\":\\\"chats\\\",\\\"chats\\\":[]}\"}],\"isError\":false}}"
+    assert mcp_answer("\"x\"", .Ok(.Screenshot { width: 4, height: 2, pixels_per_point: 2.0, png_base64: "QUJD" })) == "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":\"The thinwire window, 4 x 2 pixels, 2 pixels for each point.\"}],\"isError\":false}}"
+    assert mcp_answer("8", .Ok(Refusal.Closing.reply())) == "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"thinwire is closing.\"}],\"isError\":true}}"
+    assert mcp_answer("9", .Err(.BadReply)).contains("\"isError\":true")
+}
+
+/// Any line gives one line of JSON, nothing, or a command.
+test "any line of a client" (seed: u64, mut t: std.Tape) {
+    let methods = ["initialize", "ping", "tools/list", "tools/call", "x"]
+    let good = if t.bool() { call("thinwire_ui_click", "{\"id\":4,\"name\":${std.json.encode(t.utf8(9))}}") } else { "{\"id\":${std.json.encode(t.utf8(5))},\"method\":\"${methods[t.pick(5)]}\",\"params\":{}}" }
+    let line = std.text.from_utf8_lossy(draw_line(mut t, good))
+    let shown = match mcp_line(line) {
+        .Quiet => "{}"
+        .Say { line } => line.clone()
+        .Ask { id, .. } => mcp_answer(id, .Ok(draw_reply(mut t)))
+    }
+    assert std.json.Doc.parse(shown)?.root().is_object()
+    // A line end inside the id of the client is the only one that can come back.
+    assert !shown.contains("\n") || line.contains("\n")
+}

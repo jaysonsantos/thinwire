@@ -1,0 +1,618 @@
+/// `slack`: the adapter of a Slack workspace app. It installs with OAuth, reads the channels that
+/// the app is in, gets live events with Socket Mode, and sends as the app.
+///
+/// The adapter is a pure state machine: requests go out as effects, and their answers come back as
+/// host events. The tasks run one after the other, as in the Rust program, so a later message never
+/// passes an earlier one that waits for a name.
+namespace slack
+
+const API: str = "https://slack.com/api/"
+const BOT_TOKEN: str = "slack.bot_token"
+const TEAM_ID: str = "slack.team_id"
+const APP_ID: str = "slack.app_id"
+const APP_TOKEN: str = "slack.app_token"
+const CLIENT_ID: str = "slack.client_id"
+const CLIENT_SECRET: str = "slack.client_secret"
+/// The state value of one install. It is in the keychain only between two steps.
+const OAUTH_STATE: str = "slack.oauth_state"
+
+const TIMER_INSTALL: u64 = 1
+const TIMER_SOCKET: u64 = 2
+const TIMER_END: u64 = 3
+/// Ids of requests and sockets start after the timers: a request waits with a timer of its own id.
+const FIRST_ID: u64 = 100
+/// The time that a person has to approve the install.
+const INSTALL_MS: u64 = 600000
+/// How long a post on its way may take when the session ends.
+const END_MS: u64 = 4000
+const TRIES: u32 = 3
+const RETRY_MS: u64 = 1000
+const RETRY_MOST_S: i64 = 120
+/// Lookups of names at the same time.
+const LOOKUPS: u64 = 4
+
+@derive(Eq)
+enum Phase {
+    Off
+    /// Waits for the keychain. `quiet` is the start of the app: no install begins by itself.
+    Reading { quiet: bool }
+    /// The browser shows the install page. `state` is empty until the host made it.
+    Approving { state: str }
+    Exchanging
+    /// Asks Slack who the bot is.
+    Joining
+    Live
+}
+
+@derive(Copy, Eq)
+enum Ending {
+    Disconnect
+    Unlink
+    Close
+}
+
+/// The secrets of this account.
+@derive(Eq)
+struct Keys {
+    bot: str = ""
+    app_id: str = ""
+    app: str = ""
+    client: str = ""
+    secret: str = ""
+}
+
+/// Where a load of the channel list is.
+@derive(Copy, Eq)
+struct WalkStep {
+    /// Pages before this one.
+    pages: u32 = 0
+    /// Starts again at the first page.
+    refresh: bool = false
+    /// The core waits for the end of the list.
+    announce: bool = false
+}
+
+/// A piece of work.
+@derive(Eq)
+enum Task {
+    /// One page of the channel list.
+    Walk { step: WalkStep }
+    Open { conversation: str }
+    Older { conversation: str, before: str }
+    Send { conversation: str, body: str, request: u64 }
+    Post { post: Post }
+    Edit { post: Post }
+    Delete { channel: str, ts: str }
+    /// The app left the workspace.
+    Leave
+}
+
+/// Where the running task is.
+@derive(Copy, Eq)
+enum Stage {
+    /// Asks whether a closed channel takes posts again.
+    Recheck
+    /// Waits for the main answer.
+    Main
+    /// Looks up the people of the direct messages.
+    Peers
+    /// Looks up names.
+    Names
+}
+
+/// The task that runs, with what came for it.
+@derive(Eq)
+struct Running {
+    task: Task
+    stage: Stage = .Main
+    history: History = History {}
+    list: ListPage = ListPage {}
+    /// People whose lookup failed in this task.
+    unnamed: Vec<str> = []
+}
+
+/// What a request is for.
+@derive(Eq)
+enum Want {
+    Join
+    Exchange
+    SocketUrl
+    Main
+    Peer { channel: str }
+    Name { user: str }
+}
+
+/// A request with no answer yet.
+@derive(Eq)
+struct Call {
+    want: Want
+    request: tw.Request
+    tries: u32 = 1
+}
+
+/// The adapter of one Slack account.
+pub struct Adapter {
+    account: tw.Account
+    /// The folder of the downloaded files.
+    dir: str = ""
+    phase: Phase = .Off
+    keys: Keys = Keys {}
+    /// Secrets with no answer yet.
+    reading: Vec<str> = []
+    denied: bool = false
+    next: u64 = FIRST_ID
+    team: Identity = Identity { team_id: "" }
+    socket: Socket = Socket {}
+    queue: Vec<Task> = []
+    running: Option<Running> = .None
+    calls: Vec<Call> = []
+    /// Lookups that wait for their turn.
+    lookups: Vec<Want> = []
+    names: Vec<Named> = []
+    rows: Vec<Row> = []
+    threads: Vec<Thread> = []
+    viewing: str = ""
+    walk: Walked = Walked {}
+    posting: Posting = Posting {}
+    files: Vec<Playable> = []
+    downloads: Vec<Download> = []
+    ending: Option<Ending> = .None
+    stopped: bool = false
+}
+
+/// The adapter of `account`, with no session.
+pub fn Adapter.new(account: tw.Account) -> Adapter { Adapter { account } }
+
+/// What Slack can do.
+pub fn capabilities() -> tw.Capabilities { tw.Capabilities { support: .Supported } }
+
+/// Takes a command of the core.
+pub fn Adapter.ask(mut a: Adapter, move command: tw.Command, now_ms: i64, mut out: tw.Out) {
+    if a.stopped { return }
+    match move command {
+        .Connect | .Authorize => a.connect(mut out),
+        .Disconnect => a.end(.Disconnect, mut out),
+        .Unlink => a.end(.Unlink, mut out),
+        .Shutdown => a.end(.Close, mut out),
+        .LoadChats => a.load_chats(),
+        .OpenChat { conversation } => a.queue.push(.Open { conversation }),
+        .LoadOlder { conversation, topic: _, before, cursor: _ } => a.queue.push(.Older { conversation, before }),
+        .SendText { conversation, topic: _, body, request, reply_to: _ } => a.queue.push(.Send { conversation, body, request }),
+        .Resend { conversation, message, request } => a.resend(conversation, message, request, mut out),
+        .View { conversation, topic: _ } => {
+            a.viewing = channel_of(conversation ?? "") ?? ""
+            a.mark_read(a.viewing.clone(), mut out)
+        }
+        // Slack has no read state that a bot can move, so the count is the one of this app.
+        .MarkRead { conversation } => a.mark_read(channel_of(conversation) ?? "", mut out),
+        .DownloadVoice { file } => a.download(file, false, mut out),
+        .DownloadVideo { file } => a.download(file, true, mut out),
+        .DownloadPhoto { file, secret: _ } => out.tell(.PhotoFailed { file }),
+        .DownloadDocument { file } => out.tell(.FileFailed { file }),
+        .SendMedia { conversation, topic: _, files: _, caption: _, request } => {
+            out.tell(.SendRejected { conversation, request })
+            refuse(NOT_HANDLED, mut out)
+        }
+        .LoadMembers { conversation } => out.tell(.Members { conversation, members: [] }),
+        .Search { conversation: _, query: _, request } => out.tell(.Found { request, results: [] }),
+        .PressButton { conversation, message, data: _ } => out.tell(.ButtonAnswer { conversation, message, text: "", alert: false, url: .None }),
+        .SetTyping { .. } | .SetAutoDownload { .. } => {}
+        _ => refuse(NOT_HANDLED, mut out),
+    }
+    a.pump(now_ms, mut out)
+}
+
+/// Takes something that happened outside.
+pub fn Adapter.wake(mut a: Adapter, move event: tw.HostEvent, now_ms: i64, mut out: tw.Out) {
+    if a.stopped { return }
+    match move event {
+        .Start { data_dir: _, cache_dir } => {
+            a.dir = "$cache_dir/${a.account.folder("slack")}/voice"
+            // The files of an earlier run.
+            a.delete_files(mut out)
+            a.read_keys(true, mut out)
+        }
+        .Secret { name, value, denied } => a.secret_read(name, value ?? "", denied, mut out),
+        .Loopback { target } => a.redirected(target, mut out),
+        .LoopbackFailed => if a.phase is .Approving { .. } { a.end_install(PORT_BUSY, mut out) },
+        .Http { id, status, headers, body } => if !a.downloaded(id, status, headers, body, mut out) {
+            a.answered(id, fault_of(status, body), headers, body, mut out)
+        },
+        .HttpFailed { id, error: _ } => if !a.downloaded(id, 0, [], [], mut out) {
+            a.answered(id, .Some(.Network), [], [], mut out)
+        },
+        .FileTaken { path, bytes } => a.error_read(path, bytes, mut out),
+        .WsText { id, text } => if a.socket.knows(id) { a.frame(id, text, mut out) },
+        .WsClosed { id } => {
+            let moves: Vec<Move> = []
+            a.socket.closed(id, mut moves)
+            a.move_socket(moves, mut out)
+        }
+        .Timer { id } => a.timer(id, mut out),
+        _ => {}
+    }
+    a.pump(now_ms, mut out)
+}
+
+fn refuse(detail: str, mut out: tw.Out) { out.tell(.Status { status: .Error, detail: detail.clone() }) }
+
+fn Adapter.new_id(mut a: Adapter) -> u64 {
+    let id = a.next
+    a.next += 1
+    id
+}
+
+fn Adapter.delete_files(a: Adapter, mut out: tw.Out) {
+    if !a.dir.is_empty() { out.run(.Delete { paths: [a.dir.clone()] }) }
+}
+
+fn Adapter.timer(mut a: Adapter, id: u64, mut out: tw.Out) {
+    if id == TIMER_INSTALL {
+        if a.phase is .Approving { .. } { a.end_install(TIMED_OUT, mut out) }
+    } else if id == TIMER_SOCKET {
+        let moves: Vec<Move> = []
+        a.socket.timer(mut moves)
+        a.move_socket(moves, mut out)
+    } else if id == TIMER_END {
+        if a.ending is .Some(ending) { a.finish(ending, mut out) }
+    } else if a.calls.find_index({ c => c.request.id == id }) is .Some(i) {
+        // The wait after a rate limit is over.
+        out.run(.Http { request: a.calls[i].request.clone() })
+    }
+}
+
+fn bearer(token: str) -> tw.Header { tw.Header { name: "Authorization", value: "Bearer $token" } }
+
+fn query(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in pairs {
+        if value.is_empty() { continue }
+        if !out.is_empty() { out.push("&") }
+        out.push(name)
+        out.push("=")
+        out.push(percent(value))
+    }
+    out
+}
+
+fn Adapter.send_call(mut a: Adapter, want: Want, move request: tw.Request, mut out: tw.Out) {
+    request.id = a.new_id()
+    request.headers.push(tw.Header { name: "User-Agent", value: "thinwire" })
+    out.run(.Http { request: request.clone() })
+    a.calls.push(Call { want: want.clone(), request })
+}
+
+/// Reads from the Web API with the bot token.
+fn Adapter.get(mut a: Adapter, want: Want, method: str, pairs: Vec<(str, str)>, mut out: tw.Out) {
+    let url = "$API$method"
+    let tail = query(pairs)
+    if !tail.is_empty() { url = "$url?$tail" }
+    a.send_call(want, tw.Request { id: 0, url, headers: [bearer(a.keys.bot)] }, mut out)
+}
+
+/// Takes the answer of a request of the Web API. After a rate limit, the request goes out again.
+fn Adapter.answered(mut a: Adapter, id: u64, fault: Option<Fault>, headers: Vec<tw.Header>, body: Vec<u8>, mut out: tw.Out) {
+    // Nobody waits for the answer when the session ended.
+    let i = a.calls.find_index({ c => c.request.id == id }) ?? return
+    if fault is .Some(.Limited) && a.calls[i].tries <= TRIES && a.ending is .None {
+        a.calls[i].tries += 1
+        let secs = whole_number(header(headers, "Retry-After")) ?? 1
+        let wait = if secs > RETRY_MOST_S { RETRY_MOST_S } else { secs }
+        out.run(.Timer { id, after_ms: wait.to_u64() * 1000 + RETRY_MS })
+        return
+    }
+    let call = a.calls.remove(i) catch { std.NotFound {} => return }
+    match call.want {
+        .Join => a.joined(fault, body, mut out)
+        .Exchange => a.exchanged(fault, body, mut out)
+        .SocketUrl => a.socket_url(fault, body, mut out)
+        .Main => a.main_done(fault, body, mut out)
+        .Peer { channel } => a.peer_done(channel, if fault is .None { parse_peer(body, a.team.bot) } else { "" }, mut out)
+        .Name { user } => a.name_done(user, if fault is .None { parse_name(body) } else { .None }, mut out)
+    }
+}
+
+// The session: secrets, install, connection.
+
+/// Asks for the secrets. The session goes on when the last one is there.
+fn Adapter.read_keys(mut a: Adapter, quiet: bool, mut out: tw.Out) {
+    a.phase = .Reading { quiet }
+    a.keys = Keys {}
+    a.denied = false
+    a.reading = []
+    for name in [BOT_TOKEN, APP_ID, APP_TOKEN, CLIENT_ID, CLIENT_SECRET] {
+        a.reading.push(name.clone())
+        out.run(.SecretGet { name: name.clone() })
+    }
+}
+
+fn Adapter.connect(mut a: Adapter, mut out: tw.Out) {
+    if a.ending is .Some(ending) {
+        if ending is .Close { return }
+        a.finish(ending, mut out)
+    }
+    match a.phase {
+        .Live => {
+            out.tell(.Link { state: .Linked })
+            a.tell_ready(mut out)
+        }
+        .Approving { .. } | .Exchanging => {
+            out.tell(.Link { state: .Linking })
+            out.tell(.Status { status: .Connecting, detail: WAITING })
+        }
+        .Joining => out.tell(.Link { state: .Linking })
+        .Reading { .. } => {
+            a.phase = .Reading { quiet: false }
+            out.tell(.Link { state: .Linking })
+        }
+        .Off => {
+            out.tell(.Link { state: .Linking })
+            a.read_keys(false, mut out)
+        }
+    }
+}
+
+fn Adapter.secret_read(mut a: Adapter, name: str, value: str, denied: bool, mut out: tw.Out) {
+    if name == OAUTH_STATE { return a.state_made(value, denied, mut out) }
+    let Phase.Reading { quiet } = a.phase else { return }
+    let i = a.reading.find_index({ n => n == name }) ?? return
+    a.reading.remove(i) catch { std.NotFound {} => return }
+    if name == BOT_TOKEN {
+        a.keys.bot = value.trim().clone()
+        a.denied = denied
+    }
+    if name == APP_ID { a.keys.app_id = value.trim().clone() }
+    if name == APP_TOKEN { a.keys.app = value.trim().clone() }
+    if name == CLIENT_ID { a.keys.client = value.trim().clone() }
+    if name == CLIENT_SECRET { a.keys.secret = value.trim().clone() }
+    if !a.reading.is_empty() { return }
+    if a.denied { return a.fall_back(.Error, NO_KEYCHAIN, mut out) }
+    if !a.keys.bot.is_empty() {
+        if quiet { out.tell(.Link { state: .Linking }) }
+        return a.join(mut out)
+    }
+    if quiet {
+        a.phase = .Off
+        out.tell(.Status { status: .NotSetUp, detail: NOT_CONNECTED })
+        out.tell(.Link { state: .Unlinked })
+        return
+    }
+    if a.keys.client.is_empty() || a.keys.secret.is_empty() { return a.fall_back(.Error, NO_CREDENTIALS, mut out) }
+    a.phase = .Approving { state: "" }
+    // The listener comes first: with a busy port, no browser opens.
+    out.run(.LoopbackOpen { port: PORT })
+    out.run(.SecretMake { name: OAUTH_STATE })
+}
+
+/// The account has no session, and the user sees why.
+fn Adapter.fall_back(mut a: Adapter, status: tw.Status, detail: str, mut out: tw.Out) {
+    a.phase = .Off
+    out.tell(.Link { state: .Unlinked })
+    out.tell(.Status { status, detail: detail.clone() })
+}
+
+fn Adapter.state_made(mut a: Adapter, value: str, denied: bool, mut out: tw.Out) {
+    out.run(.SecretDelete { name: OAUTH_STATE })
+    let Phase.Approving { state } = a.phase else { return }
+    if !state.is_empty() { return }
+    if denied || value.is_empty() { return a.end_install(NO_KEYCHAIN, mut out) }
+    a.phase = .Approving { state: value.clone() }
+    out.run(.OpenUrl { url: authorize_url(a.keys.client, value) })
+    out.run(.Timer { id: TIMER_INSTALL, after_ms: INSTALL_MS })
+    out.tell(.Status { status: .Connecting, detail: WAITING })
+}
+
+fn Adapter.end_install(mut a: Adapter, detail: str, mut out: tw.Out) {
+    out.run(.LoopbackClose)
+    a.fall_back(.Error, detail, mut out)
+}
+
+fn Adapter.redirected(mut a: Adapter, target: str, mut out: tw.Out) {
+    let Phase.Approving { state } = a.phase else { return }
+    match read_callback(target, state) {
+        .Other => {}
+        .Refused(why) => a.end_install(why, mut out)
+        .Code(code) => {
+            out.run(.LoopbackClose)
+            a.phase = .Exchanging
+            let form = query([("client_id", a.keys.client.clone()), ("client_secret", a.keys.secret.clone()), ("code", code), ("redirect_uri", REDIRECT)])
+            a.send_call(.Exchange, tw.Request {
+                id: 0,
+                method: "POST",
+                url: "${API}oauth.v2.access",
+                headers: [tw.Header { name: "Content-Type", value: "application/x-www-form-urlencoded" }],
+                body: std.bytes.of_str(form),
+            }, mut out)
+        }
+    }
+}
+
+fn Adapter.exchanged(mut a: Adapter, fault: Option<Fault>, body: Vec<u8>, mut out: tw.Out) {
+    let grant: Option<Grant> = if fault is .None { parse_grant(body) } else { .None }
+    let Some(found) = grant else {
+        let why = fault ?? Fault.Code("not_a_bot_token")
+        return a.fall_back(.Error, "Slack install failed: ${why.words()}.", mut out)
+    }
+    a.keys.bot = found.token.clone()
+    a.keys.app_id = found.app_id.clone()
+    out.run(.SecretSet { name: BOT_TOKEN, value: found.token.clone() })
+    out.run(.SecretSet { name: TEAM_ID, value: found.team_id.clone() })
+    out.run(.SecretSet { name: APP_ID, value: found.app_id.clone() })
+    a.join(mut out)
+}
+
+fn Adapter.join(mut a: Adapter, mut out: tw.Out) {
+    a.phase = .Joining
+    out.tell(.Status { status: .Connecting, detail: CONNECTING })
+    a.get(.Join, "auth.test", [], mut out)
+}
+
+fn Adapter.joined(mut a: Adapter, fault: Option<Fault>, body: Vec<u8>, mut out: tw.Out) {
+    let identity: Option<Identity> = if fault is .None { parse_identity(body) } else { .None }
+    let Some(team) = identity else {
+        let why = fault ?? Fault.Code("not_a_bot_token")
+        if why.ends_access() { return a.drop_install(.Error, ENDED, mut out) }
+        a.stop_live(mut out)
+        return a.fall_back(.Error, "${why.words()}.", mut out)
+    }
+    a.team = team.clone()
+    a.phase = .Live
+    // Linked before any row: the window opens a chat only when the account is linked.
+    out.tell(.Link { state: .Linked })
+    if !a.keys.app.is_empty() {
+        let moves: Vec<Move> = []
+        a.socket.start(mut moves)
+        a.move_socket(moves, mut out)
+    }
+    a.tell_ready(mut out)
+    a.load_chats()
+}
+
+fn Adapter.tell_ready(a: Adapter, mut out: tw.Out) {
+    out.tell(.Status { status: .Ready, detail: ready_detail(a.team.team, a.socket.is_on()) })
+}
+
+/// Ends the session on a command. A post that is on its way has a short time to give its result.
+fn Adapter.end(mut a: Adapter, ending: Ending, mut out: tw.Out) {
+    if a.ending is .Some(.Close) { return }
+    if a.phase is .Approving { .. } { out.run(.LoopbackClose) }
+    for task in std.mem.replace(mut a.queue, []) { abandon(task, mut out) }
+    let posting = if a.running is .Some(run) { run.task is .Send { .. } && run.stage is .Main } else { false }
+    if !posting { return a.finish(ending, mut out) }
+    a.ending = .Some(ending)
+    out.run(.Timer { id: TIMER_END, after_ms: END_MS })
+}
+
+fn Adapter.finish(mut a: Adapter, ending: Ending, mut out: tw.Out) {
+    a.ending = .None
+    match ending {
+        .Disconnect => {
+            a.stop_live(mut out)
+            a.fall_back(.NotSetUp, DISCONNECTED, mut out)
+        }
+        .Unlink => a.drop_install(.NotSetUp, UNLINKED, mut out)
+        .Close => {
+            a.stop_live(mut out)
+            a.stopped = true
+            out.tell(.Stopped)
+        }
+    }
+}
+
+/// The end of a task that did not run to its end.
+fn abandon(task: Task, mut out: tw.Out) {
+    match task {
+        .Send { conversation, body: _, request } => out.tell(.SendRejected { conversation: conversation.clone(), request })
+        .Open { conversation } => out.tell(.HistoryLoaded { conversation: conversation.clone(), cursor: .None })
+        .Older { conversation, before } => tell_older(conversation, before, false, mut out)
+        .Walk { step } => if step.announce { out.tell(.ChatListLoaded) }
+        _ => {}
+    }
+}
+
+/// Stops the socket and forgets the workspace. The window drops a row only after `ChatRemoved`.
+fn Adapter.stop_live(mut a: Adapter, mut out: tw.Out) {
+    let moves: Vec<Move> = []
+    a.socket.stop(mut moves)
+    a.move_socket(moves, mut out)
+    a.calls = []
+    a.lookups = []
+    if std.mem.replace(mut a.running, .None) is .Some(run) { abandon(run.task, mut out) }
+    for task in std.mem.replace(mut a.queue, []) { abandon(task, mut out) }
+    for row in a.rows { out.tell(.ChatRemoved { conversation: row.chat.id.clone() }) }
+    a.rows = []
+    a.threads = []
+    a.walk = Walked {}
+    a.posting = Posting {}
+    a.phase = .Off
+}
+
+/// Ends the access to the workspace. The keys of the app stay, so a new install is possible.
+fn Adapter.drop_install(mut a: Adapter, status: tw.Status, detail: str, mut out: tw.Out) {
+    a.stop_live(mut out)
+    a.files = []
+    for d in mut a.downloads {
+        if !d.gone { tell_stop(d.file, d.video, .Unplayable, mut out) }
+        d.gone = true
+    }
+    a.delete_files(mut out)
+    a.keys.bot = ""
+    for name in [BOT_TOKEN, TEAM_ID, APP_ID] { out.run(.SecretDelete { name: name.clone() }) }
+    a.fall_back(status, detail, mut out)
+}
+
+/// Tells the user about a request that failed.
+fn Adapter.api_failed(mut a: Adapter, fault: Fault, mut out: tw.Out) {
+    if fault.ends_access() { return a.drop_install(.Error, ENDED, mut out) }
+    if fault == .Code("not_in_channel") { return out.tell(.Notice { text: NOT_IN_CHANNEL }) }
+    out.tell(.Failed { conversation: .None, detail: "${fault.words()}." })
+}
+
+// Socket Mode.
+
+fn Adapter.move_socket(mut a: Adapter, moves: Vec<Move>, mut out: tw.Out) {
+    for step in moves {
+        match step {
+            .Close(id) => out.run(.WsClose { id })
+            .Wait(ms) => out.run(.Timer { id: TIMER_SOCKET, after_ms: ms })
+            .Ask => a.send_call(.SocketUrl, tw.Request {
+                id: 0,
+                method: "POST",
+                url: "${API}apps.connections.open",
+                headers: [bearer(a.keys.app), tw.Header { name: "Content-Type", value: "application/x-www-form-urlencoded" }],
+            }, mut out)
+        }
+    }
+}
+
+fn Adapter.socket_url(mut a: Adapter, fault: Option<Fault>, body: Vec<u8>, mut out: tw.Out) {
+    let moves: Vec<Move> = []
+    let url: Option<str> = if fault is .None { parse_socket_url(body) } else { .None }
+    if url is .Some(address) {
+        let id = a.new_id()
+        a.socket.opening(id, mut moves)
+        out.run(.WsOpen { id, url: address.clone() })
+    } else if fault is .Some(.Code(_)) {
+        // Slack refused the token of the app, so a new try cannot help.
+        return a.socket_off(mut out)
+    } else {
+        a.socket.no_address(mut moves)
+    }
+    a.move_socket(moves, mut out)
+}
+
+fn Adapter.socket_off(mut a: Adapter, mut out: tw.Out) {
+    let moves: Vec<Move> = []
+    a.socket.stop(mut moves)
+    a.move_socket(moves, mut out)
+    a.tell_ready(mut out)
+}
+
+fn Adapter.frame(mut a: Adapter, id: u64, line: str, mut out: tw.Out) {
+    let moves: Vec<Move> = []
+    match parse_frame(line, a.team.team_id, a.keys.app_id) {
+        .Hello => a.socket.hello(id, mut moves)
+        .Goodbye { off } => {
+            if off { return a.socket_off(mut out) }
+            a.socket.retire(id, mut moves)
+        }
+        .Envelope { id: envelope, foreign, news } => {
+            if foreign { return }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("envelope_id", envelope)
+            w.end_object()
+            out.run(.WsSend { id, text: w.finish() })
+            if news is .Some(what) {
+                a.queue.push(match what {
+                    .Posted { post } => Task.Post { post: post.clone() }
+                    .Changed { post } => Task.Edit { post: post.clone() }
+                    .Deleted { channel, ts } => Task.Delete { channel: channel.clone(), ts: ts.clone() }
+                    .Removed => Task.Leave
+                })
+            }
+        }
+        .Unknown => {}
+    }
+    a.move_socket(moves, mut out)
+}

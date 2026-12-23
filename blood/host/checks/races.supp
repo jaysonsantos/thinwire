@@ -1,0 +1,4 @@
+# Libraries that are not built with the sanitizer.
+called_from_lib:libcurl.so
+called_from_lib:libcrypto.so
+called_from_lib:libssl.so

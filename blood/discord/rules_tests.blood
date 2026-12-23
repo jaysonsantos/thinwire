@@ -1,0 +1,215 @@
+namespace discord
+
+fn refused(token: str) -> bool {
+    let _ = authorization(token) catch { TokenFault.NotBot => return true, TokenFault.Empty => return false }
+    false
+}
+
+test "only a bot token goes out" {
+    assert authorization("abc.def.ghi")? == "Bot abc.def.ghi"
+    assert authorization("  Bot abc.def\n")? == "Bot abc.def"
+    assert authorization("bot Bot abc")? == "Bot abc"
+    for token in ["Bearer abc", "bearer\tabc", "User abc", "mfa.abc", "Bot mfa.abc", "Bot Bearer abc", "Bot", "a\nb", "a\0b", "MFA.x", "a b"] {
+        assert refused(token)
+    }
+    assert !refused("") && !refused("  ")
+}
+
+/// No text makes a header with a line end or a user token.
+test "a header is one safe line" (seed: u64, mut t: std.Tape) {
+    let words: [str; 7] = ["Bot ", "bearer ", "mfa.", "\n", "x", " ", "\0"]
+    let token = ""
+    for _ in 0..t.pick(6) { token.push(words[t.pick(7)]) }
+    token.push(t.utf8(6))
+    let header = authorization(token) catch { TokenFault.NotBot | TokenFault.Empty => return }
+    assert header.starts_with("Bot ") && !header.contains("\n") && !header.contains("\0")
+    assert !header.ascii_lower_str().contains("bearer ") && !header.ascii_lower_str().starts_with("bot mfa.")
+}
+
+test "the invite link asks for the bot scope only" {
+    assert invite_link(0) is .None
+    assert invite_link(42) == .Some("https://discord.com/oauth2/authorize?client_id=42&permissions=68672&scope=bot")
+}
+
+const READ: u64 = 66560
+
+fn member(base: u64) -> Membership { Membership { guild: 100, member: 7, base, roles: [55, 56] } }
+
+fn rule(target: Target, allow: u64, deny: u64) -> Overwrite { Overwrite { target, allow, deny } }
+
+test "the overwrites apply in the order of the docs" {
+    assert can_read(channel_permissions(member(READ), [])) && !can_send(channel_permissions(member(READ), []))
+    assert can_send(channel_permissions(member(READ | SEND_MESSAGES), []))
+    // "@everyone" loses the channel, and a role gets it back.
+    let hidden = rule(.Role(100), 0, VIEW_CHANNEL)
+    assert channel_permissions(member(READ), [hidden]) == 0
+    assert can_read(channel_permissions(member(READ), [rule(.Role(55), VIEW_CHANNEL, 0), hidden]))
+    // An allow of one role wins over a deny of another.
+    assert can_send(channel_permissions(member(READ), [rule(.Role(55), 0, SEND_MESSAGES), rule(.Role(56), SEND_MESSAGES, 0)]))
+    // The rule of the member is last.
+    assert !can_send(channel_permissions(member(READ), [rule(.Member(7), 0, SEND_MESSAGES), rule(.Role(56), SEND_MESSAGES, 0)]))
+    // Rules of other people and roles do nothing.
+    assert !can_send(channel_permissions(member(READ), [rule(.Member(8), SEND_MESSAGES, 0), rule(.Role(99), SEND_MESSAGES, 0)]))
+    assert can_send(channel_permissions(member(ADMINISTRATOR), [hidden]))
+    assert can_send(channel_permissions(Membership { owner: true, ..member(0) }, [hidden]))
+}
+
+fn some_overwrites(mut t: std.Tape) -> Vec<Overwrite> {
+    let bits: [u64; 5] = [0, VIEW_CHANNEL, SEND_MESSAGES, READ_HISTORY, READ]
+    let all: Vec<Overwrite> = []
+    for _ in 0..t.pick(6) {
+        let who: [Target; 6] = [.Role(100), .Role(55), .Role(56), .Role(99), .Member(7), .Member(8)]
+        all.push(rule(who[t.pick(6)], bits[t.pick(5)], bits[t.pick(5)]))
+    }
+    all
+}
+
+/// Each bit on its own, from the last rule that names it to the first.
+test "permissions match a reading bit by bit" (seed: u64, mut t: std.Tape) {
+    let rules = some_overwrites(mut t)
+    let base = [0u64, READ, READ | SEND_MESSAGES][t.pick(3)]
+    let got = channel_permissions(member(base), rules)
+    let want: u64 = 0
+    for bit in [VIEW_CHANNEL, SEND_MESSAGES, READ_HISTORY] {
+        let on = (base & bit) != 0
+        let everyone = rules.find_index({ r => r.target == Target.Role(100) })
+        if everyone is .Some(i) { on = (rules[i].allow & bit) != 0 || (on && (rules[i].deny & bit) == 0) }
+        let mine = { let xs: Vec<Overwrite> = []; for r in rules { if r.target == Target.Role(55) || r.target == Target.Role(56) { xs.push(r) } }; xs }
+        on = mine.any({ r => (r.allow & bit) != 0 }) || (on && !mine.any({ r => (r.deny & bit) != 0 }))
+        let own = rules.find_index({ r => r.target == Target.Member(7) })
+        if own is .Some(i) { on = (rules[i].allow & bit) != 0 || (on && (rules[i].deny & bit) == 0) }
+        if on { want |= bit }
+    }
+    if (want & VIEW_CHANNEL) == 0 { want = 0 }
+    assert got == want
+    assert !can_send(got) || can_read(got)
+}
+
+test "a document gets a safe name" {
+    assert clean_name("../../etc/passwd") == "passwd"
+    assert clean_name("C:\\x\\..\\.bashrc") == "bashrc"
+    assert clean_name("a:b?.PDF") == "a_b_.PDF"
+    assert clean_name("...") == "file"
+    assert clean_name("") == "file"
+    assert clean_name(".txt") == "txt"
+    assert clean_name("report.final version") == "report.final version"
+}
+
+test "a document name never leaves its folder" (seed: u64, mut t: std.Tape) {
+    let parts: [str; 7] = ["/", "\\", ".", "..", " ", "é", "a"]
+    let name = t.utf8(10)
+    for _ in 0..t.pick(200) { name.push(parts[t.pick(7)]) }
+    let clean = clean_name(name)
+    assert !clean.is_empty() && clean.len() <= 120
+    assert !clean.contains("/") && !clean.contains("\\") && !clean.contains("\0") && !clean.starts_with(".")
+}
+
+test "only the Discord CDN is read" {
+    assert on_cdn("https://cdn.discordapp.com/attachments/1/2/voice-message.ogg?ex=1")
+    assert on_cdn("https://media.discordapp.net/attachments/1/2/a.mp3")
+    for url in [
+        "https://discord.com/attachments/1/2/clip.mp4", "http://cdn.discordapp.com/a.ogg",
+        "https://cdn.discordapp.com.example.com/a.ogg", "https://cdn.discordapp.com@example.com/a.ogg",
+        "https://cdn.discordapp.com:444/a", "https://cdn.discordapp.com", "https://cdn.discordapp.com\\@a/", "file:///etc/passwd", "",
+    ] { assert !on_cdn(url) }
+}
+
+test "a snowflake keeps unix seconds" {
+    let id: u64 = (1700000000000 - 1420070400000) << 22
+    assert id_seconds(id) == 1700000000
+}
+
+test "the wait of a rate limit" {
+    assert seconds_ms("1.25") == .Some(1250) && seconds_ms("0.0004") == .Some(0) && seconds_ms("3") == .Some(3000)
+    for bad in ["", ".", "-1", "1.2.3", "1e9", "NaN", "99999999999999999999999"] { assert seconds_ms(bad) is .None }
+    let of = "{\"retry_after\": 2.5, \"global\": true}"
+    let limits = read_limits(429, [], std.bytes.of_str(of))
+    assert limits.retry_ms >= 2500 && limits.retry_ms <= 2501 && limits.global
+    assert read_limits(429, [], std.bytes.of_str("{\"retry_after\": -1}")).retry_ms == 1000
+    assert read_limits(429, [], []).retry_ms == 1000
+    assert read_limits(429, [], std.bytes.of_str("{\"retry_after\": 1e300}")).retry_ms == 1000
+    assert read_limits(429, [tw.Header { name: "Retry-After", value: "4000" }], []).retry_ms == 30000
+    let last: Vec<tw.Header> = [tw.Header { name: "X-RateLimit-Remaining", value: "0" }, tw.Header { name: "x-ratelimit-reset-after", value: "0.5" }]
+    assert read_limits(200, last, []).pause_ms == 500
+}
+
+/// Requests of two routes and a background one, with every order of time, answers, and refusals.
+@derive(Copy)
+struct Line {}
+
+@derive(Eq, Hash)
+struct LineState {
+    l: Limiter
+    now: i64
+    added: u64
+    done: u64
+    early: bool
+    globals: u64
+}
+
+@derive(Copy, Eq, Hash)
+enum LineStep {
+    Add
+    Tick
+    Answer(u64)
+    Refuse(u64)
+    RefuseAll(u64)
+    Rest
+}
+
+fn pumped(move s: LineState) -> LineState {
+    while s.l.next(s.now) is .Some(id) {
+        for ticket in s.l.sent {
+            if ticket.id == id && free_at(s.l, ticket) > s.now { s.early = true }
+        }
+    }
+    s
+}
+
+fn wrong(move why: str) -> verify.FailureId { verify.FailureId.invariant("limiter", verify.FailureKind.Custom(why)) }
+
+impl verify.Model<LineState, LineStep> for Line {
+    fn init(_m: Self, mut out: Vec<LineState>) { out.push(LineState { l: Limiter {}, now: 0, added: 0, done: 0, early: false, globals: 0 }) }
+    fn actions(_m: Self, s: LineState, mut out: Vec<LineStep>) {
+        if s.added < 3 { out.push(.Add) }
+        if s.l.wake_after(s.now) is .Some(_) { out.push(.Tick) }
+        for ticket in s.l.sent {
+            out.push(.Answer(ticket.id))
+            out.push(.Refuse(ticket.id))
+            if s.globals < 1 { out.push(.RefuseAll(ticket.id)) }
+        }
+        if s.done == 3 { out.push(.Rest) }
+    }
+    fn step(_m: Self, s: LineState, a: LineStep) -> Option<LineState> {
+        let n = s.clone()
+        match a {
+            .Add => {
+                n.added += 1
+                let route = if n.added == 2 { "b" } else { "a" }
+                n.l.add(Ticket { id: n.added, route, background: n.added == 3 })
+            }
+            .Tick => n.now += (n.l.wake_after(n.now) ?? 0).to_i64()
+            .Answer(id) => if n.l.answer(id, 200, Limits { pause_ms: 500 }, n.now) is .Done { n.done += 1 }
+            .Refuse(id) => if n.l.answer(id, 429, Limits {}, n.now) is .Done { n.done += 1 }
+            .RefuseAll(id) => {
+                n.globals += 1
+                if n.l.answer(id, 429, Limits { global: true, retry_ms: 2000 }, n.now) is .Done { n.done += 1 }
+            }
+            .Rest => {}
+        }
+        .Some(pumped(n))
+    }
+    fn check(_m: Self, s: LineState, mut broken: Vec<verify.FailureId>) {
+        if s.early { broken.push(wrong("sent-in-pause")) }
+        if s.l.waiting.len() + s.l.sent.len() + s.done != s.added { broken.push(wrong("lost")) }
+        for i in 0..s.l.sent.len() {
+            for j in 0..i { if s.l.sent[i].route == s.l.sent[j].route { broken.push(wrong("two-on-route")) } }
+        }
+        // Something always wakes the requests that wait.
+        if !s.l.waiting.is_empty() && s.l.sent.is_empty() && s.l.wake_after(s.now) is .None { broken.push(wrong("asleep")) }
+    }
+}
+
+test "the limiter loses no request and keeps each pause" {
+    let _ = verify.spec<Line, LineState, LineStep>(Line {}).explore(.{ name: "limiter", deadlock: true })
+}

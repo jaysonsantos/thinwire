@@ -1,0 +1,106 @@
+/// What a click or a key does in the window.
+namespace desk
+
+/// A text field of the window. `true` is the field of the right pane.
+@derive(Copy, Eq, Show, Hash)
+pub enum Field {
+    Search(bool)
+    Compose(bool)
+    Find
+    Switcher
+    Emoji
+    Forward
+    NewTopic
+    Phone
+    Code
+    Password
+    ApiId
+    ApiHash
+    LinkPhone
+}
+
+@derive(Eq)
+pub enum Act {
+    /// Takes the click and does nothing.
+    Nothing
+    /// An action of the core, in the pane of the zone.
+    Do(core.Intent)
+    Focus(Field)
+    /// Sends the text of the fields of a login step.
+    Submit(Field)
+    Open(Menu)
+    Show(Dialog)
+    /// Closes the menu or the box on top.
+    Close
+
+    /// The line of a message: a double click starts a reply.
+    Line(str)
+    /// The text of a message, to select a part of it.
+    Text(str)
+    /// A link in a message text.
+    Link { url: str, label: str }
+    /// An address that opens with no question.
+    Url(str)
+    Copy(str)
+    /// Shows a photo that has a spoiler.
+    Reveal(str)
+    Photo(str)
+    Voice(str)
+    Clip(str)
+    StopClip
+    ToggleClip
+    Gif(str)
+    GetFile(str)
+    OpenFile(str)
+    /// Goes to the newest message.
+    Newest
+
+    PickFiles
+    SaveTo(str)
+    /// A row of the "@" list.
+    Mention(u64)
+    /// A key of the emoji picker.
+    Emoji(str)
+    /// Turns the box of the open dialog on or off.
+    Tick
+    Update(update.Action)
+    /// Drags a border.
+    Divider(Edge)
+}
+
+/// The borders that the user can drag. `true` is the list of the right pane.
+@derive(Copy, Eq, Show)
+pub enum Edge { Panes, Rail, List(bool) }
+
+/// A menu that opens beside the thing that the user clicked.
+@derive(Eq)
+pub enum Menu {
+    AddAccount
+    Settings
+    Account(tw.Account)
+    Chat { account: tw.Account, chat: str }
+    Topic { chat: str, topic: tw.Topic }
+    Message(str)
+}
+
+/// A box over the window.
+@derive(Eq)
+pub enum Dialog {
+    Delete { message: str, me: bool, everyone: bool }
+    Unlink(tw.Account)
+    Details { account: tw.Account, chat: str }
+    Emoji(str)
+    Link { url: str, label: str }
+    Switcher
+    Photo(str)
+}
+
+/// A message of the window to the app.
+pub enum Msg {
+    Input(ui.InputEvent)
+    Tick
+    /// The host has something.
+    Packets
+    Close
+    Window(ui.WindowInfo)
+}

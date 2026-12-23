@@ -1,0 +1,170 @@
+/// The parts of a message that are not its text.
+namespace tw
+
+/// Where a link in a message goes.
+@derive(Eq)
+pub enum Target {
+    Web(str)
+    /// A mention of a person, with the chat of that person when there is one.
+    Mention(Option<str>)
+}
+
+/// A link on the bytes `start..end` of a message text.
+@derive(Eq)
+pub struct Link {
+    pub start: u64
+    pub end: u64
+    pub target: Target
+}
+
+/// One size of a photo. `path` or `bytes` is set when it is on this computer.
+@derive(Eq)
+pub struct PhotoSize {
+    pub width: u32
+    pub height: u32
+    pub file: Option<i64> = .None
+    pub path: str = ""
+    pub bytes: Vec<u8> = []
+}
+
+/// A photo, or the picture that stands for a video, a sticker, or a file.
+@derive(Eq)
+pub struct Photo {
+    pub width: u32
+    pub height: u32
+    /// A very small JPEG that shows until a size is ready.
+    pub mini: Vec<u8> = []
+    pub sizes: Vec<PhotoSize> = []
+    pub spoiler: bool = false
+    pub secret: bool = false
+    pub failed: bool = false
+}
+
+/// Why a voice note does not play.
+@derive(Copy, Eq, Show)
+pub enum VoiceStop {
+    Unplayable
+    /// The Slack app has no right to read files.
+    SlackFilesDenied
+}
+
+/// A voice note or an audio file. `path` is empty until it is on this computer.
+@derive(Eq)
+pub struct Audio {
+    pub secs: u32
+    pub file: i64
+    pub path: str = ""
+    pub stop: Option<VoiceStop> = .None
+}
+
+/// How a video plays.
+@derive(Copy, Eq, Show)
+pub enum Clip {
+    /// Over the whole window.
+    File
+    /// A round video message: in its row.
+    Note
+    /// In its row, with no sound, again and again.
+    Gif
+}
+
+/// A video. `path` is empty until it is on this computer.
+@derive(Eq)
+pub struct Video {
+    pub secs: u32
+    pub width: u32
+    pub height: u32
+    pub file: i64
+    pub path: str = ""
+    pub failed: bool = false
+    pub clip: Clip = .File
+}
+
+/// A document.
+@derive(Eq)
+pub struct File {
+    pub name: str
+    pub mime: str
+    pub size: u64
+    pub file: i64
+    pub path: str = ""
+    pub failed: bool = false
+    pub preview: Option<Photo> = .None
+}
+
+/// The picture of a chat or a person.
+@derive(Eq)
+pub struct Avatar {
+    /// The color of the initials, when the protocol has one.
+    pub accent: Option<u8> = .None
+    pub file: Option<i64> = .None
+    pub mini: Vec<u8> = []
+    pub path: str = ""
+    pub bytes: Vec<u8> = []
+}
+
+/// The card of a web page under a message.
+@derive(Eq)
+pub struct Preview {
+    pub url: str
+    pub site: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub photo: Option<Photo> = .None
+    pub video: bool = false
+}
+
+/// What a bot button does.
+@derive(Eq)
+pub enum Press {
+    /// Sends `data` to the bot.
+    Callback { data: str }
+    Url { url: str }
+    Copy { text: str }
+    /// Sends the label of the button as a message.
+    SendText
+    /// Works only in the app of the protocol.
+    Unsupported
+}
+
+@derive(Eq)
+pub struct BotButton {
+    pub text: str
+    pub press: Press
+}
+
+/// The buttons under a bot message, or over the compose field.
+@derive(Eq)
+pub struct Keyboard {
+    pub rows: Vec<Vec<BotButton>>
+}
+
+/// The buttons of a bot over the compose field of a chat.
+@derive(Eq)
+pub struct ReplyKeyboard {
+    pub message: str
+    pub keyboard: Keyboard
+    pub one_time: bool
+}
+
+/// A file that the user sends.
+@derive(Eq)
+pub struct Outgoing {
+    pub path: str
+    pub name: str
+    pub kind: OutKind
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutKind {
+    Photo
+    Video
+}
+
+/// Whether a MIME type is `image/gif`.
+pub fn is_gif_mime(mime: str) -> bool {
+    let end = mime.find(";") ?? mime.len()
+    mime[0..end].trim().ascii_lower_str() == "image/gif"
+}

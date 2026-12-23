@@ -1,0 +1,70 @@
+/// The words of the Slack adapter, as in the Rust program.
+namespace slack
+
+const NOT_CONNECTED: str = "Slack workspace is not connected. Connect to install the thinwire workspace app."
+const NO_KEYCHAIN: str = "The OS keychain did not answer. Allow access, then connect again."
+const NO_CREDENTIALS: str = "Slack app credentials are missing in this build."
+const CONNECTING: str = "Connecting to the Slack workspace."
+const WAITING: str = "Approve the Slack workspace install in your browser. thinwire waits for Slack."
+const PORT_BUSY: str = "Could not listen on 127.0.0.1:8976 for the Slack install. Close the app that uses this port and connect again."
+const TIMED_OUT: str = "The Slack install timed out. Connect again to retry."
+const ENDED: str = "Slack workspace access ended (token revoked or app removed). Connect to install again."
+const UNLINKED: str = "Slack is unlinked. The workspace tokens were removed from the keychain."
+const DISCONNECTED: str = "Slack disconnected. The workspace install stays saved. Connect to resume."
+const NOT_IN_CHANNEL: str = "The thinwire app is not in this channel. Add the app to the channel in Slack."
+const NOT_READY: str = "Slack workspace is not connected yet."
+const NO_LIVE_EVENTS: str = "Live updates are off: no Socket Mode app-level token."
+const UNKNOWN_CHAT: str = "Unknown Slack conversation."
+const NOT_HANDLED: str = "command is not handled by the Slack workspace app"
+
+fn ready_detail(team: str, live_events: bool) -> str {
+    let detail = "Slack workspace $team. Workspace app: it reads only the channels the app was added to."
+    if live_events { detail } else { "$detail $NO_LIVE_EVENTS" }
+}
+
+/// Why a request to the Web API failed.
+@derive(Eq, Show)
+pub enum Fault {
+    /// The error code of Slack, such as `not_in_channel`.
+    Code(str)
+    Limited
+    Network
+}
+
+/// The fault of an error code. Any text that is not a plain code has its own name, so nothing
+/// that a server sends gets on the screen.
+pub fn Fault.of(code: str) -> Fault {
+    let plain = !code.is_empty() && code.len() <= 64
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if !((b >= 'a' && b <= 'z') || is_digit(b) || b == '_') { plain = false }
+    }
+    .Code(if plain { code.clone() } else { "unknown_error" })
+}
+
+/// The words for the user.
+pub fn Fault.words(f: Fault) -> str {
+    match f {
+        .Code(code) => "Slack returned $code"
+        .Limited => "Slack rate limit; try again soon"
+        .Network => "could not reach Slack"
+    }
+}
+
+fn Fault.is_one_of(f: Fault, codes: [str]) -> bool {
+    if f is .Code(code) { return codes.any({ c => c == code }) }
+    false
+}
+
+/// The bot token does not work any more.
+fn Fault.ends_access(f: Fault) -> bool {
+    f.is_one_of(["invalid_auth", "token_revoked", "token_expired", "account_inactive", "not_authed"])
+}
+
+/// Slack refused a post in this channel.
+fn Fault.closes_channel(f: Fault) -> bool {
+    f.is_one_of(["not_in_channel", "is_archived", "restricted_action_read_only_channel", "restricted_action_thread_only_channel"])
+}
+
+/// A policy of the workspace: it is not about one channel.
+fn Fault.closes_workspace(f: Fault) -> bool { f.is_one_of(["restricted_action"]) }

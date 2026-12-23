@@ -1,0 +1,165 @@
+/// The search of message text: the section "Messages" of the chat list, and the find bar of a thread.
+namespace core
+
+/// A shorter text searches chat names only.
+pub const SEARCH_MIN_CHARS: u64 = 2
+/// The search starts this long after the last change of the text.
+const SEARCH_DELAY_MS: i64 = 300
+
+/// Starts again when what it looks for changed.
+fn Search.retarget(mut s: Search, query: str, chat: Option<str>, accounts: Vec<tw.Account>, now: i64) {
+    let on = !accounts.is_empty() && std.text.char_count(query) >= SEARCH_MIN_CHARS
+    let text = if on { query.clone() } else { "" }
+    let who: Vec<tw.Account> = if on { accounts.clone() } else { [] }
+    let place: Option<str> = if on { chat.clone() } else { .None }
+    if s.query == text && s.accounts == who && s.chat == place { return }
+    s = Search { query: text, chat: place, accounts: who, due: if on { .Some(now + SEARCH_DELAY_MS) } else { .None } }
+}
+
+pub fn Search.busy(s: Search) -> bool { s.due is .Some(_) || !s.waiting.is_empty() }
+
+/// Takes an answer. `false` when this search does not wait for it.
+fn Search.answer(mut s: Search, account: tw.Account, request: u64, found: Vec<tw.Found>) -> bool {
+    let waits = s.waiting.any { w => w.0 == account && w.1 == request }
+    if !waits { return false }
+    s.waiting.retain { w => !(w.0 == account && w.1 == request) }
+    for f in found { s.hits.push((account, f.clone())) }
+    s.hits.sort_by { a, b => b.1.sent_at.cmp(a.1.sent_at) }
+    true
+}
+
+fn Core.searches(c: Core, i: u64) -> bool {
+    c.inboxes[i].session && c.inboxes[i].linked() && c.inboxes[i].caps.message_search
+}
+
+/// The accounts that the search of the chat list asks.
+fn Core.search_accounts(c: Core, p: Pane) -> Vec<tw.Account> {
+    if p.all { return [c.inboxes[i].account for i in 0..c.inboxes.len() if c.searches(i)] }
+    if p.retained is .Some(_) { return [] }
+    if c.at(p.account) is .Some(i) && c.searches(i) { [p.account] } else { [] }
+}
+
+/// The find bar asks the protocol. Else it looks at the loaded messages.
+fn Core.find_asks(c: Core, p: Pane) -> bool {
+    if p.retained is .Some(_) || p.chat is .None { return false }
+    if c.at(p.account) is .Some(i) { c.searches(i) } else { false }
+}
+
+fn Core.sync_pane_search(c: Core, mut p: Pane, now: i64) {
+    let accounts = c.search_accounts(p)
+    p.found.retarget(p.search.trim(), .None, accounts, now)
+    let one: Vec<tw.Account> = if c.find_asks(p) { [p.account] } else { [] }
+    p.chat_found.retarget(p.find.trim(), p.chat.clone(), one, now)
+}
+
+fn Core.sync_search(mut c: Core, now: i64) {
+    c.with_panes { c, mut p => c.sync_pane_search(mut p, now) }
+}
+
+/// Runs `body` on both panes. In the meantime they are not in the core.
+fn Core.with_panes(mut c: Core, body: (mut Core, mut Pane) -> ()) {
+    let focus = std.mem.replace(mut c.pane, Pane { account: c.pane.account })
+    body(mut c, mut focus)
+    c.pane = move focus
+    let rest = std.mem.replace(mut c.other, .None)
+    match move rest {
+        .Some(p) => {
+            let one = move p
+            body(mut c, mut one)
+            c.other = .Some(move one)
+        }
+        .None => ()
+    }
+}
+
+fn Core.run_due(mut c: Core, mut s: Search, now: i64) {
+    let .Some(due) = s.due else { return }
+    if due > now { return }
+    s.due = .None
+    for account in s.accounts {
+        c.requests += 1
+        s.waiting.push((account, c.requests))
+        c.ask(account, .Search { conversation: s.chat.clone(), query: s.query.clone(), request: c.requests })
+    }
+}
+
+fn Core.send_due_searches(mut c: Core, now: i64) {
+    c.with_panes { c, p =>
+        let found = std.mem.replace(mut p.found, Search {})
+        c.run_due(mut found, now)
+        p.found = move found
+        let inside = std.mem.replace(mut p.chat_found, Search {})
+        c.run_due(mut inside, now)
+        p.chat_found = move inside
+    }
+}
+
+fn Core.note_found(mut c: Core, account: tw.Account, request: u64, results: Vec<tw.Found>) {
+    c.with_panes { _, p =>
+        if !p.found.answer(account, request, results) { let _ = p.chat_found.answer(account, request, results) }
+    }
+}
+
+/// The results of a search that show.
+@derive(Eq)
+pub enum Hits {
+    Off
+    Searching
+    Empty
+    Found(Vec<Hit>)
+}
+
+/// A found message. `text` is one line around the match.
+@derive(Eq)
+pub struct Hit {
+    pub account: tw.Account
+    pub chat: str
+    pub topic: Option<tw.Topic>
+    pub message: str
+    pub sender: str
+    pub outbound: bool
+    pub sent_at: i64
+    pub text: str
+}
+
+fn hit(account: tw.Account, f: tw.Found, query: str) -> Hit {
+    Hit {
+        account, chat: f.conversation.clone(), topic: f.topic, message: f.message.clone(), sender: f.sender.clone(),
+        outbound: f.outbound, sent_at: f.sent_at, text: tw.snippet(f.text, query),
+    }
+}
+
+/// The section "Messages" of the chat list.
+pub fn Core.found(c: Core, p: Pane) -> Hits {
+    if p.found.query.is_empty() { return .Off }
+    let hits: Vec<Hit> = []
+    for h in p.found.hits {
+        let .Some(r) = c.find_chat(h.0, h.1.conversation) else { continue }
+        if !c.chat(r).placeholder { hits.push(hit(h.0, h.1, p.found.query)) }
+    }
+    if !hits.is_empty() { .Found(hits) } else if p.found.busy() { .Searching } else { .Empty }
+}
+
+/// The rows of the find bar of the thread, newest first.
+pub fn Core.found_in_chat(c: Core, p: Pane) -> Hits {
+    let query = p.find.trim().clone()
+    let .Some(chat) = p.chat else { return .Off }
+    if std.text.char_count(query) < SEARCH_MIN_CHARS { return .Off }
+    if c.find_asks(p) {
+        let hits: Vec<Hit> = [hit(h.0, h.1, query) for h in p.chat_found.hits if h.0 == p.account && h.1.conversation == chat]
+        return if !hits.is_empty() { .Found(hits) } else if p.chat_found.busy() || p.chat_found.query.is_empty() { .Searching } else { .Empty }
+    }
+    let rows = c.rows(p)
+    let needle = query.lower()
+    let hits: Vec<Hit> = []
+    for k in 0..rows.len() {
+        let m = rows[rows.len() - 1 - k]
+        if hits.len() >= tw.FOUND_LIMIT { break }
+        if !m.body.lower().contains(needle) { continue }
+        hits.push(Hit {
+            account: p.account, chat: chat.clone(), topic: m.topic, message: m.id.clone(), sender: m.sender.clone(),
+            outbound: m.outbound, sent_at: m.sent_at, text: tw.snippet(tw.cut_found(m.body, query), query),
+        })
+    }
+    if hits.is_empty() { .Empty } else { .Found(hits) }
+}

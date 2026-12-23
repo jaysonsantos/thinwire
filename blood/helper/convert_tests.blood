@@ -1,0 +1,109 @@
+/// Tests of the way from a helper message to a message of the app.
+namespace helper
+
+fn row(body: str) -> WireMessage {
+    WireMessage { message: tw.Message { conversation: CHAT, id: "m1", sender: "Ana", body: body.clone() } }
+}
+
+fn shown(row: WireMessage) -> tw.Message { tidy(.WhatsApp, row.clone()) }
+
+fn link(start: u64, end: u64, move target: tw.Target) -> tw.Link { tw.Link { start, end, target } }
+
+test "the app checks each mention and finds the web links" {
+    let r = row("@Ana @Bea https://example.com/a")
+    let known = "whatsapp:15550177@s.whatsapp.net"
+    r.mentions = [
+        WireMention { start: 0, end: 4, conversation: .Some(known.clone()) },
+        WireMention { start: 5, end: 9, conversation: .Some("signal:1") },
+        WireMention { start: 5, end: 9, conversation: .None },
+        WireMention { start: 10, end: 14, conversation: .None },
+        WireMention { start: 31, end: 99, conversation: .None },
+        WireMention { start: 4, end: 1, conversation: .None },
+    ]
+    assert shown(r).links == [
+        link(0, 4, .Mention(.Some(known))), link(5, 9, .Mention(.None)), link(10, 31, .Web("https://example.com/a")),
+    ]
+    let bare = row("@Ana")
+    bare.mentions = [WireMention { start: 0, end: 4, conversation: .Some("whatsapp:") }]
+    assert shown(bare).links == [link(0, 4, .Mention(.None))]
+}
+
+test "media with no handle or no bytes does not show" {
+    let r = row("a")
+    r.message.photo = .Some(tw.Photo { width: 1, height: 1, sizes: [tw.PhotoSize { width: 1, height: 1 }] })
+    r.message.audio = .Some(tw.Audio { secs: 1, file: 0 })
+    r.message.video = .Some(tw.Video { secs: 1, width: 1, height: 1, file: -4 })
+    r.message.file = .Some(tw.File { name: "C:\\x\\../ notes.pdf ", mime: "application/pdf", size: 5, file: -1 })
+    r.message.reactions = [tw.Reaction { emoji: "", count: 1 }, tw.Reaction { emoji: "x", count: 0 }, tw.Reaction { emoji: "y", count: 2 }]
+    let m = shown(r)
+    assert m.photo is .None && m.audio is .None && m.video is .None
+    assert m.file == .Some(tw.File { name: "notes.pdf", mime: "application/pdf", size: 5, file: 0 })
+    assert m.reactions == [tw.Reaction { emoji: "y", count: 2 }]
+}
+
+test "a document name has no folder and is never empty" {
+    for case in [("", "File"), ("/", "File"), ("a/ \u{a0} ", "File"), ("../../etc/passwd", "passwd"), ("é.pdf", "é.pdf"), ("\u{2003}a b\u{a0}", "a b")] {
+        assert file_name(case.0) == case.1
+    }
+}
+
+test "a link card is cut, and an empty one does not show" {
+    let card = tw.Preview { url: "https://example.com/a", site: " Ex\nample ", title: "a\n b\u{a0}", description: "\n c \n d " }
+    let .Some(cut) = shown_card(card) else { assert false }
+    assert cut.site == "Ex ample" && cut.title == "a b" && cut.description == "c \n d"
+    let .Some(long) = shown_card(tw.Preview { url: "https://a.b", title: "é".repeat(301), description: "é".repeat(600) }) else { assert false }
+    assert long.title == "${"é".repeat(299)}…" && long.description == "é".repeat(600)
+    assert shown_card(tw.Preview { url: "https://a.b", site: "x", title: " " }) is .None
+    assert shown_card(tw.Preview { url: "javascript:x", title: "a" }) is .None
+    let empty = tw.Photo { width: 1, height: 1, sizes: [tw.PhotoSize { width: 1, height: 1 }] }
+    assert shown_card(tw.Preview { url: "https://a.b", photo: .Some(empty) }) is .None
+    let picture = tw.Photo { width: 1, height: 1, sizes: [tw.PhotoSize { width: 1, height: 1, bytes: [1] }] }
+    assert shown_card(tw.Preview { url: "https://a.b", photo: .Some(picture) }) is .Some(_)
+}
+
+test "only an absolute path of a helper opens" {
+    for path in ["voice/9.ogg", "", "./x", "C:\\x"] {
+        assert from_wire(.Signal, .VoiceReady { file: 9, path: path.clone() }) == .Some(.VoiceFailed { file: 9, stop: .Unplayable })
+        assert from_wire(.Signal, .VideoReady { file: 9, path: path.clone() }) == .Some(.VideoFailed { file: 9 })
+        assert from_wire(.Signal, .FileReady { file: 9, path: path.clone() }) == .Some(.FileFailed { file: 9 })
+    }
+    assert from_wire(.Signal, .VoiceReady { file: 9, path: "/v/9" }) == .Some(.VoiceReady { file: 9, path: "/v/9" })
+    assert from_wire(.Signal, .VideoReady { file: 9, path: "/v/9" }) == .Some(.VideoReady { file: 9, path: "/v/9" })
+    assert from_wire(.Signal, .FileReady { file: 9, path: "/v/9" }) == .Some(.FileReady { file: 9, path: "/v/9" })
+}
+
+test "a chat picture and a pair code cross only when they show something" {
+    let photo = tw.Photo { width: 0, height: 0, sizes: [tw.PhotoSize { width: 0, height: 0, bytes: [255, 216, 1] }] }
+    assert from_wire(.Signal, .Avatar { conversation: "signal:1", photo }) == .Some(
+        .ChatAvatar { conversation: "signal:1", avatar: tw.Avatar { bytes: [255, 216, 1] } })
+    let empty = tw.Photo { width: 0, height: 0, sizes: [tw.PhotoSize { width: 0, height: 0 }] }
+    assert from_wire(.Signal, .Avatar { conversation: "signal:1", photo: empty }) is .None
+    assert from_wire(.Signal, .PairCode { code: "A", generation: 1 }) is .None
+    assert from_wire(.WhatsApp, .PairCode { code: "A", generation: 1 }) == .Some(.PairCode { code: "A", generation: 1 })
+}
+
+test "the next page starts in the store only when the helper says so" {
+    let cursor = Cursor { before_ms: 700, skipped: 2, resume: true }
+    assert from_wire(.Signal, .HistoryLoaded { conversation: "c", cursor: .Some(cursor.clone()) })
+        == .Some(.HistoryLoaded { conversation: "c", cursor: .Some(700) })
+    cursor.resume = false
+    assert from_wire(.Signal, .HistoryLoaded { conversation: "c", cursor: .Some(cursor) })
+        == .Some(.HistoryLoaded { conversation: "c", cursor: .None })
+}
+
+test "a drawn message keeps its links on its text, and shows no empty part" (seed: u64, mut t: std.Tape) {
+    let m = tidy(draw_kind(mut t), draw_row(mut t))
+    let last: u64 = 0
+    for l in m.links {
+        assert l.start >= last && l.start < l.end && l.end <= m.body.len()
+        last = l.end
+    }
+    assert m.reactions.all { r => r.count > 0 && !r.emoji.is_empty() }
+    assert m.file is .None || (m.file is .Some(f) && !f.name.is_empty() && !f.name.contains("/") && f.file >= 0)
+    assert m.video is .None || (m.video is .Some(v) && v.file > 0)
+}
+
+test "an event drops only when it shows nothing" (seed: u64, mut t: std.Tape) {
+    let event = draw_event(mut t)
+    assert from_wire(draw_kind(mut t), event.clone()) is .Some(_) || event is .PairCode { .. } | .Avatar { .. }
+}

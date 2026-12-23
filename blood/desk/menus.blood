@@ -1,0 +1,177 @@
+/// The menus: adding an account, the settings, and the right click of a row or a message.
+namespace desk
+
+const QUICK: [str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"]
+
+fn open_menu(c: core.Core, mut u: Ui, mut p: Painter) needs { ui.WindowHost } {
+    let .Some(open) = u.menu.clone() else { return }
+    let up = open.up
+    let w: f32 = match open.menu {
+        .AddAccount => 200.0
+        .Settings => 298.0
+        .Account(_) => 150.0
+        .Chat { account, chat } => if c.find_chat(account, chat) is .Some(r) && !(c.mute(r) is .Protocol) { 116.0 } else { 210.0 }
+        .Topic { .. } => 180.0
+        .Message(_) => if c.actions(c.pane.account).react { 7.0 * 36.0 } else { 160.0 }
+    }
+    popup(mut u, mut p, open.x, open.y, w, up) { mut u, mut p, x, y, w =>
+        match open.menu {
+            .AddAccount => add_account_menu(c, mut p, x, y, w)
+            .Settings => settings_menu(c, u, mut p, x, y, w)
+            .Account(account) => account_menu(c, mut p, account, x, y, w)
+            .Chat { account, chat } => if c.find_chat(account, chat) is .Some(r) {
+                let top = y
+                if c.can_mark_read(r) { top += menu_item(mut p, x, top, w, "Mark as read", "Mark as read", .Do(.MarkRead { account, chat: chat.clone() }), true) }
+                top += mute_items(mut p, account, chat, c.mute(r), "chat", x, top, w)
+                top - y
+            } else { 0.0 }
+            .Topic { chat, topic } => {
+                let account = c.pane.account
+                let mute: prefs.Mute = if c.find_chat(account, chat) is .Some(r) && c.inboxes[r.inbox].topic_at(chat, topic) is .Some(i) { c.topic_mute(account, c.inboxes[r.inbox].topics[i]) } else { .None }
+                mute_items(mut p, account, tw.topic_mute_id(chat, topic), mute, "topic", x, y, w)
+            }
+            .Message(id) => message_menu(c, mut p, id, x, y, w)
+        }
+    }
+}
+
+fn mute_items(mut p: Painter, account: tw.Account, id: str, mute: prefs.Mute, what: str, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    if mute is .Protocol {
+        let name = account.kind.name()
+        let top = y + menu_item(mut p, x, y, w, "Muted in $name", "Muted in $name", .Nothing, false)
+        top += wrapped(mut p, x + S, top, w - 2.0 * S, "Only $name can unmute it", CAPTION, REGULAR, p.pal.text2) + XS
+        return top - y
+    }
+    let off = mute is .None
+    let name = if off { "Mute $what" } else { "Unmute $what" }
+    menu_item(mut p, x, y, w, name, name, .Do(.SetMute { account, id: id.clone(), muted: off }), true)
+}
+
+fn add_account_menu(c: core.Core, mut p: Painter, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let top = y
+    for kind in tw.KINDS {
+        let there = c.inboxes.find_index { b => b.account == tw.first(kind) }
+        let .Some(i) = there else { continue }
+        top += menu_item(mut p, x, top, w, kind.name(), "Add a ${kind.name()} account", .Do(.AddAccount(kind)), !c.inboxes[i].helper_missing())
+    }
+    top - y
+}
+
+fn account_menu(c: core.Core, mut p: Painter, account: tw.Account, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let label = account.label()
+    let top = y
+    if c.other is .Some(_) { top += menu_item(mut p, x, top, w, "Close split", "Close split", .Do(.CloseSplit), true) }
+    else { top += menu_item(mut p, x, top, w, "Open in split", "Open in split: $label", .Do(.OpenSplit(account)), true) }
+    top += separator(mut p, x, top, w)
+    top += menu_item(mut p, x, top, w, "Move up", "Move up: $label", .Do(.MoveAccount { account, up: true }), true)
+    top += menu_item(mut p, x, top, w, "Move down", "Move down: $label", .Do(.MoveAccount { account, up: false }), true)
+    let .Some(i) = c.inboxes.find_index({ b => b.account == account }) else { return top - y }
+    let linked = c.inboxes[i].linked()
+    if account.slot > 0 && !linked && !c.inboxes[i].helper_stopped() && !c.inboxes[i].helper_missing() {
+        top += separator(mut p, x, top, w)
+        top += menu_item(mut p, x, top, w, "Link", "Link account: $label", .Do(.LinkAccount(account)), true)
+        top += menu_item(mut p, x, top, w, "Remove", "Remove account: $label", .Do(.RemoveAccount(account)), true)
+    }
+    if linked {
+        top += separator(mut p, x, top, w)
+        top += menu_item(mut p, x, top, w, "Unlink…", "Unlink $label", .Show(.Unlink(account)), true)
+    }
+    top - y
+}
+
+/// The emoji button of a menu and of the picker.
+fn emoji_cell(mut p: Painter, at: ui.Rect, emoji: view str, size: f32, mine: bool, move act: Act, name: view str) {
+    if mine || p.hot(act) { p.fill(at, if mine { p.pal.selected } else { p.pal.hover }, R_CONTROL) }
+    p.emoji(at, emoji, size)
+    p.tip(at, name)
+    p.zone(at, move act, name, .Toggle(mine))
+}
+
+fn message_menu(c: core.Core, mut p: Painter, id: str, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let .Some(i) = c.row_at(c.pane, id) else { return 0.0 }
+    let m = c.rows(c.pane)[i].clone()
+    let can = c.actions(c.pane.account)
+    let top = y
+    if can.react {
+        for k in 0..QUICK.len() {
+            let mine = m.reactions.any { r => r.mine && r.emoji == QUICK[k] }
+            let at = ui.Rect.new(x + k.to_f32() * 36.0, top, 36.0, 32.0)
+            emoji_cell(mut p, at, QUICK[k], 18.0, mine, .Do(.React { message: id.clone(), emoji: QUICK[k].clone(), add: !mine }), "React with ${QUICK[k]}")
+        }
+        let more = ui.Rect.new(x + 6.0 * 36.0, top, 36.0, 32.0)
+        let act: Act = .Show(.Emoji(id.clone()))
+        if p.hot(act) { p.fill(more, p.pal.hover, R_CONTROL) }
+        p.icon(more, .Plus, 18.0, p.pal.text)
+        p.tip(more, "More reactions")
+        p.zone(more, move act, "More reactions", .Button)
+        top += 36.0
+        top += separator(mut p, x, top, w)
+    }
+    if can.reply { top += menu_item(mut p, x, top, w, "Reply", "Reply", .Do(.ReplyTo { message: id.clone() }), true) }
+    if !m.body.is_empty() { top += menu_item(mut p, x, top, w, "Copy text", "Copy text", .Copy(m.body.clone()), true) }
+    if can.edit && core.can_edit(m) { top += menu_item(mut p, x, top, w, "Edit", "Edit", .Do(.Edit { message: id.clone() }), true) }
+    if can.forward && core.can_forward(m) {
+        top += menu_item(mut p, x, top, w, "Forward…", "Forward…", .Do(.OpenForward { message: .Some(id.clone()) }), true)
+        top += menu_item(mut p, x, top, w, "Select", "Select", .Do(.Select { message: id.clone() }), true)
+    }
+    let (me, everyone) = (can.delete_for_me, can.delete_for_everyone && m.outbound)
+    if me || everyone { top += menu_item(mut p, x, top, w, "Delete…", "Delete…", .Show(.Delete { message: id.clone(), me, everyone }), true) }
+    top - y
+}
+
+const CONTROL_HINT: str = "Programs that run as you on this computer can then read your chats and take a picture of this window, with the thinwire command line or its MCP server. This switch does not let them send a message."
+const CONTROL_UI_HINT: str = "Programs that run as you on this computer can then click, type, and press keys in this window. They can open chats, mark them as read, and send messages as you."
+const CONTROL_SEND_HINT: str = "Programs that run as you on this computer can then send text messages as you to any chat, with no question in this window."
+const PREVIEWS_HINT: str = "Thinwire reads the page of a link that has no preview from the chat service, and shows a card. The site of the link then sees your IP address. A sender can use this to learn that you read the message."
+
+fn settings_menu(c: core.Core, u: Ui, mut p: Painter, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let s = c.prefs.clone()
+    let top = y
+    top += menu_item(mut p, x, top, w, "Refresh", "Refresh", .Do(.Refresh), true)
+    if !c.is_linked(c.login.account) { top += menu_item(mut p, x, top, w, "Advanced", "Advanced", .Do(.OpenApiKeys), true) }
+    top += separator(mut p, x, top, w)
+
+    top += menu_caption(mut p, x, top, w, "Theme")
+    let left = x
+    left += choice(mut p, left, top, "System", s.theme is .System, .Do(.SetTheme(.System))) + 4.0
+    left += choice(mut p, left, top, "Light", s.theme is .Light, .Do(.SetTheme(.Light))) + 4.0
+    let _ = choice(mut p, left, top, "Dark", s.theme is .Dark, .Do(.SetTheme(.Dark)))
+    top += 33.0 + separator(mut p, x, top + 33.0, w)
+
+    top += menu_caption(mut p, x, top, w, "Notifications")
+    top += checkbox(mut p, x, top, w, "Show notifications", s.notifications, true, .Do(.SetNotifications(!s.notifications)), "") + 4.0
+    top += checkbox(mut p, x, top, w, "Hide message text", !s.notification_preview, s.notifications, .Do(.SetPreview(!s.notification_preview)), "") + 4.0
+    top += checkbox(mut p, x, top, w, "Show unread count on the app icon", s.unread_badge, true, .Do(.SetUnreadBadge(!s.unread_badge)), "") + 4.0
+    top += separator(mut p, x, top, w)
+
+    top += menu_caption(mut p, x, top, w, "Chats")
+    top += checkbox(mut p, x, top, w, "Show others when I type", s.send_typing, true, .Do(.SetSendTyping(!s.send_typing)), "") + 4.0
+    let _ = p.label(x, top, w, "Message colors", CAPTION, REGULAR, p.pal.text)
+    top += 19.0
+    top += radio(mut p, x, top, w, "Me and others", !s.person_colors, .Do(.SetPersonColors(false))) + 4.0
+    top += radio(mut p, x, top, w, "One color for each person", s.person_colors, .Do(.SetPersonColors(true))) + 4.0
+    top += checkbox(mut p, x, top, w, "Link previews", s.link_previews, true, .Do(.SetLinkPreviews(!s.link_previews)), PREVIEWS_HINT) + 4.0
+    let _ = p.label(x, top, w, "Download media", CAPTION, REGULAR, p.pal.text)
+    top += 19.0
+    let cost = match c.cost { .Unmetered => "This network is unmetered.", .Metered => "This network is metered.", .Unknown => "The cost of this network is unknown." }
+    left = x
+    left += choice(mut p, left, top, "Never", s.media_download is .Never, .Do(.SetMedia(.Never))) + 4.0
+    let used = choice(mut p, left, top, "Unmetered", s.media_download is .Unmetered, .Do(.SetMedia(.Unmetered)))
+    p.tip(ui.Rect.new(left, top, used, 29.0), "On unmetered networks. $cost")
+    left += used + 4.0
+    let _ = choice(mut p, left, top, "Always", s.media_download is .Always, .Do(.SetMedia(.Always)))
+    top += 33.0 + separator(mut p, x, top + 33.0, w)
+
+    top += menu_caption(mut p, x, top, w, "Local control")
+    top += checkbox(mut p, x, top, w, "Let the CLI and MCP read chats", s.local_control, true, .Do(.SetControl(!s.local_control)), CONTROL_HINT) + 4.0
+    top += checkbox(mut p, x, top, w, "Let the CLI and MCP use the window", s.local_control_ui, s.local_control, .Do(.SetControlUi(!s.local_control_ui)), CONTROL_UI_HINT) + 4.0
+    top += checkbox(mut p, x, top, w, "Let the CLI and MCP send messages", s.local_control_send, s.local_control, .Do(.SetControlSend(!s.local_control_send)), CONTROL_SEND_HINT) + 4.0
+    top += separator(mut p, x, top, w)
+
+    top += menu_caption(mut p, x, top, w, "About")
+    let build = u.build.clone()
+    let _ = p.label(x, top, w, if build.is_empty() { "Local build" } else { "Build $build" }, CAPTION, REGULAR, p.pal.text2)
+    top += 19.0
+    top += menu_item(mut p, x, top, w, "Check for Updates", "Check for Updates", .Update(.CheckNow), true)
+    top - y - 4.0
+}

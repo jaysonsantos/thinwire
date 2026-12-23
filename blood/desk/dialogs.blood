@@ -1,0 +1,411 @@
+/// The boxes over the window.
+namespace desk
+
+fn open_dialog(c: core.Core, mut u: Ui, mut p: Painter) needs { ui.WindowHost, std.sys.Clock } {
+    if c.forward is .Some(_) { forward_picker(c, mut u, mut p) }
+    if c.review is .Some(kind) { review(mut u, mut p, kind) }
+    let .Some(open) = u.dialog.clone() else { return }
+    match open {
+        .Delete { message, me, everyone } => delete_box(c, mut u, mut p, message, me, everyone)
+        .Unlink(account) => unlink_box(mut u, mut p, account)
+        .Details { account, chat } => details_box(c, mut u, mut p, account, chat)
+        .Emoji(message) => emoji_box(c, mut u, mut p, message)
+        .Link { url, label } => link_box(mut u, mut p, url, label)
+        .Switcher => switcher_box(c, mut u, mut p)
+        .Photo(message) => photo_box_over(c, mut u, mut p, message)
+    }
+}
+
+fn review(mut u: Ui, mut p: Painter, kind: tw.Kind) needs { ui.WindowHost } {
+    dialog(mut u, mut p, 480.0, .Do(.CloseReview)) { mut _u, mut p, x, y, w =>
+        let signal = kind is .Signal
+        let top = y + wrapped(mut p, x, y, w, if signal { core.SIGNAL_HEADING } else { BAN_HEADING }, HEADING, SEMIBOLD, p.pal.text) + 12.0
+        if signal {
+            for line in [core.SIGNAL_RISK, core.SIGNAL_HELPER] { top += wrapped(mut p, x, top, w, line, BODY, REGULAR, p.pal.text) + 12.0 }
+        } else {
+            for line in core.RISKS { top += wrapped(mut p, x, top, w, line, BODY, REGULAR, p.pal.text) + 12.0 }
+        }
+        let _ = text_button(mut p, x, top, "Close", .Do(.CloseReview), true)
+        top + BUTTON_H - y
+    }
+}
+
+fn delete_box(c: core.Core, mut u: Ui, mut p: Painter, message: str, me: bool, everyone: bool) needs { ui.WindowHost } {
+    if c.row_at(c.pane, message) is .None {
+        u.dialog = .None
+        return
+    }
+    let all = if me && everyone { u.tick } else { everyone }
+    dialog(mut u, mut p, 300.0, .Close) { mut _u, mut p, x, y, w =>
+        let top = y + wrapped(mut p, x, y, w, "Delete this message?", BODY, SEMIBOLD, p.pal.text) + 6.0 + S
+        if me && everyone { top += checkbox(mut p, x, top, w, "Also delete for everyone", all, true, .Tick, "") + 6.0 }
+        top += wrapped(mut p, x, top, w, if all { "Every member of the chat loses it." } else { "Only this account loses it. The others keep it." }, SECONDARY, REGULAR, p.pal.text2) + M + 6.0
+        let used = text_button(mut p, x, top, "Delete", .Do(.Delete { message: message.clone(), for_everyone: all }), true)
+        let _ = text_button(mut p, x + used + S, top, "Cancel", .Close, true)
+        top + BUTTON_H - y
+    }
+}
+
+fn unlink_box(mut u: Ui, mut p: Painter, account: tw.Account) needs { ui.WindowHost } {
+    dialog(mut u, mut p, 320.0, .Close) { mut _u, mut p, x, y, w =>
+        let top = y + wrapped(mut p, x, y, w, "Unlink ${account.label()}?", BODY, SEMIBOLD, p.pal.text) + 6.0 + S
+        top += wrapped(mut p, x, top, w, core.unlink_notice(account.kind), BODY, REGULAR, p.pal.text) + 6.0 + M
+        let used = text_button(mut p, x, top, "Unlink", .Do(.UnlinkAccount(account)), true)
+        let _ = text_button(mut p, x + used + S, top, "Cancel", .Close, true)
+        top + BUTTON_H - y
+    }
+}
+
+fn details_box(c: core.Core, mut u: Ui, mut p: Painter, account: tw.Account, chat: str) needs { ui.WindowHost, std.sys.Clock } {
+    let still = c.pane.account == account && c.pane.chat == .Some(chat.clone())
+    let .Some(r) = c.find_chat(account, chat) else {
+        u.dialog = .None
+        return
+    }
+    if !still {
+        u.dialog = .None
+        return
+    }
+    let now = u.now
+    dialog(mut u, mut p, 320.0, .Close) { mut _u, mut p, x, y, w =>
+        let row = c.chat(r)
+        let top = y
+        avatar(mut p, ui.Rect.new(x + (w - 96.0) / 2.0, top, 96.0, 96.0), row.avatar, row.title, .Some(account.kind), p.pal.bg)
+        top += 96.0 + S + 12.0
+        top += centered(mut p, x, top, w, row.title, HEADING, SEMIBOLD, p.pal.text) + 6.0
+        top += centered(mut p, x, top, w, "${if row.group { "Group" } else { "Person" }} · ${account.label()}", SECONDARY, REGULAR, p.pal.text2) + 6.0
+        if c.chat_status(r) is .Some(s) { top += centered(mut p, x, top, w, status_words(s, now), SECONDARY, REGULAR, p.pal.text2) + 6.0 }
+        top += M
+        let mute = c.mute(r)
+        let line = match mute {
+            .None => "Notifications are on."
+            .Here => "Muted in thinwire."
+            .Protocol => "Muted in ${account.kind.name()}. Unmute it there to get notifications."
+        }
+        top += wrapped(mut p, x, top, w, line, BODY, REGULAR, p.pal.text2) + 6.0
+        if !(mute is .Protocol) { top += checkbox(mut p, x, top, w, "Mute in thinwire", mute is .Here, true, .Do(.SetMute { account, id: row.id.clone(), muted: mute is .None }), "") + 6.0 }
+        if !row.writable { top += wrapped(mut p, x, top, w, "You cannot send messages in this chat.", BODY, REGULAR, p.pal.text2) + 6.0 }
+        if row.topics { top += wrapped(mut p, x, top, w, "This chat has topics.", BODY, REGULAR, p.pal.text2) + 6.0 }
+        top += M
+        let _ = text_button(mut p, x, top, "Close", .Close, true)
+        top + BUTTON_H - y
+    }
+}
+
+fn link_box(mut u: Ui, mut p: Painter, url: str, label: str) needs { ui.WindowHost } {
+    let host = tw.url_host(url)
+    dialog(mut u, mut p, 380.0, .Close) { mut _u, mut p, x, y, w =>
+        let top = y + wrapped(mut p, x, y, w, "Open link?", BODY, SEMIBOLD, p.pal.text) + 6.0 + S
+        top += wrapped(mut p, x, top, w, "The link text is not the address that opens.", BODY, REGULAR, p.pal.text) + 6.0 + S
+        top += wrapped(mut p, x, top, w, "Link text:", CAPTION, REGULAR, p.pal.text2) + 6.0
+        top += wrapped(mut p, x, top, w, "“${first_line(label)}”", BODY, REGULAR, p.pal.text) + 6.0
+        top += wrapped(mut p, x, top, w, "Opens:", CAPTION, REGULAR, p.pal.text2) + 6.0
+        if !host.is_empty() { top += wrapped(mut p, x, top, w, host, BODY, SEMIBOLD, p.pal.text) + 6.0 }
+        top += wrapped(mut p, x, top, w, url, CAPTION, REGULAR, p.pal.text2) + 6.0 + M
+        let _ = text_button(mut p, x, top, if host.is_empty() { "Open link" } else { "Open $host" }, .Url(url.clone()), true)
+        top += BUTTON_H + 6.0
+        let _ = text_button(mut p, x, top, "Cancel", .Close, true)
+        top + BUTTON_H - y
+    }
+}
+
+const CELL: f32 = 36.0
+const COLUMNS: u64 = 8
+
+fn emoji_box(c: core.Core, mut u: Ui, mut p: Painter, message: str) needs { ui.WindowHost } {
+    let .Some(at) = c.row_at(c.pane, message) else {
+        u.dialog = .None
+        return
+    }
+    let mine: Vec<str> = [r.emoji.clone() for r in c.rows(c.pane)[at].reactions if r.mine]
+    let query = u.text_of(.Emoji).trim().lower()
+    let groups: Vec<EmojiGroup> = []
+    if query.is_empty() {
+        if !c.prefs.recent_emoji.is_empty() { groups.push(EmojiGroup { title: "Recent", emoji: [(e.clone(), "recent emoji") for e in c.prefs.recent_emoji] }) }
+        for g in emoji_groups() { groups.push(g.clone()) }
+    } else {
+        let found: Vec<(str, str)> = []
+        for g in emoji_groups() { for e in g.emoji { if e.1.contains(query) || e.0 == query { found.push(e.clone()) } } }
+        groups.push(EmojiGroup { title: "", emoji: found })
+    }
+    dialog(mut u, mut p, CELL * COLUMNS.to_f32() + 18.0, .Close) { mut u, mut p, x, y, w =>
+        let top = y + wrapped(mut p, x, y, w, "React with an emoji", BODY, SEMIBOLD, p.pal.text) + 6.0 + S
+        field(mut u, mut p, .Emoji, ui.Rect.new(x, top, w, BUTTON_H), FieldLook { hint: "Search emoji", name: "Search emoji", radius: R_CONTROL, pad_x: S, pad_y: 7.0 })
+        top += BUTTON_H + 6.0 + S
+        // The list keeps its height, so the box does not jump while the user types.
+        let _ = list_in(mut u, mut p, .Typed(.Emoji), x, top, w, 320.0) { mut _u, mut p, x, y, w =>
+            let line = y
+            for g in groups {
+                if !g.title.is_empty() { line += wrapped(mut p, x, line, w, g.title, CAPTION, SEMIBOLD, p.pal.text2) + 6.0 }
+                if g.emoji.is_empty() { line += wrapped(mut p, x, line, w, "No emoji matches.", BODY, REGULAR, p.pal.text2) }
+                for i in 0..g.emoji.len() {
+                    let cell = ui.Rect.new(x + (i % COLUMNS).to_f32() * CELL, line + (i / COLUMNS).to_f32() * (CELL + 6.0), CELL, CELL)
+                    if !p.seen(cell) { continue }
+                    let e = g.emoji[i].clone()
+                    emoji_cell(mut p, cell, e.0, 20.0, mine.contains(e.0), .Emoji(e.0.clone()), e.1)
+                }
+                line += ((g.emoji.len() + COLUMNS - 1) / COLUMNS).to_f32() * (CELL + 6.0) + S
+            }
+            line - y
+        }
+        top += 320.0 + S
+        let _ = text_button(mut p, x, top, "Cancel", .Close, true)
+        top + BUTTON_H - y
+    }
+}
+
+fn forward_picker(c: core.Core, mut u: Ui, mut p: Painter) needs { ui.WindowHost } {
+    let .Some(f) = c.forward else { return }
+    let n = f.messages.len()
+    dialog(mut u, mut p, 340.0, .Do(.CancelForward)) { mut u, mut p, x, y, w =>
+        let .Some(f) = c.forward else { return 0.0 }
+        let top = y + wrapped(mut p, x, y, w, if n == 1 { "Forward message" } else { "Forward $n messages" }, BODY, SEMIBOLD, p.pal.text) + 6.0 + S
+        if f.topic_chat is .Some(chat) {
+            top = forward_topics(c, mut u, mut p, f, chat, x, top, w)
+        } else {
+            u.set_text(.Forward, f.query)
+            field(mut u, mut p, .Forward, ui.Rect.new(x, top, w, BUTTON_H), FieldLook { hint: "Search chats", name: "Search chats", radius: R_CONTROL, pad_x: S, pad_y: 7.0 })
+            top += BUTTON_H + 6.0 + S
+            let rows = c.forward_targets(f)
+            top += list_in(mut u, mut p, .Typed(.Forward), x, top, w, 320.0) { mut _u, mut p, x, y, w =>
+                if rows.is_empty() { return wrapped(mut p, x, y, w, "No chat matches.", BODY, REGULAR, p.pal.text2) }
+                for i in 0..rows.len() {
+                    let row = ui.Rect.new(x, y + i.to_f32() * 50.0, w, 44.0)
+                    if !p.seen(row) { continue }
+                    let chat = c.chat(rows[i])
+                    let act: Act = .Do(.ForwardTo { chat: chat.id.clone() })
+                    let ring = row_back(mut p, row, p.pal.bg, false, p.hot(act))
+                    avatar(mut p, ui.Rect.new(x + S, row.y + 6.0, 32.0, 32.0), chat.avatar, chat.title, .Some(f.account.kind), ring)
+                    want_avatar(mut p, f.account, chat)
+                    let end = if chat.topics { w - 2.0 * M } else { w - S }
+                    if chat.topics { p.icon(ui.Rect.new(x + w - 2.0 * M, row.y, 2.0 * M, 44.0), .Right, 12.0, p.pal.text2) }
+                    let _ = p.label(x + S + 32.0 + M, row.y + 13.0, end - S - 32.0 - M, chat.title, BODY, REGULAR, p.pal.text)
+                    p.zone(row, move act, "Forward to ${chat.title}", .Button)
+                }
+                rows.len().to_f32() * 50.0 - 6.0
+            }
+        }
+        top += M + 6.0
+        let _ = text_button(mut p, x, top, "Cancel", .Do(.CancelForward), true)
+        top + BUTTON_H - y
+    }
+}
+
+fn forward_topics(c: core.Core, mut u: Ui, mut p: Painter, f: core.Forward, chat: str, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let top = y
+    let used = text_button(mut p, x, top, "‹ Back", .Do(.ForwardBack), true)
+    let title = if c.find_chat(f.account, chat) is .Some(r) { c.chat(r).title.clone() } else { "" }
+    let _ = p.label(x + used + S, top + 7.0, w - used - S, title, BODY, SEMIBOLD, p.pal.text)
+    top += BUTTON_H + 6.0 + S
+    let topics = c.forward_topics(f)
+    let inbox = if c.find_chat(f.account, chat) is .Some(r) { r.inbox } else { 0 }
+    top += list_in(mut u, mut p, .Typed(.Forward), x, top, w, 280.0) { mut _u, mut p, x, y, w =>
+        if topics.is_empty() { return wrapped(mut p, x, y, w, "The topics of this chat are not loaded.", BODY, REGULAR, p.pal.text2) }
+        for i in 0..topics.len() {
+            let row = ui.Rect.new(x, y + i.to_f32() * 50.0, w, 44.0)
+            if !p.seen(row) { continue }
+            let t = c.inboxes[inbox].topics[topics[i]].clone()
+            let act: Act = .Do(.ForwardToTopic(t.topic))
+            let _ = row_back(mut p, row, p.pal.bg, false, p.hot(act))
+            let tile = ui.Rect.new(x + S, row.y + 6.0, 32.0, 32.0)
+            p.fill(tile, p.pal.sidebar, 8.0)
+            p.icon(tile, .Hash, 14.0, p.pal.text2)
+            let _ = p.label(x + S + 32.0 + M, row.y + 13.0, w - 2.0 * S - 32.0 - M, t.name, BODY, REGULAR, p.pal.text)
+            p.zone(row, move act, "Forward to ${t.name}", .Button)
+        }
+        topics.len().to_f32() * 50.0 - 6.0
+    } + 6.0 + S
+    field(mut u, mut p, .NewTopic, ui.Rect.new(x, top, w - 72.0 - S, BUTTON_H), FieldLook { hint: "New topic", name: "New topic name", radius: R_CONTROL, pad_x: S, pad_y: 7.0 })
+    let ready = !u.text_of(.NewTopic).trim().is_empty()
+    let button = ui.Rect.new(x + w - 72.0, top, 72.0, BUTTON_H)
+    p.tip(button, "Make this topic and forward into it")
+    wide_button(mut p, button, "Create", .Submit(.NewTopic), ready, false)
+    top + BUTTON_H
+}
+
+const RECENT_ROWS: u64 = 6
+const SWITCH_ROWS: u64 = 60
+
+/// Lower case with no common Latin accents.
+fn fold(text: str) -> str {
+    let out = ""
+    for ch in text.lower().chars() {
+        let c: u32 = ch
+        let plain: str = if c >= 0xE0 && c <= 0xE5 { "a" } else if c == 0xE7 { "c" } else if c >= 0xE8 && c <= 0xEB { "e" }
+            else if c >= 0xEC && c <= 0xEF { "i" } else if c == 0xF1 { "n" } else if c >= 0xF2 && c <= 0xF6 { "o" }
+            else if c >= 0xF9 && c <= 0xFC { "u" } else if c == 0xFD || c == 0xFF { "y" } else { "" }
+        if plain.is_empty() { out.push_char(ch) } else { out.push(plain) }
+    }
+    out
+}
+
+/// 0 at the start of the name, 1 at the start of a word, 2 inside a word.
+fn match_class(title: str, query: str) -> Option<u8> {
+    let first = title.find(query) catch { std.NotFound {} => return .None }
+    if first == 0 { return .Some(0) }
+    let at = first
+    loop {
+        let before = title.decode_char(title.char_start_before(at)).c
+        if !std.text.is_alphanumeric(before) { return .Some(1) }
+        let next = title.find_from(query, at + 1) catch { std.NotFound {} => return .Some(2) }
+        at = next
+    }
+}
+
+/// A row of the switcher. `recent` is the first section.
+@derive(Copy)
+struct Switch { chat: core.ChatRef, recent: bool }
+
+fn switch_rows(c: core.Core, mut u: Ui) -> Vec<Switch> {
+    let query = fold(u.text_of(.Switcher).trim())
+    let chats = c.all_chats()
+    let open = c.open_chat(c.pane)
+    let out: Vec<Switch> = []
+    if query.is_empty() {
+        for (account, chat) in u.recent {
+            if out.len() >= RECENT_ROWS { break }
+            let .Some(r) = c.find_chat(account, chat) else { continue }
+            if open == .Some(r) || !chats.contains(r) { continue }
+            out.push(Switch { chat: r, recent: true })
+        }
+        for r in chats {
+            if out.len() >= SWITCH_ROWS { break }
+            if open == .Some(r) || out.any({ s => s.chat == r }) { continue }
+            out.push(Switch { chat: r, recent: false })
+        }
+        return out
+    }
+    for class in 0u8..3 {
+        for near in [true, false] {
+            for r in chats {
+                if out.len() >= SWITCH_ROWS { return out }
+                if (c.inboxes[r.inbox].account == c.pane.account) != near { continue }
+                if match_class(fold(c.chat(r).title), query) == .Some(class) { out.push(Switch { chat: r, recent: false }) }
+            }
+        }
+    }
+    out
+}
+
+fn switcher_box(c: core.Core, mut u: Ui, mut p: Painter) needs { ui.WindowHost } {
+    let rows = switch_rows(c, mut u)
+    if u.switch_at >= rows.len() { u.switch_at = if rows.is_empty() { 0 } else { rows.len() - 1 } }
+    let marked = u.switch_at
+    let sections = u.text_of(.Switcher).trim().is_empty()
+    let accounts: u64 = 0
+    for b in c.inboxes { if b.session { accounts += 1 } }
+    // The rows start here, so the marked one can scroll into view.
+    let tops: Vec<f32> = []
+    let y: f32 = 0.0
+    for i in 0..rows.len() {
+        if sections && (i == 0 || rows[i].recent != rows[i - 1].recent) { y += 25.0 }
+        tops.push(y)
+        y += 48.0 + 6.0
+    }
+    let whole = std.f32.max(y - 6.0, 18.0)
+    if u.switch_moved && !rows.is_empty() {
+        let s = u.scroll_of(.Typed(.Switcher))
+        if tops[marked] < u.scrolls[s].at { u.scrolls[s].at = if marked == 0 { 0.0 } else { tops[marked] } }
+        if tops[marked] + 48.0 > u.scrolls[s].at + 380.0 { u.scrolls[s].at = tops[marked] + 48.0 - 380.0 }
+        u.switch_moved = false
+    }
+    dialog(mut u, mut p, 420.0, .Close) { mut u, mut p, x, y, w =>
+        let top = y
+        field(mut u, mut p, .Switcher, ui.Rect.new(x, top, w, BUTTON_H), FieldLook { hint: "Search chats in every account", name: "Switch to chat", radius: R_CONTROL, pad_x: S, pad_y: 7.0 })
+        top += BUTTON_H + 6.0 + S
+        top += list_in(mut u, mut p, .Typed(.Switcher), x, top, w, 380.0) { mut _u, mut p, x, y, w =>
+            if rows.is_empty() { return wrapped(mut p, x, y, w, "No chat matches.", BODY, REGULAR, p.pal.text2) }
+            for i in 0..rows.len() {
+                let row = ui.Rect.new(x, y + tops[i], w, 48.0)
+                if sections && (i == 0 || rows[i].recent != rows[i - 1].recent) {
+                    let _ = p.label(x, row.y - 21.0, w, if rows[i].recent { "RECENT" } else { "CHATS" }, CAPTION, SEMIBOLD, p.pal.text3)
+                }
+                if !p.seen(row) { continue }
+                let chat = c.chat(rows[i].chat)
+                let account = c.inboxes[rows[i].chat.inbox].account
+                let act: Act = .Do(.JumpToChat { account, chat: chat.id.clone() })
+                let ring = row_back(mut p, row, p.pal.bg, false, i == marked || p.hot(act))
+                avatar(mut p, ui.Rect.new(x + S, row.y + 7.0, 34.0, 34.0), chat.avatar, chat.title, .Some(account.kind), ring)
+                want_avatar(mut p, account, chat)
+                let left = x + S + 34.0 + M
+                let stop = x + w - S
+                let unread = c.unread(rows[i].chat)
+                if unread > 0 { stop -= unread_badge(mut p, stop, row.y + 24.0, unread.to_u64(), !(c.mute(rows[i].chat) is .None)) + S }
+                let _ = p.label(left, row.y + if accounts > 1 { 6.0 } else { 15.0 }, stop - left, chat.title, BODY, MEDIUM, p.pal.text)
+                if accounts > 1 { let _ = p.label(left, row.y + 27.0, stop - left, account.label(), CAPTION, REGULAR, p.pal.text3) }
+                p.zone(row, move act, "Open ${chat.title}, ${account.label()}", .Button)
+            }
+            whole
+        } + 6.0 + S
+        top += wrapped(mut p, x, top, w, "Up and Down to move, Enter to open, Esc to close", CAPTION, REGULAR, p.pal.text3)
+        top - y
+    }
+}
+
+/// A photo over the whole window.
+fn photo_box_over(c: core.Core, mut u: Ui, mut p: Painter, message: str) needs { ui.WindowHost } {
+    let photo: Option<tw.Photo> = if c.row_at(c.pane, message) is .Some(i) { c.rows(c.pane)[i].photo.clone() } else { .None }
+    let .Some(pic) = photo else {
+        u.dialog = .None
+        return
+    }
+    let all = ui.Rect.new(0.0, 0.0, u.w, u.h)
+    p.pane = 0
+    p.menu = .Nothing
+    p.group(all)
+    p.fill(all, black(200.0 / 255.0), 0.0)
+    p.zone(all, .Close, "Close photo", .Button)
+    let (w, h) = (std.num.max(pic.width, 1u32).to_f32(), std.num.max(pic.height, 1u32).to_f32())
+    let fit = std.f32.min((u.w - 48.0) / w, (u.h - 48.0) / h)
+    let grow = std.f32.min(fit, 2.0)
+    let at = ui.Rect.new(std.f32.round((u.w - w * grow) / 2.0), std.f32.round((u.h - h * grow) / 2.0), std.f32.round(w * grow), std.f32.round(h * grow))
+    // The large picture asks for the size of its box, from the account of the open chat.
+    let .Some(r) = c.open_chat(c.pane) else { return }
+    let t = Talk { account: c.pane.account, chat: r, group: false, colors: false, actions: tw.Actions {}, selecting: false, cards: false }
+    p.lift()
+    let done = photo_pixels(mut p, t, message, pic, at, 0.0, false)
+    if !done && !pic.failed { p.icon(at, .Spinner, 28.0, hex(0xFFFFFF)) }
+}
+
+/// The video over the whole window, with its bar.
+fn video_over(c: core.Core, mut u: Ui, mut p: Painter) needs { ui.WindowHost } {
+    if u.clip_inline || !(u.clip is .Playing(_)) { return }
+    let _ = c
+    let all = ui.Rect.new(0.0, 0.0, u.w, u.h)
+    p.pane = 0
+    p.menu = .Nothing
+    p.group(all)
+    p.fill(all, black(200.0 / 255.0), 0.0)
+    p.zone(all, .StopClip, "Close video", .Back)
+    let room = ui.Rect.new(24.0, 24.0, u.w - 48.0, u.h - 48.0 - 40.0)
+    if u.clip_shown && u.clip_w > 0 && u.clip_h > 0 {
+        let fit = std.f32.min(room.w / u.clip_w.to_f32(), room.h / u.clip_h.to_f32())
+        let (w, h) = (std.f32.round(u.clip_w.to_f32() * fit), std.f32.round(u.clip_h.to_f32() * fit))
+        let at = ui.Rect.new(room.x + (room.w - w) / 2.0, room.y + (room.h - h) / 2.0, w, h)
+        p.live(at, u.clip_image)
+        p.zone(at, .ToggleClip, if u.clip_paused { "Play video" } else { "Pause video" }, .Button)
+    } else {
+        p.icon(room, .Spinner, 28.0, hex(0xFFFFFF))
+    }
+    let name = if u.clip_ended { "Replay" } else if u.clip_paused { "Play" } else { "Pause" }
+    let (a, b) = (p.label_w(name, BUTTON, REGULAR) + 28.0, p.label_w("Close", BUTTON, REGULAR) + 28.0)
+    let left = (u.w - a - b - S) / 2.0
+    let y = u.h - 24.0 - 36.0
+    let _ = text_button(mut p, left, y, name, .ToggleClip, true)
+    let _ = text_button(mut p, left + a + S, y, "Close", .StopClip, true)
+}
+
+/// The box of the update check.
+fn update_box(mut u: Ui, mut p: Painter) needs { ui.WindowHost } {
+    let prompt = u.update.clone()
+    if prompt is .Quiet { return }
+    dialog(mut u, mut p, 360.0, .Update(prompt.closed())) { mut _u, mut p, x, y, w =>
+        let top = y
+        let title = prompt.title()
+        if !title.is_empty() { top += wrapped(mut p, x, top, w, title, BODY, SEMIBOLD, p.pal.text) + 6.0 + S }
+        top += wrapped(mut p, x, top, w, prompt.text(), BODY, REGULAR, p.pal.text) + 6.0 + M
+        let left = x
+        for b in prompt.buttons() { left += text_button(mut p, left, top, b.label, .Update(b.action), true) + S }
+        top + BUTTON_H - y
+    }
+}

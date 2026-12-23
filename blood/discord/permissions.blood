@@ -1,0 +1,73 @@
+/// The permissions of the bot in one channel. Only bit rules, in the order of the Discord docs:
+/// the server, "@everyone", the roles together, then the member.
+namespace discord
+
+/// Administrator: every permission.
+pub const ADMINISTRATOR: u64 = 8
+/// View Channel.
+pub const VIEW_CHANNEL: u64 = 1024
+/// Send Messages.
+pub const SEND_MESSAGES: u64 = 2048
+/// Read Message History.
+pub const READ_HISTORY: u64 = 65536
+
+/// Whom an overwrite of a channel is for.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Role(u64)
+    Member(u64)
+}
+
+/// A rule of one channel that changes the permissions of a role or a member.
+@derive(Copy, Eq, Show)
+pub struct Overwrite {
+    pub target: Target
+    pub allow: u64
+    pub deny: u64
+}
+
+/// The bot in one server. `base` is without the overwrites of a channel.
+@derive(Eq)
+pub struct Membership {
+    pub guild: u64
+    pub member: u64
+    pub owner: bool = false
+    pub base: u64
+    pub roles: Vec<u64> = []
+}
+
+fn applied(perms: u64, allow: u64, deny: u64) -> u64 { (perms & ~deny) | allow }
+
+/// What the bot can do in a channel with these overwrites. 0 when it does not see the channel.
+pub fn channel_permissions(m: Membership, overwrites: Vec<Overwrite>) -> u64 {
+    if m.owner || (m.base & ADMINISTRATOR) != 0 { return 18446744073709551615 }
+    let perms = m.base
+    for o in overwrites {
+        if o.target == Target.Role(m.guild) {
+            perms = applied(perms, o.allow, o.deny)
+            break
+        }
+    }
+    let allow: u64 = 0
+    let deny: u64 = 0
+    for o in overwrites {
+        if o.target is .Role(role) && role != m.guild && m.roles.contains(role) {
+            allow |= o.allow
+            deny |= o.deny
+        }
+    }
+    perms = applied(perms, allow, deny)
+    for o in overwrites {
+        if o.target == Target.Member(m.member) {
+            perms = applied(perms, o.allow, o.deny)
+            break
+        }
+    }
+    if (perms & VIEW_CHANNEL) == 0 { 0 } else { perms }
+}
+
+/// The bot sees the channel and its history.
+pub fn can_read(perms: u64) -> bool { (perms & VIEW_CHANNEL) != 0 && (perms & READ_HISTORY) != 0 }
+
+/// The bot reads the channel and writes in it.
+pub fn can_send(perms: u64) -> bool { can_read(perms) && (perms & SEND_MESSAGES) != 0 }

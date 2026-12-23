@@ -1,0 +1,117 @@
+/// Older pages of a thread, and the jump to a message that is not loaded.
+namespace core
+
+const RETRY_MS: i64 = 2_000
+const RETRY_MAX_MS: i64 = 60_000
+/// The most older pages that a click on a reply quote loads.
+const REPLY_PAGES: u32 = 5
+/// The most older pages that a click on a search result loads.
+const SEARCH_PAGES: u32 = 40
+
+/// The wait after `tries` pages in a row that added nothing.
+fn older_wait(tries: u32) -> i64 {
+    let wait = RETRY_MS
+    for _ in 1..if tries < 16 { tries } else { 16 } {
+        wait *= 2
+        if wait >= RETRY_MAX_MS { return RETRY_MAX_MS }
+    }
+    wait
+}
+
+/// The oldest message, when an older page can load now.
+fn Core.older_anchor(c: Core, now: i64) -> Option<str> {
+    if !c.pages_older(c.pane) { return .None }
+    let at = c.open_thread(c.pane)?
+    let b = c.inboxes[at.0]
+    let t = b.threads[at.1]
+    if b.opening.contains(t.chat) || t.rows.is_empty() || t.page.loading || t.page.at_start { return .None }
+    let oldest = t.rows[0].id.clone()
+    if t.page.anchor == oldest && now < t.page.retry_at { return .None }
+    .Some(oldest)
+}
+
+fn Core.load_older(mut c: Core, now: i64) {
+    let .Some(before) = c.older_anchor(now) else { return }
+    let .Some(at) = c.open_thread(c.pane) else { return }
+    c.inboxes[at.0].threads[at.1].page.loading = true
+    let cursor = c.inboxes[at.0].threads[at.1].page.cursor
+    c.inboxes[at.0].threads[at.1].page.cursor = .None
+    let conversation = c.inboxes[at.0].threads[at.1].chat.clone()
+    let topic = c.inboxes[at.0].threads[at.1].topic
+    c.ask(c.inboxes[at.0].account, .LoadOlder { conversation, topic, before, cursor })
+}
+
+/// An older page came. `failed` says that the protocol gave a note in place of a page.
+fn Page.settle(mut p: Page, before: str, oldest: str, more: bool, failed: bool, cursor: Option<u64>, now: i64) {
+    p.loading = false
+    p.failed = failed
+    if !failed { p.cursor = cursor }
+    if !more {
+        p.at_start = true
+        p.tries = 0
+        p.anchor = ""
+        return
+    }
+    if oldest == before {
+        p.tries = if p.anchor == before { p.tries.saturating_add(1) } else { 1 }
+        p.anchor = before.clone()
+        p.retry_at = now + older_wait(p.tries)
+    } else {
+        p.tries = 0
+        p.anchor = ""
+    }
+}
+
+fn Core.jump_to(mut c: Core, message: str, now: i64) {
+    c.jump = .None
+    if c.row_at(c.pane, message) is .Some(_) {
+        c.scroll_to_message = .Some(message.clone())
+        return
+    }
+    if c.pane.chat is .None || !c.pages_older(c.pane) { return }
+    c.jump = .Some(Jump { message: message.clone(), pages_left: REPLY_PAGES, patient: false })
+    c.continue_jump(now)
+}
+
+/// Opens the chat of a search result and scrolls to the message.
+fn Core.open_found(mut c: Core, account: tw.Account, chat: str, topic: Option<tw.Topic>, message: str, now: i64) {
+    let same = account == c.pane.account && c.pane.retained is .None
+    if !c.pane.all && !same { return }
+    let open = same && c.is_open_thread(account, chat, topic)
+    if !open {
+        let .Some(r) = c.find_chat(account, chat) else { return }
+        if c.chat(r).placeholder || !c.inboxes[r.inbox].session { return }
+        if !same { c.enter_account(account) }
+        let there = if topic is .Some(t) { c.select_topic(chat, t) } else { false }
+        if !there {
+            c.open(account, chat)
+            if topic is .Some(_) { return }
+        }
+    }
+    c.jump = .Some(Jump { message: message.clone(), pages_left: SEARCH_PAGES, patient: true })
+    c.continue_jump(now)
+}
+
+fn Core.continue_jump(mut c: Core, now: i64) {
+    let old = std.mem.replace(mut c.jump, .None)
+    let .Some(jump) = old else { return }
+    let .Some(chat) = c.pane.chat.clone() else { return }
+    if c.row_at(c.pane, jump.message) is .Some(_) {
+        c.scroll_to_message = .Some(jump.message.clone())
+        return
+    }
+    let .Some(i) = c.pane_at() else { return }
+    let opening = c.inboxes[i].opening.contains(chat)
+    let page = if c.open_thread(c.pane) is .Some(at) { c.inboxes[at.0].threads[at.1].page.clone() } else { Page {} }
+    if page.loading || (jump.patient && opening) {
+        c.jump = .Some(Jump { ..jump })
+        return
+    }
+    if jump.pages_left == 0 { return }
+    if c.older_anchor(now) is .None {
+        if jump.patient && c.pages_older(c.pane) && !page.at_start && c.rows(c.pane).len() > 0 { c.jump = .Some(Jump { ..jump }) }
+        return
+    }
+    c.jump = .Some(Jump { message: jump.message.clone(), patient: jump.patient, pages_left: jump.pages_left - 1 })
+    c.load_older(now)
+}

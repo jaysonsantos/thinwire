@@ -1,0 +1,244 @@
+/// The update check of a Linux nightly build: it reads the nightly release of the GitHub API and
+/// compares the newest archive with its own `BUILD_ID`. It downloads nothing: a newer build opens
+/// the release page in the browser.
+namespace update
+
+/// The page that lists every nightly build.
+pub const NIGHTLY_PAGE: str = "https://github.com/jaysonsantos/thinwire/releases/tag/nightly"
+/// The version of this program in the `user-agent` of the request.
+pub const VERSION: str = "0.1.0"
+
+const RELEASE_URL: str = "https://api.github.com/repos/jaysonsantos/thinwire/releases/tags/nightly"
+const ARCHIVE_PREFIX: str = "thinwire-linux-x86_64-"
+const ARCHIVE_SUFFIX: str = ".tar.gz"
+const MAX_RELEASE_JSON: u64 = 1048576
+const RECHECK_MIN_MS: u64 = 7200000
+const RECHECK_MAX_MS: u64 = 14400000
+const RECHECK: u64 = 1
+
+const CHECK_FAILED: str = "Couldn't check for updates."
+const NOT_A_CLIENT: str = "This build can't check for updates. Get Thinwire from the nightly release page."
+const NEWER: str = "A newer build is available. Download it from the nightly release page."
+
+/// What the user can do.
+@derive(Eq, Hash, Copy)
+pub enum Action {
+    /// Check for Updates of the menu and of Settings.
+    CheckNow
+    /// Opens the release page and puts the build off.
+    OpenPage
+    Later
+    Dismiss
+    Retry
+}
+
+/// The box over the window.
+@derive(Eq)
+pub enum Prompt {
+    /// No box.
+    Quiet
+    Checking
+    UpToDate { build: str }
+    Available { build: str }
+    Failed { retry: bool }
+}
+
+/// A button of the box and the action of a click.
+@derive(Eq)
+pub struct Button {
+    pub label: str
+    pub action: Action
+}
+
+/// The first line, in bold: the build id of a newer build. Else empty.
+pub fn Prompt.title(p: Prompt) -> str {
+    if p is .Available { build } { build.clone() } else { "" }
+}
+
+/// The text of the box.
+pub fn Prompt.text(p: Prompt) -> str {
+    match p {
+        .Quiet => ""
+        .Checking => "Checking for updates…"
+        .UpToDate { build } => "Thinwire is up to date (build ${build})."
+        .Available { .. } => NEWER.clone()
+        .Failed { retry } => if retry { CHECK_FAILED.clone() } else { NOT_A_CLIENT.clone() }
+    }
+}
+
+/// The buttons, in order.
+pub fn Prompt.buttons(p: Prompt) -> Vec<Button> {
+    match p {
+        .Quiet => []
+        .Checking => [Button { label: "Hide", action: .Dismiss }]
+        .UpToDate { .. } => [Button { label: "OK", action: .Dismiss }]
+        .Available { .. } => [Button { label: "Open download page", action: .OpenPage }, Button { label: "Later", action: .Later }]
+        .Failed { retry } => if retry { [Button { label: "Try again", action: .Retry }] } else { [Button { label: "Dismiss", action: .Dismiss }] }
+    }
+}
+
+/// What Esc and a click outside do.
+pub fn Prompt.closed(p: Prompt) -> Action { if p is .Available { .. } { .Later } else { .Dismiss } }
+
+/// The commit count of a build id such as `0.1.0.r298.g0be7e95`.
+pub fn build_count(build: str) -> Option<u64> {
+    let parts = build.trim().split(".")
+    if parts.len() != 5 { return .None }
+    for i in 0..3 {
+        if !digits(parts[i]) { return .None }
+    }
+    let count = parts[3].strip_prefix("r") ?? return .None
+    let sha = parts[4].strip_prefix("g") ?? return .None
+    if !digits(count) || sha.len() != 7 || !std.bytes.of_str(sha).all({ b => std.text.is_ascii_hexdigit(b) }) { return .None }
+    .Some(std.text.parse_u64(count) ?? return .None)
+}
+
+fn digits(text: str) -> bool { !text.is_empty() && std.bytes.of_str(text).all({ b => b >= '0' && b <= '9' }) }
+
+/// The newest build of the release JSON: none inside when it has no archive for Linux, and none
+/// when it is not a release.
+fn newest_build(json: str) -> Option<Option<str>> {
+    let doc = std.json.Doc.parse(json) ?? return .None
+    let assets = doc.root().get("assets") ?? return .None
+    if !assets.is_array() { return .None }
+    let best: Option<str> = .None
+    let most: u64 = 0
+    let each = assets.elems()
+    while each.next(assets) is .Some(asset) {
+        let name = (asset.get("name") ?? return .None).as_str() ?? return .None
+        let tail = name.strip_prefix(ARCHIVE_PREFIX) ?? continue
+        let build = tail.strip_suffix(ARCHIVE_SUFFIX) ?? continue
+        let count = build_count(build) ?? continue
+        if best is .None || count >= most {
+            most = count
+            best = .Some(build.clone())
+        }
+    }
+    .Some(best)
+}
+
+@derive(Eq, Hash)
+enum State {
+    /// This build has no `BUILD_ID`, so it cannot compare.
+    Dormant
+    /// `skipped` is the newer build that the user put off.
+    Quiet { skipped: str }
+    /// A manual check shows its result, also "up to date".
+    Checking { skipped: str, manual: bool }
+    UpToDate
+    Available { newest: str }
+    Failed { retry: bool }
+}
+
+@derive(Eq, Hash)
+enum Input {
+    Act { action: Action }
+    /// The newest build, or empty when the release has no archive for Linux.
+    Release { newest: str }
+    Lost
+    Recheck
+}
+
+/// The next state, and whether to ask for the release.
+fn step(our: str, state: State, input: Input) -> (State, bool) {
+    match (state, input) {
+        (.Dormant, .Act { action: .CheckNow }) => (.Failed { retry: false }, false)
+        (.Quiet { skipped }, .Recheck) => (.Checking { skipped: skipped.clone(), manual: false }, true)
+        (.Quiet { skipped }, .Act { action: .CheckNow }) => (.Checking { skipped: skipped.clone(), manual: true }, true)
+        (.Checking { skipped, manual }, .Release { newest }) => {
+            let newer = (build_count(newest) ?? 0) > (build_count(our) ?? 0)
+            if newer && (manual || newest != skipped) { (.Available { newest: newest.clone() }, false) }
+            else if manual { (.UpToDate, false) }
+            else { (.Quiet { skipped: skipped.clone() }, false) }
+        }
+        (.Checking { skipped, manual }, .Lost) =>
+            (if manual { .Failed { retry: true } } else { .Quiet { skipped: skipped.clone() } }, false)
+        // Hide: the check runs on, and shows only a newer build.
+        (.Checking { skipped, .. }, .Act { action: .Dismiss | .Later }) => (.Checking { skipped: skipped.clone(), manual: false }, false)
+        (.Available { newest }, .Act { action: .Later | .Dismiss | .OpenPage }) => (.Quiet { skipped: newest.clone() }, false)
+        (.Available { .. } | .UpToDate, .Act { action: .CheckNow }) => (.Checking { skipped: "", manual: true }, true)
+        (.UpToDate, .Act { action: .Dismiss | .Later }) => (.Quiet { skipped: "" }, false)
+        (.Failed { retry: true }, .Act { action: .Retry | .CheckNow }) => (.Checking { skipped: "", manual: true }, true)
+        (.Failed { retry: true }, .Recheck) => (.Checking { skipped: "", manual: false }, true)
+        (.Failed { retry: true }, .Act { action: .Dismiss }) => (.Quiet { skipped: "" }, false)
+        (.Failed { retry: false }, .Act { action: .Dismiss }) => (.Dormant, false)
+        _ => (state.clone(), false)
+    }
+}
+
+/// The update check. It has its own request and timer ids, from 1: give it its own channel to the
+/// host.
+pub struct Updates {
+    priv our: str
+    priv state: State
+    priv asked: u64 = 0
+}
+
+/// A check for the text of the `BUILD_ID` file beside the program, empty when there is none.
+pub fn Updates.new(build_id: str) -> Updates {
+    if build_count(build_id) is .Some(_) { return Updates { our: build_id.trim().clone(), state: .Quiet { skipped: "" } } }
+    Updates { our: "", state: .Dormant }
+}
+
+/// The build id for the About section, or empty for a local build.
+pub fn Updates.build(u: Updates) -> str { u.our.clone() }
+
+/// The box to show now.
+pub fn Updates.prompt(u: Updates) -> Prompt {
+    match u.state {
+        .Dormant | .Quiet { .. } | .Checking { manual: false, .. } => .Quiet
+        .Checking { .. } => .Checking
+        .UpToDate => .UpToDate { build: u.our.clone() }
+        .Available { newest } => .Available { build: newest.clone() }
+        .Failed { retry } => .Failed { retry }
+    }
+}
+
+/// A click of the user. `random` is any number: it spreads the next automatic check.
+pub fn Updates.act(mut u: Updates, action: Action, random: u64, mut out: tw.Out) {
+    if action is .OpenPage && u.state is .Available { .. } { out.run(.OpenUrl { url: NIGHTLY_PAGE.clone() }) }
+    if action is .CheckNow && !u.our.is_empty() { out.run(recheck(random)) }
+    u.feed(.Act { action }, mut out)
+}
+
+/// Something that happened outside. `HostEvent.Start` starts the first check.
+pub fn Updates.wake(mut u: Updates, event: tw.HostEvent, random: u64, mut out: tw.Out) {
+    match event {
+        .Start { .. } | .Timer { id: 1 } => {
+            if u.our.is_empty() { return }
+            out.run(recheck(random))
+            u.feed(.Recheck, mut out)
+        }
+        .Http { id, status, body, .. } => if id == u.asked { u.feed(answer(status, body), mut out) }
+        .HttpFailed { id, .. } => if id == u.asked { u.feed(.Lost, mut out) }
+        _ => ()
+    }
+}
+
+fn answer(status: u32, body: Vec<u8>) -> Input {
+    if status != 200 || body.len() > MAX_RELEASE_JSON { return .Lost }
+    let text = std.text.from_utf8(body) ?? return .Lost
+    let newest = newest_build(text) ?? return .Lost
+    .Release { newest: newest ?? "" }
+}
+
+/// The timer of the next automatic check: 2 to 4 hours.
+fn recheck(random: u64) -> tw.Effect {
+    .Timer { id: RECHECK, after_ms: RECHECK_MIN_MS + random % (RECHECK_MAX_MS - RECHECK_MIN_MS + 1) }
+}
+
+fn Updates.feed(mut u: Updates, input: Input, mut out: tw.Out) {
+    let (next, ask) = step(u.our, u.state, input)
+    u.state = next
+    if !ask { return }
+    u.asked += 1
+    out.run(.Http { request: tw.Request {
+        id: u.asked
+        url: RELEASE_URL.clone()
+        headers: [
+            tw.Header { name: "accept", value: "application/vnd.github+json" }
+            tw.Header { name: "user-agent", value: "thinwire/${VERSION}" }
+        ]
+        max_bytes: MAX_RELEASE_JSON
+    } })
+}

@@ -1,0 +1,420 @@
+/// The right column: the header of the chat, its topics, or its messages with the compose bar.
+namespace desk
+
+const INSET: f32 = 24.0
+/// Within this distance of the end, the newest message counts as seen.
+const SEEN_SLACK: f32 = 4.0
+const JUMP_AFTER: f32 = 200.0
+const OLDER_ZONE: f32 = 24.0
+
+/// What one pane remembers of its thread.
+pub struct PaneUi {
+    /// The account, the chat, and the topic whose messages show.
+    thread: str = ""
+    /// Follows the newest message.
+    stick: bool = true
+    /// The first message in view, and how far its top is from the top of the view.
+    anchor: str = ""
+    anchor_y: f32 = 0.0
+    /// The wheel moved the thread in this frame.
+    moved: bool = false
+    /// Goes to the newest message.
+    jump: bool = false
+    /// The names after "@".
+    mention: Mention = Mention {}
+    /// Where the field of the compose bar is.
+    field: ui.Rect = ui.Rect.zero()
+}
+
+/// The parts of a time that a row shows. They stay for the next frame.
+@derive(Eq)
+struct Stamp { clock: str, day: Option<i64> }
+
+fn Ui.stamp(mut u: Ui, at: i64) -> Stamp needs { std.sys.Clock } {
+    if u.stamps.get_cloned(at) is .Some(s) { return s }
+    let s = Stamp { clock: clock_time(at), day: day_number(at) }
+    if u.stamps.len() > 20_000 { u.stamps.clear() }
+    u.stamps.insert(at, s.clone())
+    s
+}
+
+/// How each message shows beside the others.
+fn looks(mut u: Ui, rows: [tw.Message], group: bool) -> Vec<Look> needs { std.sys.Clock } {
+    let out: Vec<Look> = []
+    let last_day: Option<i64> = .None
+    for i in 0..rows.len() {
+        let m = rows[i]
+        let stamp = u.stamp(m.sent_at)
+        let day = ""
+        if stamp.day is .Some(_) && stamp.day != last_day {
+            last_day = stamp.day
+            day = day_label(m.sent_at, u.now)
+        }
+        let new_run = i == 0 || rows[i - 1].outbound || rows[i - 1].sender != m.sender || !day.is_empty()
+        let time = if !m.edited { stamp.clock } else if stamp.clock.is_empty() { "edited" } else { "edited ${stamp.clock}" }
+        if i > 0 { out[i - 1].run_end = !day.is_empty() || m.outbound != rows[i - 1].outbound || m.sender != rows[i - 1].sender }
+        out.push(Look { day, show_sender: group && !m.outbound && new_run, run_end: i + 1 == rows.len(), time })
+    }
+    out
+}
+
+fn topic_words(t: Option<tw.Topic>) -> str {
+    match t { .Some(topic) => tw.topic_mute_id("", topic), .None => "" }
+}
+
+/// The column of one pane.
+fn thread_column(c: core.Core, mut u: Ui, mut p: Painter, pane: core.Pane, right: bool, at: ui.Rect) needs { ui.WindowHost, std.sys.Clock } {
+    p.pane = if right { 2 } else { 1 }
+    p.group(at)
+    p.fill(at, p.pal.bg, 0.0)
+    let .Some(r) = c.open_chat(pane) else {
+        empty_thread(c, mut p, pane, at)
+        return
+    }
+    let mine = right == c.right
+    let y = at.y + thread_header(c, u, mut p, pane, r, at)
+    let kind = pane.account.kind
+    let removed = kind is .Signal && c.linker(.Signal).removed && c.linker(.Signal).account == pane.account
+    if pane.retained is .Some(_) || removed {
+        let line = if removed && pane.retained is .None { "Signal removed this device. Link again" } else { c.read_only_line(pane) ?? core.PREVIOUS_ACCOUNT }
+        let under = if removed && pane.retained is .None { "Sending is off." } else { "Signal: no supported third-party API, expect breakage." }
+        y += S
+        y += note_box(mut p, at.x + INSET, y, at.w - 2.0 * INSET, line, p.pal.warn) + 6.0
+        y += wrapped(mut p, at.x + INSET, y, at.w - 2.0 * INSET, under, BODY, REGULAR, p.pal.text2) + S
+    }
+    let rest = ui.Rect.new(at.x, y, at.w, at.y + at.h - y)
+    if c.shows_topics(pane) {
+        topic_list(c, mut u, mut p, r, right, rest)
+        return
+    }
+    if mine && pane.find_open {
+        let used = find_bar(c, mut u, mut p, pane, ui.Rect.new(at.x, y, at.w, rest.h))
+        rest = ui.Rect.new(at.x, y + used, at.w, rest.h - used)
+    }
+    let foot = compose_bar(c, mut u, mut p, pane, r, right, rest)
+    messages(c, mut u, mut p, pane, r, right, ui.Rect.new(rest.x, rest.y, rest.w, std.f32.max(rest.h - foot, 0.0)))
+    if mine && foot > 0.0 { mention_list(c, mut u, mut p, pane, right) }
+}
+
+fn empty_thread(c: core.Core, mut p: Painter, pane: core.Pane, at: ui.Rect) needs { ui.WindowHost } {
+    let (title, hint) = match c.list_state(pane) {
+        .Loading => ("Hang tight", "Your conversations show up here soon.")
+        .Empty => ("Nothing here yet", "New conversations show up here.")
+        _ => ("Select a chat", "Pick a conversation from the list to read and reply.")
+    }
+    let y = at.y + std.f32.max(at.h * 0.5 - 90.0, 24.0)
+    p.icon(ui.Rect.new(at.x, y, at.w, 56.0), .Bubble, 56.0, p.pal.text3)
+    y += 56.0 + M + 12.0
+    p.text(ui.Rect.new(at.x, y, at.w, 22.0), title, HEADING, SEMIBOLD, p.pal.text, .Center)
+    p.text(ui.Rect.new(at.x, y + 28.0, at.w, 16.0), hint, SECONDARY, REGULAR, p.pal.text2, .Center)
+}
+
+/// The picture, the name, and the state of the chat. Gives its height.
+fn thread_header(c: core.Core, u: Ui, mut p: Painter, pane: core.Pane, r: core.ChatRef, at: ui.Rect) -> f32 needs { ui.WindowHost, std.sys.Clock } {
+    let row = c.chat(r)
+    let account = c.inboxes[r.inbox].account
+    let x = at.x + INSET
+    let end = at.x + at.w - INSET
+    let top = at.y + M
+    let topic = c.open_topic(pane)
+    // The bell.
+    let (id, mute) = match topic {
+        .Some(t) => (tw.topic_mute_id(row.id, t.topic), c.topic_mute(account, t))
+        .None => (row.id.clone(), c.mute(r))
+    }
+    let bell = ui.Rect.new(end - 32.0, top + 4.0, 32.0, 32.0)
+    let what = if topic is .Some(_) { " topic" } else { "" }
+    let off = mute is .Protocol
+    let act: Act = .Do(.SetMute { account, id, muted: mute is .None })
+    let name = if mute is .None { "Mute$what" } else { "Unmute$what" }
+    if !off && p.hot(act) { p.fill(bell, p.pal.hover, 16.0) }
+    p.icon(bell, if mute is .None { .Bell } else { .BellOff }, 18.0, if off { p.pal.text3 } else { p.pal.text2 })
+    p.tip(bell, if off { "Muted in ${account.kind.name()}. Only ${account.kind.name()} can unmute it." } else { name })
+    p.zone_with(bell, move act, .Nothing, name, .Button, !off)
+    end -= 32.0 + S
+
+    if topic is .Some(_) {
+        let back = ui.Rect.new(x - 6.0, top + 4.0, 32.0, 32.0)
+        icon_button(mut p, back, .Left, 16.0, p.pal.text2, .Do(.CloseTopic), "Back to topics")
+        p.tip(back, "All topics")
+        x += 32.0
+    }
+    let pic = ui.Rect.new(x, top, 40.0, 40.0)
+    avatar(mut p, pic, row.avatar, row.title, .Some(account.kind), p.pal.bg)
+    want_avatar(mut p, account, row)
+    p.tip(pic, "Chat details")
+    p.zone(pic, .Show(.Details { account, chat: row.id.clone() }), "Chat details", .Button)
+    x += 40.0 + M
+    let status = c.chat_status(r)
+    let line = match status {
+        .Some(s) => status_words(s, u.now)
+        .None => if row.group { "Group · ${account.label()}" } else { account.label() }
+    }
+    match topic {
+        .None => { let _ = p.label(x, top + 1.0, end - x, row.title, HEADING, SEMIBOLD, p.pal.text) }
+        .Some(t) => {
+            let close: Act = .Do(.CloseTopic)
+            let w = p.label(x, top + 1.0, (end - x) * 0.5, row.title, HEADING, SEMIBOLD, p.pal.text2)
+            let crumb = ui.Rect.new(x, top + 1.0, w, 22.0)
+            if p.hot(close) { p.fill(ui.Rect.new(x, top + 22.0, w, 1.0), p.pal.text2, 0.0) }
+            p.tip(crumb, "All topics")
+            p.zone(crumb, move close, row.title, .Button)
+            let left = x + w + XS
+            left += p.label(left, top + 1.0, 20.0, "›", HEADING, SEMIBOLD, p.pal.text3) + XS
+            if t.closed {
+                p.icon(ui.Rect.new(left, top + 5.0, 14.0, 14.0), .Lock, 14.0, p.pal.text2)
+                left += 14.0 + XS
+            }
+            let _ = p.label(left, top + 1.0, end - left, t.name, HEADING, SEMIBOLD, p.pal.text)
+        }
+    }
+    let _ = p.label(x, top + 23.0, end - x, line, SECONDARY, REGULAR, if status is .Some(.Online) { p.pal.link } else { p.pal.text3 })
+    p.fill(ui.Rect.new(at.x, at.y + 64.0, at.w, 1.0), p.pal.border, 0.0)
+    65.0
+}
+
+/// Asks for the picture of a chat that shows and that is not on this computer.
+fn want_avatar(mut p: Painter, account: tw.Account, row: tw.Conversation) {
+    if row.avatar.file is .Some(_) && row.avatar.path.is_empty() && row.avatar.bytes.is_empty() {
+        p.wants.push(.LoadAvatar { account, chat: row.id.clone() })
+    }
+}
+
+fn topic_list(c: core.Core, mut u: Ui, mut p: Painter, r: core.ChatRef, right: bool, at: ui.Rect) needs { ui.WindowHost, std.sys.Clock } {
+    let row = c.chat(r)
+    let account = c.inboxes[r.inbox].account
+    let list = c.inboxes[r.inbox].topics_of(row.id)
+    let view_at = shrink(at, 0.0, 0.0)
+    p.group(view_at)
+    if list.is_empty() {
+        let _ = p.label(at.x + INSET, at.y + M, at.w - 2.0 * INSET, "No topics.", BODY, REGULAR, p.pal.text3)
+        return
+    }
+    let step: f32 = 48.0 + ROW_GAP
+    let from = u.scroll(mut p, .Topics(right), view_at, list.len().to_f32() * step + 2.0 * S)
+    for i in 0..list.len() {
+        let t = c.inboxes[r.inbox].topics[list[i]].clone()
+        let line = ui.Rect.new(at.x + S, at.y + S + i.to_f32() * step - from, at.w - 2.0 * S, 48.0)
+        if line.y > at.y + at.h || line.y + line.h < at.y { continue }
+        let act: Act = .Do(.SelectTopic { chat: row.id.clone(), topic: t.topic })
+        let _ = row_back(mut p, line, p.pal.bg, false, p.hot(act))
+        let tile = ui.Rect.new(line.x + INSET_X, line.y + 8.0, 32.0, 32.0)
+        p.fill(tile, p.pal.sidebar, 8.0)
+        p.icon(tile, .Hash, 16.0, p.pal.text2)
+        let muted = !(c.topic_mute(account, t) is .None)
+        let end = line.x + line.w - INSET_X - 6.0
+        let mid = line.y + 24.0
+        if t.unread > 0 { end -= unread_badge(mut p, end, mid, t.unread.to_u64(), muted) + S }
+        let time = list_time(t.last_at, u.now)
+        let tw_ = p.ink.width(time, CAPTION, REGULAR)
+        p.text(ui.Rect.new(end - tw_ - 1.0, mid - 7.0, tw_ + 2.0, 15.0), time, CAPTION, REGULAR, p.pal.text3, .Left)
+        end -= tw_ + S
+        if muted {
+            let mw = p.ink.width("muted", CAPTION, REGULAR)
+            p.text(ui.Rect.new(end - mw - 1.0, mid - 7.0, mw + 2.0, 15.0), "muted", CAPTION, REGULAR, p.pal.text3, .Left)
+            end -= mw + S
+        }
+        let left = tile.x + 32.0 + M
+        if t.closed {
+            p.icon(ui.Rect.new(left, mid - 7.0, 14.0, 14.0), .Lock, 14.0, p.pal.text2)
+            left += 14.0 + XS
+        }
+        let _ = p.label(left, mid - 9.0, end - left, t.name, BODY, if t.unread > 0 { SEMIBOLD } else { MEDIUM }, if t.closed { p.pal.text2 } else { p.pal.text })
+        p.zone_with(line, move act, .Open(.Topic { chat: row.id.clone(), topic: t.topic }), if t.closed { "${t.name}, closed" } else { t.name.clone() }, .Button, true)
+    }
+    u.bar(mut p, .Topics(right), view_at)
+}
+
+/// Where a message starts, and what is before it.
+@derive(Copy)
+struct Placed { y: f32, day: f32, unread: f32, size: Sized }
+
+fn thread_key(pane: core.Pane) -> str { "${pane.account.key()} ${pane.chat ?? ""} ${topic_words(pane.topic)}" }
+
+/// The messages of the open thread. Every row is measured, and only the rows in view draw.
+fn messages(c: core.Core, mut u: Ui, mut p: Painter, pane: core.Pane, r: core.ChatRef, right: bool, at: ui.Rect) needs { ui.WindowHost, std.sys.Clock } {
+    p.group(at)
+    let side: u64 = if right { 1 } else { 0 }
+    let mine = right == c.right
+    let rows = c.rows(pane)
+    let key = thread_key(pane)
+    let state = c.thread_state(pane)
+    if u.sides[side].thread != key {
+        u.sides[side] = PaneUi { thread: key }
+        if mine { u.sel = .None }
+    }
+    let group = c.chat(r).group
+    let t = Talk {
+        account: pane.account, chat: r, group, colors: group && c.prefs.person_colors,
+        actions: c.actions(pane.account), selecting: !pane.selected.is_empty(), cards: c.prefs.link_previews,
+    }
+    let x = at.x + INSET
+    let room = std.f32.max(at.w - 2.0 * INSET, 48.0)
+    let looks = looks(mut u, rows, group)
+    let unseen = c.unseen(pane)
+
+    // The heights.
+    let y: f32 = M
+    let older = c.older_state(pane)
+    let head_y = y
+    if older is .Loading { y += 32.0 } else if older is .Failed { y += 21.0 } else if older is .StartOfChat && !rows.is_empty() { y += 15.0 + 6.0 }
+    if rows.is_empty() { y += 24.0 }
+    let placed: Vec<Placed> = []
+    for i in 0..rows.len() {
+        let size = measure(c, mut u, mut p, pane, t, rows[i], looks[i], room)
+        let unread: f32 = if unseen is .Some(id) && id == rows[i].id { 18.0 + S + XS + 12.0 } else { 0.0 }
+        if i > 0 { y += if looks[i - 1].run_end { 18.0 } else { 9.0 } }
+        let day: f32 = if looks[i].day.is_empty() { 0.0 } else { 23.0 + 18.0 }
+        placed.push(Placed { y, day, unread, size })
+        y += unread + day + size.whole()
+    }
+    y += M + 6.0
+    let area: Area = .Thread(right)
+    let s = u.scroll_of(area)
+    let most = std.f32.max(y - at.h, 0.0)
+
+    // Where the view starts.
+    let from = u.scrolls[s].at
+    if u.sides[side].jump { u.sides[side].stick = true }
+    if u.sides[side].stick { from = most }
+    else if !u.sides[side].moved {
+        for i in 0..rows.len() { if rows[i].id == u.sides[side].anchor { from = placed[i].y - u.sides[side].anchor_y } }
+    }
+    u.sides[side].jump = false
+    if mine && u.scroll_to.clone() is .Some(id) {
+        for i in 0..rows.len() {
+            if rows[i].id != id { continue }
+            let h = placed[i].unread + placed[i].day + placed[i].size.whole()
+            from = placed[i].y - std.f32.max((at.h - h) / 2.0, 0.0)
+            u.flash = .Some(Flash { message: id.clone(), since: u.ms })
+            u.scroll_to = .None
+            u.sides[side].stick = false
+        }
+    }
+    u.scrolls[s].at = std.f32.round(from)
+    let _ = u.scroll(mut p, area, at, y)
+    from = u.scrolls[s].at
+    u.sides[side].moved = false
+    let below = most - from
+    u.sides[side].stick = below <= SEEN_SLACK && unseen is .None
+    u.sides[side].anchor = ""
+    for i in 0..rows.len() {
+        if placed[i].y + placed[i].size.whole() + placed[i].day + placed[i].unread <= from { continue }
+        u.sides[side].anchor = rows[i].id.clone()
+        u.sides[side].anchor_y = placed[i].y - from
+        break
+    }
+
+    // The top of the list.
+    let top = at.y - from
+    if older is .Loading {
+        p.icon(ui.Rect.new(x, top + head_y + 1.0, 16.0, 16.0), .Spinner, 16.0, p.pal.text2)
+        let _ = p.label(x + 24.0, top + head_y, room, "Loading older messages…", BODY, REGULAR, p.pal.text3)
+    } else if older is .Failed {
+        let _ = p.label(x, top + head_y, room, core.OLDER_FAILED, CAPTION, REGULAR, p.pal.warn)
+    } else if older is .StartOfChat && !rows.is_empty() {
+        p.text(ui.Rect.new(x, top + head_y, room, 15.0), "Start of chat", CAPTION, REGULAR, p.pal.text3, .Center)
+    }
+    if rows.is_empty() {
+        if state is .Loading {
+            p.icon(ui.Rect.new(x, top + head_y + 1.0, 16.0, 16.0), .Spinner, 16.0, p.pal.text2)
+            let _ = p.label(x + 24.0, top + head_y, room, "Loading messages…", BODY, REGULAR, p.pal.text3)
+        } else if !(older is .Loading) {
+            let _ = p.label(x, top + head_y, room, "No messages in this chat.", BODY, REGULAR, p.pal.text3)
+        }
+    }
+
+    // The rows in view.
+    for i in 0..rows.len() {
+        let line = top + placed[i].y
+        let whole = placed[i].unread + placed[i].day + placed[i].size.whole()
+        if line > at.y + at.h || line + whole < at.y { continue }
+        if placed[i].unread > 0.0 { unread_line(mut p, x, line + S, room) }
+        line += placed[i].unread
+        if placed[i].day > 0.0 {
+            let w = p.ink.width(looks[i].day, CAPTION, REGULAR) + 2.0 * M
+            let pill = ui.Rect.new(x + (room - w) / 2.0, line, w, 23.0)
+            p.fill(pill, p.pal.surface, 12.0)
+            p.text(ui.Rect.new(pill.x, pill.y + 4.0, w, 15.0), looks[i].day, CAPTION, REGULAR, p.pal.text3, .Center)
+            line += placed[i].day
+        }
+        draw_message(c, mut u, mut p, pane, t, rows[i], looks[i], placed[i].size, x, line, room)
+    }
+    fades(mut p, at, from, below)
+    u.bar(mut p, area, at)
+
+    if mine && !rows.is_empty() {
+        if from <= OLDER_ZONE && older is .Idle && !u.sides[side].stick || (most <= OLDER_ZONE && older is .Idle) { p.wants.push(.LoadOlder) }
+        if unseen is .Some(_) && below <= SEEN_SLACK && c.window_focused { p.wants.push(.SeenNewest) }
+    }
+    if !rows.is_empty() && (below > JUMP_AFTER || (unseen is .Some(_) && below > SEEN_SLACK)) {
+        let ring = ui.Rect.new(at.x + at.w - 10.0 - M - 36.0, at.y + at.h - M - 36.0, 36.0, 36.0)
+        p.lift()
+        p.frame(ring, if p.hot(.Newest) { p.pal.hover } else { p.pal.surface }, 18.0, 1.0, p.pal.border_strong)
+        p.icon(ring, .Down, 16.0, p.pal.text)
+        p.zone(ring, .Newest, "Jump to latest message", .Button)
+    }
+}
+
+fn unread_line(mut p: Painter, x: f32, y: f32, w: f32) needs { ui.WindowHost } {
+    let text = p.ink.width("Unread messages", CAPTION, REGULAR)
+    let left = x + (w - text) / 2.0
+    p.fill(ui.Rect.new(x, y + 8.5, left - S - x, 1.0), p.pal.accent, 0.0)
+    p.fill(ui.Rect.new(left + text + S, y + 8.5, left - S - x, 1.0), p.pal.accent, 0.0)
+    p.text(ui.Rect.new(left, y + 2.0, text + 2.0, 15.0), "Unread messages", CAPTION, REGULAR, p.pal.accent, .Left)
+}
+
+/// The soft edges where messages go under the header and the compose bar.
+fn fades(mut p: Painter, at: ui.Rect, above: f32, below: f32) {
+    let high = std.f32.clamp(above, 0.0, 18.0)
+    let low = std.f32.clamp(below, 0.0, 18.0)
+    p.lift()
+    for i in 0..9 {
+        let part = (i.to_f32() + 0.5) / 9.0
+        if high > 0.5 { p.fill(ui.Rect.new(at.x, at.y + i.to_f32() * high / 9.0, at.w, high / 9.0), p.pal.bg.with_alpha(1.0 - part), 0.0) }
+        if low > 0.5 { p.fill(ui.Rect.new(at.x, at.y + at.h - low + i.to_f32() * low / 9.0, at.w, low / 9.0), p.pal.bg.with_alpha(part), 0.0) }
+    }
+}
+
+/// The find bar of the open chat. Gives its height.
+fn find_bar(c: core.Core, mut u: Ui, mut p: Painter, pane: core.Pane, at: ui.Rect) -> f32 needs { ui.WindowHost, std.sys.Clock } {
+    let x = at.x + L
+    let y = at.y + S
+    let w = at.w - 2.0 * L
+    // In a narrow pane the count and Close stay inside.
+    let shown = std.f32.max(std.f32.min(std.f32.min(w * 0.5, 268.0), w - 164.0), 60.0)
+    u.set_text(.Find, pane.find)
+    field(mut u, mut p, .Find, ui.Rect.new(x, y, shown, BUTTON_H), FieldLook { hint: "Search in chat", name: "Search in chat", radius: R_CONTROL, pad_x: S, pad_y: 7.0 })
+    let hits = c.found_in_chat(pane)
+    let count = match hits {
+        .Off => ""
+        .Searching => "Searching…"
+        .Empty => "No matches"
+        .Found(list) => if list.len() == 1 { "1 match" } else { "${list.len()} matches" }
+    }
+    let left = x + shown + S
+    left += p.label(left, y + 8.0, 200.0, count, CAPTION, REGULAR, p.pal.text2) + S
+    let _ = text_button(mut p, left, y, "Close", .Do(.SetFindOpen(false)), true)
+    let used = S + BUTTON_H + S
+    if hits is .Found(list) {
+        let now = u.now
+        let at_row = pane.find_at
+        used += list_in(mut u, mut p, .Find, x, y + BUTTON_H + 6.0, w, 180.0) { mut _u, mut p, x, y, w =>
+            let top = y
+            for i in 0..list.len() {
+                let h = list[i]
+                let row = ui.Rect.new(x, top, w, 28.0)
+                let act: Act = .Do(.OpenFound { account: h.account, chat: h.chat.clone(), topic: h.topic, message: h.message.clone() })
+                if i == at_row { p.fill(row, p.pal.selected, R_CONTROL) } else if p.hot(act) { p.fill(row, p.pal.hover, R_CONTROL) }
+                let sender = if h.outbound { "You" } else { h.sender.trim().clone() }
+                let time = list_time(h.sent_at, now)
+                let line = if sender.is_empty() { "$time  ${h.text}" } else { "$time  $sender: ${h.text}" }
+                let _ = p.label(x + S, top + 5.0, w - 2.0 * S, line, BODY, REGULAR, p.pal.text)
+                p.zone(row, move act, line, .Toggle(i == at_row))
+                top += 30.0
+            }
+            top - y
+        } + 6.0
+    }
+    used
+}

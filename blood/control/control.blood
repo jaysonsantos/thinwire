@@ -1,0 +1,396 @@
+/// The local control endpoint: the request and reply lines between the running app and its command
+/// line or its MCP server (ADR 0016, 0017, 0018). The app serves `FILE_NAME` beside
+/// `instance.lock`, with mode 0600. One connection has one request line and one reply line of JSON.
+///
+/// A request and a reply hold message text, names, and ids: log only `Command.name`.
+namespace control
+
+pub const FILE_NAME: str = "instance.control"
+/// The version of the lines. A new command or a new optional field needs no new version.
+pub const VERSION: u32 = 1
+/// The longest request line, in bytes.
+pub const REQUEST_LIMIT: u64 = 65536
+/// The longest reply line, in bytes: a picture of a large window has some megabytes.
+pub const REPLY_LIMIT: u64 = 67108864
+/// The time for a client to send its request.
+pub const REQUEST_MS: u64 = 2000
+/// The time for the app to answer.
+pub const ANSWER_MS: u64 = 10000
+/// The time for the write of a reply.
+pub const WRITE_MS: u64 = 10000
+/// The time for the window to give a frame. After it, the answer is `Refusal.NoFrame`.
+pub const FRAME_MS: u64 = 3000
+/// The connections at the same time. The app closes one more at once.
+pub const CONNECTIONS: u64 = 8
+pub const MAX_ROWS: u64 = 500
+pub const DEFAULT_ROWS: u64 = 50
+
+/// The widget of a window request. The id wins. Else `index` picks one of the widgets with exactly
+/// this name, 0 with no index.
+@derive(Eq, std.Json)
+pub struct Target {
+    @std.Json(omit_empty: true)
+    pub id: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub index: Option<u32> = .None
+}
+
+/// The request names no widget.
+pub fn Target.is_none(t: Target) -> bool { t.id is .None && t.name is .None }
+
+/// What a client asks for.
+@derive(Eq, std.Json)
+@std.Json(tag: "command", rename_all: "snake_case")
+pub enum Command {
+    Status
+    /// The chats of every account, or of one, newest first.
+    Chats {
+        @std.Json(omit_empty: true)
+        account: Option<str> = .None
+        @std.Json(omit_empty: true)
+        limit: Option<u32> = .None
+    }
+    /// The loaded messages of one chat, the newest last. The limit counts from the newest.
+    Messages {
+        account: str
+        chat: str
+        @std.Json(omit_empty: true)
+        limit: Option<u32> = .None
+    }
+    Screenshot
+    Send { account: str, chat: str, text: str }
+    UiTree
+    /// `button` is "primary" (also with none), "secondary", or "double".
+    UiClick {
+        @std.Json(flatten: true)
+        target: Target
+        @std.Json(omit_empty: true)
+        button: Option<str> = .None
+    }
+    /// With a target, the widget gets the focus first.
+    UiType {
+        text: str
+        @std.Json(flatten: true)
+        target: Target
+    }
+    UiKey {
+        key: str
+        @std.Json(omit_empty: true)
+        modifiers: Vec<str> = []
+    }
+    /// Points. A positive `dy` shows the older part of a thread.
+    UiScroll {
+        @std.Json(flatten: true)
+        target: Target
+        dx: i32 = 0
+        dy: i32 = 0
+    }
+}
+
+/// The name of the command, with no user data.
+pub fn Command.name(c: Command) -> str {
+    match c {
+        .Status => "status"
+        .Chats { .. } => "chats"
+        .Messages { .. } => "messages"
+        .Screenshot => "screenshot"
+        .Send { .. } => "send"
+        .UiTree => "ui_tree"
+        .UiClick { .. } => "ui_click"
+        .UiType { .. } => "ui_type"
+        .UiKey { .. } => "ui_key"
+        .UiScroll { .. } => "ui_scroll"
+    }
+}
+
+/// A request that uses the window: it needs the second switch.
+pub fn Command.is_window(c: Command) -> bool {
+    c is .UiTree | .UiClick { .. } | .UiType { .. } | .UiKey { .. } | .UiScroll { .. }
+}
+
+/// The count of rows for a `limit`.
+pub fn row_count(limit: Option<u32>) -> u64 {
+    if limit is .Some(n) { std.num.min(n.to_u64(), MAX_ROWS) } else { DEFAULT_ROWS }
+}
+
+/// Why a request has no result.
+@derive(Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Code { Off, BadRequest, Version, NotFound, Closing, Timeout, Unsupported, WindowOff, SendOff, NotSent }
+
+/// An account of the sidebar.
+@derive(Eq, std.Json)
+pub struct AccountInfo {
+    /// "telegram", "telegram#1".
+    pub account: str
+    /// "Telegram", "Telegram 2".
+    pub name: str
+    /// "linked", "linking", or "unlinked".
+    pub state: str
+    /// The chats with unread messages that are not muted. A forum is one chat.
+    pub unread: u32
+}
+
+@derive(Eq, std.Json)
+pub struct ChatInfo {
+    pub account: str
+    pub id: str
+    pub title: str
+    pub preview: str
+    pub unread: u32
+    pub muted: bool
+    pub group: bool
+    /// Unix seconds of the newest message, or 0.
+    pub last_at: i64
+}
+
+@derive(Eq, std.Json)
+pub struct MessageInfo {
+    pub id: str
+    pub sender: str
+    pub text: str
+    pub outbound: bool
+    /// Unix seconds.
+    pub sent_at: i64
+    pub edited: bool
+    /// For an own message: "sending", "sent", "read", or "not sent".
+    @std.Json(omit_empty: true)
+    pub delivery: Option<str> = .None
+    /// The id of the message that this one answers.
+    @std.Json(omit_empty: true)
+    pub reply_to: Option<str> = .None
+    /// "photo", "audio", "video", or "file".
+    @std.Json(omit_empty: true)
+    pub media: Option<str> = .None
+}
+
+/// A widget of the window. The place is in points, from the top left corner.
+@derive(Eq, std.Json)
+pub struct WidgetInfo {
+    /// The id for a target. It is valid while the widget shows.
+    pub id: u64
+    pub role: str
+    /// The name that a screen reader reads.
+    pub name: str
+    @std.Json(omit_empty: true)
+    pub value: Option<str> = .None
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub focused: bool
+    pub disabled: bool
+    /// "click", "focus", "set_value".
+    pub actions: Vec<str>
+}
+
+/// One reply line.
+@derive(Eq, std.Json)
+@std.Json(tag: "reply", rename_all: "snake_case")
+pub enum Reply {
+    Status { version: u32, accounts: Vec<AccountInfo>, unread: u32 }
+    Chats { chats: Vec<ChatInfo> }
+    /// `loaded` is false when the app has no page of the chat yet.
+    Messages { loaded: bool, messages: Vec<MessageInfo> }
+    /// The size is in pixels, and the PNG is in standard base64.
+    Screenshot { width: u32, height: u32, pixels_per_point: f32, png_base64: str }
+    UiTree { widgets: Vec<WidgetInfo> }
+    /// The account took the message, or the window took the input.
+    Done
+    /// `message` is a fixed text with no user data.
+    Error { code: Code, message: str }
+}
+
+/// The fixed answers that are not a result.
+@derive(Eq, Copy)
+pub enum Refusal {
+    Off
+    WindowOff
+    SendOff
+    NoAccount
+    NoChat
+    /// A read, or a send, of a chat with topics.
+    ReadTopics
+    SendTopics
+    NoWindow
+    NoFrame
+    NoPicture
+    NoWidget
+    ClickNeedsWidget
+    BadButton
+    BadKey
+    BadModifier
+    NoText
+    ReadOnly
+    CannotSend
+    SendWaits
+    /// The message can still go out: no program sends it again blindly.
+    SendUnknown
+    NoAnswer
+    Closing
+    BadLine
+    OtherVersion
+}
+
+pub fn Refusal.code(r: Refusal) -> Code {
+    match r {
+        .Off => .Off
+        .WindowOff => .WindowOff
+        .SendOff => .SendOff
+        .NoAccount | .NoChat | .NoWidget => .NotFound
+        .ReadTopics | .SendTopics | .NoWindow | .NoPicture => .Unsupported
+        .NoFrame | .SendUnknown | .NoAnswer => .Timeout
+        .ClickNeedsWidget | .BadButton | .BadKey | .BadModifier | .BadLine => .BadRequest
+        .NoText | .ReadOnly | .CannotSend | .SendWaits => .NotSent
+        .Closing => .Closing
+        .OtherVersion => .Version
+    }
+}
+
+pub fn Refusal.text(r: Refusal) -> str {
+    match r {
+        .Off => "Local control is off. Turn it on in thinwire: Settings > Local control."
+        .WindowOff => "Window control is off. Turn it on in thinwire: Settings > Local control > Let the CLI and MCP use the window."
+        .SendOff => "Sending is off. Turn it on in thinwire: Settings > Local control > Let the CLI and MCP send messages."
+        .NoAccount => "No such account. The status command lists the accounts."
+        .NoChat => "No such chat. The chats command lists the chats."
+        .ReadTopics => "This chat has topics. This version reads no topic."
+        .SendTopics => "This chat has topics. This version sends to no topic."
+        .NoWindow => "This frontend has no window."
+        .NoFrame => "The thinwire window gave no frame. Show the window on the screen, then try again."
+        .NoPicture => "The picture could not be made."
+        .NoWidget => "No widget has this id or name now. The ui_tree command lists the widgets."
+        .ClickNeedsWidget => "ui_click needs a widget id or name."
+        .BadButton => "The button is \"primary\", \"secondary\", or \"double\"."
+        .BadKey => "No such key. Use a name such as Enter, Escape, Tab, or A."
+        .BadModifier => "A modifier is \"ctrl\", \"shift\", \"alt\", or \"command\"."
+        .NoText => "The message has no text."
+        .ReadOnly => "This chat is read-only."
+        .CannotSend => "This account cannot send now."
+        .SendWaits => "A message to this chat is still on its way. Try again after it ends."
+        .SendUnknown => "No answer yet. The message can still go out. Read the chat before you send it again."
+        .NoAnswer => "thinwire did not answer in time."
+        .Closing => "thinwire is closing."
+        .BadLine => "The line is not a thinwire request."
+        .OtherVersion => "This thinwire has control version ${VERSION}. Use the thinwire program of the app that runs."
+    }
+}
+
+pub fn Refusal.reply(r: Refusal) -> Reply { .Error { code: r.code(), message: r.text() } }
+
+/// The answer to a send that the account did not take.
+pub fn not_accepted(kind: tw.Kind) -> Reply { .Error { code: .NotSent, message: "${kind.name()} did not accept the message." } }
+
+/// The three switches of Settings > Local control. Each is off until the user turns it on, and no
+/// request turns one on.
+@derive(Eq, Copy)
+pub struct Switches {
+    pub on: bool = false
+    pub window: bool = false
+    pub send: bool = false
+}
+
+/// Why the switches refuse a command, or none. The first switch rules them all.
+pub fn Switches.refuse(s: Switches, c: Command) -> Option<Refusal> {
+    if !s.on { return .Some(.Off) }
+    if c.is_window() && !s.window { return .Some(.WindowOff) }
+    if c is .Send { .. } && !s.send { return .Some(.SendOff) }
+    .None
+}
+
+/// The answer to a command that got none from the app in `ANSWER_MS`.
+pub fn Command.no_answer(c: Command) -> Reply { if c is .Send { .. } { Refusal.SendUnknown.reply() } else { Refusal.NoAnswer.reply() } }
+
+/// One request line, with no line end.
+pub fn request_line(c: Command) -> str {
+    let body = std.json.encode(c)
+    "{\"version\":${VERSION},${body[1..]}"
+}
+
+/// The command of a request line, or the refusal for it.
+pub fn parse_request(line: [u8]) -> Result<Command, Refusal> {
+    let text = std.text.from_utf8_slice(line) ?? return .Err(.BadLine)
+    let doc = std.json.Doc.parse(text) ?? return .Err(.BadLine)
+    let version: Option<u64> = if doc.root().get("version") is .Some(v) { v.as_u64() } else { .None }
+    if version != .Some(VERSION.to_u64()) { return .Err(.OtherVersion) }
+    .Ok(std.json.decode<Command>(text) ?? return .Err(.BadLine))
+}
+
+/// One reply line, with no line end.
+pub fn reply_line(r: Reply) -> str { std.json.encode(r) }
+
+/// The reply of a reply line.
+pub fn parse_reply(line: [u8]) -> Result<Reply, AskError> {
+    if line.is_empty() { return .Err(.Ended) }
+    let text = std.text.from_utf8_slice(line) ?? return .Err(.BadReply)
+    .Ok(std.json.decode<Reply>(text) ?? return .Err(.BadReply))
+}
+
+/// Why a client has no reply.
+@derive(Eq, Copy)
+pub enum AskError {
+    /// Nothing listens at the endpoint.
+    NotRunning
+    /// The connection ended before the reply was complete.
+    Ended
+    BadReply
+}
+
+pub fn AskError.text(e: AskError) -> str {
+    match e {
+        .NotRunning => "thinwire does not run. Start the app first."
+        .Ended => "The connection to thinwire ended before its reply."
+        .BadReply => "The reply is not a reply of this version. Use the thinwire program of the app that runs."
+    }
+}
+
+/// The button of `Command.UiClick`.
+@derive(Eq, Copy)
+pub enum Click { Primary, Secondary, Double }
+
+pub fn parse_button(button: Option<str>) -> Result<Click, Refusal> {
+    match button ?? "primary" {
+        "primary" => .Ok(.Primary)
+        "secondary" => .Ok(.Secondary)
+        "double" => .Ok(.Double)
+        _ => .Err(.BadButton)
+    }
+}
+
+/// The keys to hold for `Command.UiKey`.
+@derive(Eq, Copy)
+pub struct Held {
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub command: bool = false
+}
+
+pub fn parse_modifiers(names: Vec<str>) -> Result<Held, Refusal> {
+    let held = Held {}
+    for name in names {
+        match name.ascii_lower_str() {
+            "ctrl" | "control" => held.ctrl = true
+            "shift" => held.shift = true
+            "alt" | "option" => held.alt = true
+            "command" | "cmd" => held.command = true
+            _ => return .Err(.BadModifier)
+        }
+    }
+    .Ok(held)
+}
+
+/// The place of the widget of a target in a list, or none for a request with no target.
+pub fn find(widgets: Vec<WidgetInfo>, target: Target) -> Result<Option<u64>, Refusal> {
+    if target.is_none() { return .Ok(.None) }
+    let left = if target.id is .None { target.index ?? 0 } else { 0 }
+    for i in 0..widgets.len() {
+        let hit = if target.id is .Some(id) { widgets[i].id == id } else { target.name == .Some(widgets[i].name.clone()) }
+        if !hit { continue }
+        if left == 0 { return .Ok(.Some(i)) }
+        left -= 1
+    }
+    .Err(.NoWidget)
+}

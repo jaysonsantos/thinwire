@@ -1,0 +1,170 @@
+/// Colors, sizes, and fonts. The numbers are the numbers of the Rust program.
+namespace desk
+
+@derive(Copy)
+pub struct Pal {
+    pub dark: bool
+    pub bg: ui.Color
+    pub rail: ui.Color
+    pub sidebar: ui.Color
+    pub surface: ui.Color
+    pub hover: ui.Color
+    pub input: ui.Color
+    pub border: ui.Color
+    pub border_strong: ui.Color
+    pub text: ui.Color
+    pub text2: ui.Color
+    pub text3: ui.Color
+    pub accent: ui.Color
+    pub link: ui.Color
+    pub on_accent: ui.Color
+    pub selected: ui.Color
+    pub out: ui.Color
+    pub on_out: ui.Color
+    pub out_link: ui.Color
+    pub out_meta: ui.Color
+    pub badge: ui.Color
+    pub on_badge: ui.Color
+    pub warn: ui.Color
+    pub error: ui.Color
+    pub out_error: ui.Color
+    pub ok: ui.Color
+}
+
+fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn Pal.dark() -> Pal {
+    Pal {
+        dark: true
+        bg: hex(0x1D1E23)
+        rail: hex(0x111215)
+        sidebar: hex(0x17181C)
+        surface: hex(0x2A2C33)
+        hover: hex(0x22242A)
+        input: hex(0x131417)
+        border: hex(0x2B2D34)
+        border_strong: hex(0x6B707A)
+        text: hex(0xECEDF0)
+        text2: hex(0xB6BAC3)
+        text3: hex(0x9AA0AB)
+        accent: hex(0x6AA6FF)
+        link: hex(0xB7D4FF)
+        on_accent: hex(0x08172B)
+        selected: hex(0x22304A)
+        out: hex(0x2A52B8)
+        on_out: hex(0xFFFFFF)
+        out_link: hex(0xFFFFFF)
+        out_meta: hex(0xC9D8FF)
+        badge: hex(0x2A68CC)
+        on_badge: hex(0xFFFFFF)
+        warn: hex(0xF0B455)
+        error: hex(0xFF7A7A)
+        out_error: hex(0xFFD0CC)
+        ok: hex(0x5FD39A)
+    }
+}
+
+pub fn Pal.light() -> Pal {
+    Pal {
+        dark: false
+        bg: hex(0xFFFFFF)
+        rail: hex(0xECEEF2)
+        sidebar: hex(0xF6F7F9)
+        surface: hex(0xEAEDF2)
+        hover: hex(0xE8EBF0)
+        input: hex(0xFFFFFF)
+        border: hex(0xE2E5EA)
+        border_strong: hex(0x767C87)
+        text: hex(0x14161A)
+        text2: hex(0x464C56)
+        text3: hex(0x5C626C)
+        accent: hex(0x1F5BDB)
+        link: hex(0x0B3D91)
+        on_accent: hex(0xFFFFFF)
+        selected: hex(0xDFE9FC)
+        out: hex(0x1F5BDB)
+        on_out: hex(0xFFFFFF)
+        out_link: hex(0xFFFFFF)
+        out_meta: hex(0xDCE8FF)
+        badge: hex(0x1F5BDB)
+        on_badge: hex(0xFFFFFF)
+        warn: hex(0x8A5300)
+        error: hex(0xB3261E)
+        out_error: hex(0xFFE1DE)
+        ok: hex(0x1B6E43)
+    }
+}
+
+/// The fill and the text of an avatar with no picture, by accent.
+const AVATAR_LIGHT: [(u32, u32); 7] = [(0xF3B8BE, 0x8B1E2D), (0xF6C9A0, 0x7A3200), (0xD4C4F5, 0x542887), (0xB7E3B8, 0x0F5C2E), (0xB5E3E6, 0x0C5962), (0xC5D7F6, 0x0D3C88), (0xF5C0D6, 0x8A2154)]
+const AVATAR_DARK: [(u32, u32); 7] = [(0x5C2E36, 0xFFD0D4), (0x5C3C22, 0xFFE0C2), (0x3E3458, 0xE6D8FF), (0x24503A, 0xC8F5D4), (0x1E4A50, 0xC6F4F8), (0x243C64, 0xD4E6FF), (0x5C2C44, 0xFFD0E4)]
+const PERSON_LIGHT: [u32; 7] = [0xFAE2E4, 0xFAE4D0, 0xEBE4FA, 0xD5EED5, 0xCFEDEF, 0xDDE8FA, 0xFAE1EB]
+const PERSON_DARK: [u32; 7] = [0x4B2A31, 0x423022, 0x372F4D, 0x21382F, 0x1E373D, 0x223452, 0x4C283C]
+
+fn Pal.avatar_fill(p: Pal, accent: u8) -> ui.Color {
+    let i = (accent % 7).to_u64()
+    hex(if p.dark { AVATAR_DARK[i].0 } else { AVATAR_LIGHT[i].0 })
+}
+
+fn Pal.avatar_ink(p: Pal, accent: u8) -> ui.Color {
+    let i = (accent % 7).to_u64()
+    hex(if p.dark { AVATAR_DARK[i].1 } else { AVATAR_LIGHT[i].1 })
+}
+
+/// The bubble fill of a person, when each person has a color.
+fn Pal.person_fill(p: Pal, name: str) -> ui.Color {
+    let i = name_index(name).to_u64()
+    hex(if p.dark { PERSON_DARK[i] } else { PERSON_LIGHT[i] })
+}
+
+/// The color number of a name. A message has no sender id, so the name decides. FNV-1a.
+pub fn name_index(name: str) -> u8 {
+    let hash: u32 = 0x811C_9DC5
+    for i in 0..name.len() { hash = (hash ^ name.byte(i).to_u32()).wrapping_mul(0x0100_0193) }
+    (hash % 7).to_u8()
+}
+
+/// The fill of a quote: it never lowers the contrast of its text.
+fn Pal.quote_fill(p: Pal, own: bool) -> ui.Color {
+    if own || p.dark { black(56.0 / 255.0) } else { ui.Color.srgb(255, 255, 255, 160.0 / 255.0) }
+}
+
+/// Two colors mixed as the screen shows them.
+fn mix(a: ui.Color, b: ui.Color, t: f32) -> ui.Color { ui.Color.mix_srgb(a, b, t) }
+
+const XS: f32 = 4.0
+const S: f32 = 8.0
+const M: f32 = 12.0
+const L: f32 = 16.0
+const XL: f32 = 24.0
+
+const CAPTION: f32 = 12.0
+const SECONDARY: f32 = 13.0
+const BUTTON: f32 = 14.0
+const BODY: f32 = 15.0
+const HEADING: f32 = 18.0
+const DISPLAY: f32 = 24.0
+
+const R_CONTROL: f32 = 8.0
+const R_ROW: f32 = 10.0
+const R_BUBBLE: f32 = 16.0
+const R_TAIL: f32 = 5.0
+const R_CARD: f32 = 16.0
+const R_FIELD: f32 = 22.0
+
+/// Inter in its three weights. The platform faces stay for a system with no font file.
+const REGULAR: u8 = 16
+const MEDIUM: u8 = 17
+const SEMIBOLD: u8 = 18
+
+fn font(size: f32, face: u8) -> ui.Font { ui.Font { size_pt: size, face, scale: size / 13.0, explicit_face: true } }
+
+/// The height of a line of text.
+fn line_h(size: f32) -> f32 { std.f32.round(size * 1.21) }
+
+/// Black that darkens as much as `alpha` does on screens that mix the encoded values: the window mixes light.
+fn black(alpha: f32) -> ui.Color { ui.Color.srgb(0, 0, 0, 1.0 - std.f32.pow(1.0 - alpha, 2.2)) }
+
+fn fixed(pt: f32) -> ui.Sizing { .Fixed { pt } }
+
+fn insets(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom } }

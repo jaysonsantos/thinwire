@@ -1,0 +1,6 @@
+/// `prefs`: the settings file and the file of muted chats, as text in and values out.
+Package {
+    name: "prefs"
+    deps: [Dep { name: "tw" }]
+    test_deps: [Dep { name: "verify" }, Dep { name: "toml" }]
+}

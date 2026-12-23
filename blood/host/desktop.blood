@@ -1,0 +1,122 @@
+/// The services of the desktop. Each request is for the app and for no account.
+namespace host
+
+/// The light or dark choice of the desktop.
+@derive(Copy, Eq, Show)
+pub enum ColorScheme {
+    NoChoice
+    Dark
+    Light
+}
+
+/// What the network costs. Treat `Unknown` as metered.
+@derive(Copy, Eq, Show)
+pub enum NetworkCost {
+    Unknown
+    Metered
+    Unmetered
+}
+
+/// Something that the desktop, a second launch, or a player tells the app.
+@derive(Eq)
+pub enum Desktop {
+    /// A second launch wants the window. It already has its answer.
+    ShowRequested
+    /// A request line of the control endpoint. Answer with `Host.reply` and the same `id` in 10 seconds.
+    Control { id: u64, line: str }
+    /// The user clicked the notification with this token.
+    NotificationClicked { token: str }
+    ColorScheme { scheme: ColorScheme }
+    ReduceMotion { on: bool }
+    Network { cost: NetworkCost }
+    /// The answer of a file dialog. With no path, the user cancelled it. `failed` says that no dialog opened.
+    FilesPicked { id: u64, paths: Vec<str>, failed: bool }
+    /// The picture of the clipboard as PNG, or no bytes when it has none.
+    Clipboard { id: u64, png: Vec<u8> }
+    Copied { id: u64, ok: bool }
+    /// A player changed its state.
+    Player { player: u64, state: PlayState }
+    /// A player has a new picture. The next one comes only after `Host.frame` read this one.
+    Frame { player: u64 }
+}
+
+priv fn desktop_of(head: Head, data: std.bytes.Bytes) -> Option<Desktop> {
+    let event: Desktop = match head.kind {
+        EV_SHOW => .ShowRequested
+        EV_CONTROL => .Control { id: head.id, line: text_of(data.clone()) }
+        EV_CLICKED => .NotificationClicked(text_of(data.clone()))
+        EV_COLOR_SCHEME => .ColorScheme(match head.a { 1 => .Dark, 2 => .Light, _ => .NoChoice })
+        EV_REDUCE_MOTION => .ReduceMotion(head.a == 1)
+        EV_NETWORK => .Network(match head.a { 1 => .Metered, 2 => .Unmetered, _ => .Unknown })
+        EV_PICKED => {
+            let paths: Vec<str> = []
+            for path in text_of(data.clone()).split("\0") {
+                if !path.is_empty() { paths.push(path.clone()) }
+            }
+            .FilesPicked { id: head.id, paths, failed: head.a == 1 }
+        }
+        EV_CLIPBOARD => {
+            let png = bytes_of(data.view_of())
+            .Clipboard { id: head.id, png }
+        }
+        EV_COPIED => .Copied { id: head.id, ok: head.a == 1 }
+        EV_PLAYER => .Player { player: head.id, state: play_state(head.a.to_i32(), head.b.to_i32()) }
+        EV_FRAME => .Frame(head.id)
+        _ => return .None
+    }
+    .Some(event)
+}
+
+/// A notification. The text is plain text: the host escapes it for a server that reads markup.
+@derive(Eq)
+pub struct Notification {
+    /// One for each chat, with no user data that must stay private: it does not leave the program.
+    pub token: str
+    pub title: str
+    pub body: str
+    /// The path of a picture file, or empty.
+    pub image: str = ""
+}
+
+/// Shows a notification. It replaces the open one with the same token.
+pub fn Host.notify(h: Host, n: Notification) needs { Native } {
+    send(h, OP_NOTIFY, NO_ACCOUNT, 0, 0, joined([n.token.clone(), n.title.clone(), n.body.clone(), n.image.clone()]), "")
+}
+
+/// Changes the open notification with this token. With no open one, it does nothing.
+pub fn Host.update_notification(h: Host, n: Notification) needs { Native } {
+    send(h, OP_NOTIFY_UPDATE, NO_ACCOUNT, 0, 0, joined([n.token.clone(), n.title.clone(), n.body.clone(), n.image.clone()]), "")
+}
+
+/// Closes the notification with this token.
+pub fn Host.dismiss(h: Host, token: str) needs { Native } { send(h, OP_DISMISS, NO_ACCOUNT, 0, 0, joined([token.clone()]), "") }
+
+/// The count on the launcher entry of `thinwire.desktop`. 0 removes it. `close` removes it too.
+pub fn Host.badge(h: Host, count: u32) needs { Native } { send(h, OP_BADGE, NO_ACCOUNT, 0, count.to_u64(), "", "") }
+
+/// Reads the color scheme, the reduce-motion choice, and the cost of the network, and sends each one
+/// now and after each change.
+pub fn Host.watch_desktop(h: Host) needs { Native } { send(h, OP_WATCH, NO_ACCOUNT, 0, 0, "", "") }
+
+/// Opens the file dialog for images and videos. The answer is `Desktop.FilesPicked`.
+pub fn Host.pick_media(h: Host, id: u64, title: str) needs { Native } { send(h, OP_PICK, NO_ACCOUNT, id, 0, title, "") }
+
+/// Opens the dialog that asks where to save a file. The answer is `Desktop.FilesPicked` with one path.
+pub fn Host.pick_save(h: Host, id: u64, title: str, name: str) needs { Native } {
+    send(h, OP_PICK_SAVE, NO_ACCOUNT, id, 0, title, name)
+}
+
+/// Copies a file: all of it or nothing at `to`. The answer is `Desktop.Copied`.
+pub fn Host.copy_file(h: Host, id: u64, from: str, to: str) needs { Native } { send(h, OP_COPY, NO_ACCOUNT, id, 0, from, to) }
+
+/// Opens a web page in the browser. Only `http` and `https`.
+pub fn Host.open_url(h: Host, url: str) needs { Native } { send(h, OP_OPEN_URL, NO_ACCOUNT, 0, 0, url, "") }
+
+/// Opens a file with the program of the desktop. A file type that can start a program does not open:
+/// then this is `false`.
+pub fn Host.open_file(h: Host, path: str) -> bool needs { Native } {
+    Native.run(h.raw, OP_OPEN_FILE, NO_ACCOUNT, 0, 0, path, "") != 0
+}
+
+/// Reads the picture of the clipboard. The answer is `Desktop.Clipboard`.
+pub fn Host.read_clipboard(h: Host, id: u64) needs { Native } { send(h, OP_CLIPBOARD, NO_ACCOUNT, id, 0, "", "") }

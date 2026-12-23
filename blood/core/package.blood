@@ -1,0 +1,5 @@
+Package {
+    name: "core"
+    deps: [Dep { name: "tw" }, Dep { name: "prefs" }]
+    test_deps: [Dep { name: "verify" }]
+}

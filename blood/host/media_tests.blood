@@ -1,0 +1,91 @@
+namespace host
+
+/// Waits for the state, and reads each picture that comes before it.
+priv fn state_comes(h: Host, player: u64, want: PlayState, mut picture: Frame) -> bool needs { Native } {
+    let until = mono_ms() + 30000
+    while mono_ms() < until {
+        match desktop(h) {
+            .Some(.Player { player: who, state }) => if who == player && state == want { return true }
+            .Some(.Frame(who)) => { let _ = h.frame(who, mut picture) }
+            _ => return false
+        }
+    }
+    false
+}
+
+test "a video opens on a pause, seeks, plays to its end, and plays again" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        let clip = std.sys.Fs.resolve("host/fixtures/clip.mp4")?
+        let picture = Frame {}
+        assert h.progress(1).state == .Gone
+        h.play(1, clip, Play { video: true, silent: true, paused: true })
+        assert state_comes(h, 1, .Paused, mut picture)
+        let until = mono_ms() + 30000
+        while picture.serial == 0 && mono_ms() < until { let _ = h.frame(1, mut picture) }
+        assert picture.width == 64 && picture.height == 36 && picture.rgba.len() == 64 * 36 * 4
+        assert picture.rgba.view_of()[3] == 255
+        let length = h.progress(1).duration_ms
+        assert length > 100
+        h.seek(1, (length / 2).to_u64())
+        while h.progress(1).position_ms < length / 3 && mono_ms() < until {}
+        assert h.progress(1).position_ms >= length / 3
+        let before = picture.serial
+        h.resume(1)
+        assert state_comes(h, 1, .Playing, mut picture)
+        assert state_comes(h, 1, .Ended, mut picture)
+        assert picture.serial > before
+        assert h.progress(1) == Progress { state: .Ended, position_ms: length, duration_ms: length }
+        h.resume(1)
+        assert state_comes(h, 1, .Playing, mut picture)
+        assert state_comes(h, 1, .Ended, mut picture)
+        h.stop_player(1)
+        h.run_app(.Timer { id: 1, after_ms: 100 })
+        while event(h) is .None {}
+        assert h.progress(1).state == .Gone && !h.frame(1, mut picture)
+        h.close()
+    }
+}
+
+test "two loops play at once and get smaller to fit" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        let clip = std.sys.Fs.resolve("host/fixtures/clip.mp4")?
+        h.play(1, clip, Play { video: true, silent: true, repeat: true, rate: 400 })
+        h.play(2, clip, Play { video: true, silent: true, repeat: true, rate: 400, max_side: 32 })
+        let first = Frame {}
+        let second = Frame {}
+        let until = mono_ms() + 30000
+        while (first.serial < 60 || second.serial < 60) && mono_ms() < until {
+            match desktop(h) {
+                .Some(.Frame(1)) => { let _ = h.frame(1, mut first) }
+                .Some(.Frame(2)) => { let _ = h.frame(2, mut second) }
+                .Some(.Player { state, .. }) => assert state == .Playing
+                _ => {}
+            }
+        }
+        assert first.serial >= 60 && second.serial >= 60
+        assert first.width == 64 && second.width == 32 && second.height == 18
+        h.close()
+    }
+}
+
+test "a file that is no video fails, and so does a file that is not there" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        put("${t.path()}/bad.mp4", "not a video")?
+        let picture = Frame {}
+        h.play(1, "${t.path()}/bad.mp4", Play { video: true, silent: true })
+        assert desktop(h) is .Some(.Player { player: 1, state: .Failed(_) })
+        h.play(1, "${t.path()}/missing.mp4", Play { video: true, silent: true })
+        assert state_comes(h, 1, .Failed(.Unplayable), mut picture)
+        assert h.progress(1).state == .Failed(.Unplayable)
+        h.close()
+    }
+}

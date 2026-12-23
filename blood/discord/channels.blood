@@ -1,0 +1,190 @@
+/// The channel list: the bot, its servers, and for each server its roles and channels.
+namespace discord
+
+const GUILD_PAGE: u64 = 200
+const GUILD_PAGES: u64 = 50
+
+/// A row of the chat list.
+@derive(Eq)
+struct Channel {
+    id: str
+    channel: u64
+    name: str
+    guild: str
+    last: u64
+    writable: bool
+    preview: str = ""
+}
+
+fn Channel.row(c: Channel) -> tw.Conversation {
+    tw.Conversation {
+        id: c.id.clone(),
+        title: "#${c.name}",
+        participant: c.guild.clone(),
+        preview: c.preview.clone(),
+        order: if c.last > 9223372036854775807 { 0 } else { c.last.to_i64() },
+        last_at: if c.last == 0 { 0 } else { id_seconds(c.last) },
+        group: true,
+        writable: c.writable,
+    }
+}
+
+/// A server whose answers are not complete.
+@derive(Eq)
+struct GuildLoad {
+    guild: Guild
+    roles: Option<Vec<u64>> = .None
+    channels: Option<Vec<RawChannel>> = .None
+    /// The bot has no access. The server has no rows.
+    skipped: bool = false
+}
+
+fn GuildLoad.complete(g: GuildLoad) -> bool { g.skipped || (g.roles.is_some() && g.channels.is_some()) }
+
+/// Loads the list. An older load that still runs does not count any more.
+fn Adapter.load_channels(mut a: Adapter) {
+    a.load += 1
+    let load = a.load
+    a.drop_jobs({ job => match job.work {
+        .Me | .Guilds | .Roles { .. } | .Channels { .. } | .Preview { .. } => job.load != load
+        _ => false
+    } })
+    a.loading = []
+    a.guilds = []
+    a.pages = 0
+    a.call("GET", "/users/@me", "", [], .Me)
+}
+
+fn Adapter.load_failed(mut a: Adapter, error: ApiError, mut out: tw.Out) {
+    if error is .Unauthorized { return a.end(.Revoked { list: true }, mut out) }
+    a.load += 1
+    let detail = "Discord bot inbox did not load: ${error.reason()}"
+    out.tell(.Failed { conversation: .None, detail: detail.clone() })
+    out.tell(.Status { status: .Error, detail })
+}
+
+/// The id of the bot, kept until the list is complete.
+fn Adapter.me_done(mut a: Adapter, answer: Answer, mut out: tw.Out) {
+    if answer.error is .Some(error) { return a.load_failed(error, mut out) }
+    let bot = parse_id(answer.body)
+    if bot == 0 { return a.load_failed(.Network, mut out) }
+    a.found_bot = bot
+    a.call("GET", "/users/@me/guilds", "?limit=$GUILD_PAGE", [], .Guilds)
+}
+
+fn Adapter.guilds_done(mut a: Adapter, answer: Answer, mut out: tw.Out) {
+    if answer.error is .Some(error) { return a.load_failed(error, mut out) }
+    let page = parse_guilds(answer.body) ?? return a.load_failed(.Network, mut out)
+    a.pages += 1
+    let last: u64 = 0
+    for guild in page {
+        if guild.id > last { last = guild.id }
+        if !a.guilds.any({ g => g.id == guild.id }) { a.guilds.push(guild.clone()) }
+    }
+    if page.len() >= GUILD_PAGE && a.pages < GUILD_PAGES {
+        return a.call("GET", "/users/@me/guilds", "?limit=$GUILD_PAGE&after=$last", [], .Guilds)
+    }
+    for guild in a.guilds.clone() {
+        let id = guild.id
+        a.loading.push(GuildLoad { guild: guild.clone() })
+        a.call("GET", "/guilds/$id/members/${a.found_bot}", "", [], .Roles { guild: id })
+        a.call("GET", "/guilds/$id/channels", "", [], .Channels { guild: id })
+    }
+    a.publish_when_complete(mut out)
+}
+
+/// The place of a server in the load. None when its answer does not count.
+fn Adapter.loading_at(a: Adapter, guild: u64) -> Option<u64> { a.loading.find_index({ g => g.guild.id == guild }) }
+
+/// True when the answer has an error, and the error is handled.
+fn Adapter.guild_error(mut a: Adapter, at: u64, answer: Answer, mut out: tw.Out) -> bool {
+    let Some(error) = answer.error else { return false }
+    if error is .Forbidden | .NotFound {
+        a.loading[at].skipped = true
+        a.publish_when_complete(mut out)
+    } else {
+        a.load_failed(error, mut out)
+    }
+    true
+}
+
+fn Adapter.roles_done(mut a: Adapter, guild: u64, answer: Answer, mut out: tw.Out) {
+    let at = a.loading_at(guild) ?? return
+    if a.guild_error(at, answer, mut out) { return }
+    let roles = parse_roles(answer.body) ?? return a.load_failed(.Network, mut out)
+    a.loading[at].roles = .Some(roles)
+    a.publish_when_complete(mut out)
+}
+
+fn Adapter.channels_done(mut a: Adapter, guild: u64, answer: Answer, mut out: tw.Out) {
+    let at = a.loading_at(guild) ?? return
+    if a.guild_error(at, answer, mut out) { return }
+    let channels = parse_channels(answer.body) ?? return a.load_failed(.Network, mut out)
+    a.loading[at].channels = .Some(channels)
+    a.publish_when_complete(mut out)
+}
+
+/// The text channels of a server that the bot can read.
+fn readable(load: GuildLoad, bot: u64) -> Vec<Channel> {
+    let rows: Vec<Channel> = []
+    if load.skipped { return rows }
+    let guild = load.guild
+    let member = Membership {
+        guild: guild.id,
+        member: bot,
+        owner: guild.owner,
+        base: guild.permissions,
+        roles: load.roles.clone() ?? [],
+    }
+    for channel in load.channels.clone() ?? [] {
+        if !channel.text { continue }
+        let perms = channel_permissions(member, channel.overwrites)
+        if !can_read(perms) { continue }
+        rows.push(Channel {
+            id: conversation_id(guild.id, channel.id),
+            channel: channel.id,
+            name: channel.name.clone(),
+            guild: guild.name.clone(),
+            last: channel.last_message,
+            writable: can_send(perms),
+        })
+    }
+    rows
+}
+
+fn Adapter.publish_when_complete(mut a: Adapter, mut out: tw.Out) {
+    if a.loading.any({ g => !g.complete() }) { return }
+    let next: Vec<Channel> = []
+    for load in a.loading {
+        for row in readable(load, a.found_bot) { next.push(row.clone()) }
+    }
+    a.loading = []
+    let old = std.mem.replace(mut a.channels, next)
+    a.bot = a.found_bot
+    out.tell(.Link { state: .Linked })
+    // Before the rows: the window opens a chat only when the account is linked.
+    ready("${a.channels.len()} guild channels the bot can read.", mut out)
+    for row in old {
+        if a.channel(row.id) is .None { out.tell(.ChatRemoved { conversation: row.id.clone() }) }
+    }
+    for row in a.channels { out.tell(.Chat { chat: row.row() }) }
+    out.tell(.ChatListLoaded)
+    for row in a.channels.clone() {
+        if row.last == 0 { continue }
+        a.call("GET", "/channels/${row.channel}/messages", "?limit=1", [], .Preview { conversation: row.id.clone() })
+    }
+}
+
+/// Fills the preview of a row. A failure leaves it empty.
+fn Adapter.preview_done(mut a: Adapter, conversation: str, answer: Answer, mut out: tw.Out) {
+    if answer.error is .Some(error) {
+        if error is .Unauthorized { a.end(.Revoked { list: false }, mut out) }
+        return
+    }
+    let page = parse_messages(answer.body, conversation, a.bot) ?? return
+    let Some(newest) = page.get_view(0) else { return }
+    if newest.preview.is_empty() { return }
+    let i = a.channels.find_index({ c => c.id == conversation }) ?? return
+    a.channels[i].preview = newest.preview.clone()
+    out.tell(.Chat { chat: a.channels[i].row() })
+}

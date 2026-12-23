@@ -1,0 +1,303 @@
+/// Accounts come and go: link, session end, add, remove, unlink.
+namespace core
+
+const UNLINK_WAIT_MS: i64 = 30_000
+
+fn Core.caps_of(c: Core, kind: tw.Kind) -> Option<tw.Capabilities> {
+    for b in c.inboxes {
+        if b.account.kind == kind { return .Some(b.caps) }
+    }
+    .None
+}
+
+/// Adds an account to the sidebar, after the last account of its protocol.
+fn Core.register(mut c: Core, account: tw.Account) {
+    if c.at(account) is .Some(_) { return }
+    let .Some(caps) = c.caps_of(account.kind) else { return }
+    let at: u64 = c.inboxes.len()
+    for i in 0..c.inboxes.len() {
+        if c.inboxes[i].account.kind == account.kind { at = i + 1 }
+    }
+    let _ = try c.inboxes.insert(at, Inbox { account, caps })
+}
+
+fn Core.free(c: Core, account: tw.Account) -> bool {
+    if c.at(account) is .None || c.is_linked(account) { return false }
+    !c.login_open(account.kind) && !(account.kind is .Telegram && c.login.resume is .Connecting && c.login.account == account)
+}
+
+/// Opens the sign-in of the first free account of `kind`, or of a new one.
+fn Core.add_account(mut c: Core, kind: tw.Kind) {
+    if c.login_open(kind) {
+        c.status = "Finish or cancel the open ${kind.name()} sign-in first."
+        return
+    }
+    let first = tw.first(kind)
+    let next: Option<tw.Account> = if c.free(first) { .Some(first) } else { .None }
+    for b in c.inboxes {
+        if next is .None && b.account.kind == kind && b.account.slot != 0 && !b.linked() { next = .Some(b.account) }
+    }
+    for slot in 1..tw.MAX_SLOT.to_u64() + 1 {
+        if next is .Some(_) { break }
+        let .Some(account) = tw.Account.at(kind, slot) else { break }
+        if c.at(account) is .Some(_) { continue }
+        c.register(account)
+        c.prefs.add_account(account)
+        if !c.prefs.account_order.is_empty() { c.prefs.account_order = [b.account for b in c.inboxes] }
+        next = .Some(account)
+    }
+    match next {
+        .Some(account) => c.link_account(account)
+        .None => c.status = "${kind.name()} has ${tw.MAX_SLOT.to_u64() + 1} accounts at most."
+    }
+}
+
+fn Core.end_login_of(mut c: Core, account: tw.Account) {
+    if account.kind is .Telegram && c.login.account == account { c.reset_login() }
+    if account.kind.has_helper() {
+        let k = place_of(account.kind)
+        if c.linkers[k].account == account {
+            let accepted = c.linkers[k].accepted
+            let last = c.linkers[k].last
+            c.linkers[k] = Linker { account: tw.first(account.kind), accepted, last }
+        }
+    }
+}
+
+/// Takes an extra account out of the sidebar and the settings. Its data stays.
+fn Core.remove_account(mut c: Core, account: tw.Account) {
+    if account.slot == 0 || c.is_linked(account) { return }
+    c.end_login_of(account)
+    let .Some(i) = c.at(account) else { return }
+    c.end_session(i)
+    c.asks.retain { a => a.account != account }
+    c.ask(account, .Shutdown)
+    let _ = c.inboxes.try_remove(i)
+    c.prefs.remove_account(account)
+    if !c.prefs.account_order.is_empty() { c.prefs.account_order = [b.account for b in c.inboxes] }
+    if c.pane.account == account { c.show_account(tw.first(account.kind)) }
+    c.check_split()
+}
+
+fn Core.unlink_account(mut c: Core, account: tw.Account, now: i64) {
+    if !c.is_linked(account) || c.unlinking.any({ u => u.0 == account }) { return }
+    c.status = "Unlinking ${account.label()}…"
+    c.unlinking.push((account, now))
+    c.ask(account, .Unlink)
+}
+
+/// Ends the unlinks whose account left the linked state.
+fn Core.finish_unlinks(mut c: Core, now: i64) {
+    c.unlinking.retain { u => now - u.1 < UNLINK_WAIT_MS }
+    let done: Vec<tw.Account> = [u.0 for u in c.unlinking if !c.is_linked(u.0)]
+    for account in done {
+        c.unlinking.retain { u => u.0 != account }
+        let kind = account.kind
+        let others = c.inboxes.any { b => b.account != account && b.account.kind == kind && b.linked() }
+        c.end_login_of(account)
+        if kind.has_helper() && account.slot == 0 && !others {
+            c.linkers[place_of(kind)].accepted = false
+            c.save_gate(kind, 0)
+        }
+        c.saved.retain { a => a != account }
+        c.forget_mutes(account)
+        if account.slot != 0 { c.remove_account(account) }
+        c.status = "${account.label()} is unlinked."
+    }
+}
+
+fn Core.set_link(mut c: Core, i: u64, state: tw.LinkState, now: i64) {
+    let account = c.inboxes[i].account
+    let had = c.inboxes[i].session
+    let before = c.inboxes[i].link
+    let first = !c.any_linked()
+    c.inboxes[i].link = state
+    match state {
+        .Linked => {
+            c.inboxes[i].session = true
+            if account.kind.has_helper() { c.ask(account, .SetAutoDownload { on: c.auto_media() }) }
+            if first || !c.is_linked(c.pane.account) { c.show_account(account) }
+            if c.inboxes[i].open_on_link {
+                c.inboxes[i].open_on_link = false
+                if c.pane.account == account { c.open_on_wire() }
+            }
+            if c.inboxes[i].list_on_link {
+                c.inboxes[i].list_on_link = false
+                c.inboxes[i].list_loading = true
+                c.ask(account, .LoadChats)
+            }
+            if account.kind.has_helper() && c.linker(account.kind).account == account { c.finish_link(account.kind) }
+        }
+        .Unlinked => {
+            if had || !(before is .Unlinked) {
+                if account == tw.first(.Signal) && c.linkers[1].removed && !c.unlinking.any({ u => u.0 == account }) { c.park_signal(i) } else { c.end_session(i) }
+            } else if account.kind is .Signal && c.linkers[1].account == account && c.linkers[1].started {
+                c.linkers[1].started = false
+                c.linkers[1].inbox_open = false
+                c.linkers[1].qr = ""
+            }
+        }
+        .Linking => if had { c.hold_for_link(i) }
+    }
+    let _ = now
+}
+
+/// The connection of an account broke: what was on its way starts again at the next link.
+fn Core.hold_for_link(mut c: Core, i: u64) {
+    let account = c.inboxes[i].account
+    let opening = c.inboxes[i].opening.any { chat => c.pane.account == account && c.pane.chat == .Some(chat.clone()) }
+    if opening { c.inboxes[i].open_on_link = true }
+    if c.inboxes[i].list_loading { c.inboxes[i].list_on_link = true }
+    c.stop_spinners(i, .None)
+    c.asks.retain { a => a.account != account || !(a.command is .OpenChat { .. } | .OpenTopic { .. } | .LoadChats | .LoadOlder { .. }) }
+}
+
+fn Core.stop_spinners(mut c: Core, i: u64, chat: Option<str>) {
+    match chat {
+        .Some(id) => keep(mut c.inboxes[i].opening) { o => o != id }
+        .None => {
+            c.inboxes[i].opening = []
+            c.inboxes[i].list_loading = false
+        }
+    }
+    for t in mut c.inboxes[i].threads {
+        let hit = match chat { .Some(id) => t.chat == id, .None => true }
+        if hit { t.page.loading = false }
+    }
+}
+
+/// Signal removed this device. The chats stay readable until the next link.
+fn Core.park_signal(mut c: Core, i: u64) {
+    c.inboxes[i].link = .Unlinked
+    c.inboxes[i].status = .Error
+    c.inboxes[i].detail = SIGNAL_REMOVED
+    c.stop_spinners(i, .None)
+    let last = c.linkers[1].last
+    let accepted = c.linkers[1].accepted
+    c.linkers[1] = Linker { account: tw.first(.Signal), last, accepted, removed: true }
+    c.publish = .None
+    c.error = .None
+    if c.status.lower().contains("linked") { c.status = "" }
+}
+
+/// The texts that the protocol refused or did not answer. They stay as drafts.
+fn Core.texts_to_keep(c: Core, i: u64) -> Vec<Draft> {
+    let keep: Vec<Draft> = []
+    if c.inboxes[i].account.kind is .Telegram { return keep }
+    for d in c.inboxes[i].drafts {
+        if !d.refused.is_empty() { keep.push(Draft { chat: d.chat.clone(), topic: d.topic, text: d.refused.clone() }) }
+    }
+    for s in c.inboxes[i].sends {
+        if s.kind is .Compose { topic, body, .. } && !body.is_empty() { keep.push(Draft { chat: s.chat.clone(), topic, text: body.clone() }) }
+    }
+    keep.retain { d =>
+        let now = if c.is_open_thread(c.inboxes[i].account, d.chat, d.topic) { c.pane.compose.clone() }
+            else if c.inboxes[i].draft_at(d.chat, d.topic) is .Some(k) { c.inboxes[i].drafts[k].text.clone() }
+            else { "" }
+        now.trim().is_empty() || now.trim() == d.text
+    }
+    keep
+}
+
+/// Drops everything of a session. The chats of previous Signal numbers stay.
+fn Core.end_session(mut c: Core, i: u64) {
+    let account = c.inboxes[i].account
+    let keep = c.texts_to_keep(i)
+    for s in c.inboxes[i].sends {
+        if s.kind is .Control && s.expired is .None { c.answers.push((s.request, .Unknown)) }
+    }
+    let old = std.mem.replace(mut c.inboxes[i], Inbox { account, caps: c.inboxes[i].caps })
+    c.inboxes[i].status = old.status
+    c.inboxes[i].detail = old.detail.clone()
+    c.inboxes[i].helper = old.helper
+    c.inboxes[i].helper_error = old.helper_error.clone()
+    c.inboxes[i].stopped = old.stopped
+    c.inboxes[i].fault = old.fault
+    c.inboxes[i].notice_serial = old.notice_serial
+    if account == tw.first(.Signal) {
+        c.inboxes[i].chats = [row.clone() for row in old.chats if retained_slot(row.id) is .Some(_)]
+        for t in mut c.inboxes[i].threads { t.page.loading = false }
+        for t in old.threads {
+            if retained_slot(t.chat) is .Some(_) { c.inboxes[i].threads.push(Thread { chat: t.chat.clone(), rows: t.rows.clone() }) }
+        }
+        c.publish = .None
+    }
+    c.asks.retain { a => a.account != account || a.command is .Shutdown | .Unlink | .Disconnect | .CancelLink }
+    if c.pressed is .Some(p) && p.account == account { c.pressed = .None }
+    if c.button_notice is .Some(n) && n.account == account { c.button_notice = .None }
+    if c.forward is .Some(f) && f.account == account { c.forward = .None }
+    if c.typing_sent is .Some(t) && t.0.account == account { c.typing_sent = .None }
+    let showed = c.timeout_shown && c.error is .Some(_)
+    c.timed_out.retain { t => t.account != account }
+    if showed { c.show_timeouts() }
+    if account.kind.has_helper() && c.linker(account.kind).account == account {
+        let k = place_of(account.kind)
+        c.stop_pairing(k)
+        if k == 1 {
+            c.linkers[k].checking = false
+            c.linkers[k].gate = .Hidden
+        }
+    }
+    c.leave_ended(account)
+    for d in keep {
+        let k = c.inboxes[i].ensure_draft(d.chat, d.topic)
+        c.inboxes[i].drafts[k].text = d.text.clone()
+    }
+}
+
+/// Moves the panes away from chats of an ended session.
+fn Core.leave_ended(mut c: Core, account: tw.Account) {
+    edit(mut c.other) { p =>
+        if p.account == account && p.retained is .None {
+            p.chat = .None
+            p.topic = .None
+            p.editing = .None
+            p.reply = .None
+            p.selected = []
+            p.compose = ""
+        }
+    }
+    if c.pane.account != account || c.pane.retained is .Some(_) { return }
+    c.pane.editing = .None
+    c.pane.reply = .None
+    c.pane.selected = []
+    c.pane.unseen = .None
+    c.pane.compose = ""
+    c.pane.chat = .None
+    c.pane.topic = .None
+    c.pane.focused = .None
+    c.jump = .None
+    if c.pane.all { c.ensure_selection() }
+    if c.pane.chat is .Some(_) { return }
+    let next: Option<tw.Account> = .None
+    for b in c.inboxes {
+        if next is .None && b.session && b.account != account { next = .Some(b.account) }
+    }
+    if next is .Some(there) { c.show_account(there) }
+}
+
+/// Asks for every list again.
+fn Core.refresh(mut c: Core) {
+    for i in 0..c.inboxes.len() {
+        let account = c.inboxes[i].account
+        if c.inboxes[i].linked() {
+            c.inboxes[i].list_loading = true
+            c.ask(account, .LoadChats)
+        } else if !(account.kind is .Slack) && !(account.kind is .Telegram && !c.saved.contains(account)) {
+            c.ask(account, .Connect)
+        }
+    }
+    c.status = "Refreshing…"
+}
+
+fn Core.shutdown(mut c: Core) {
+    if c.closing { return }
+    c.notices.clear()
+    c.closing = true
+    c.asks = []
+    for i in 0..c.inboxes.len() { c.ask(c.inboxes[i].account, .Shutdown) }
+    c.status = "Closing…"
+}
+
+/// Every adapter closed.
+pub fn Core.all_stopped(c: Core) -> bool { !c.inboxes.any { b => !b.stopped } }

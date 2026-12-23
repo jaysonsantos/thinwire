@@ -1,0 +1,251 @@
+/// `telegram`: the Telegram adapter over the JSON interface of TDLib 1.8.61.
+///
+/// The adapter is a pure state machine. A request goes out as `tw.Effect.TdSend` with a number in
+/// `@extra`, and its answer comes back as `tw.HostEvent.Td` with the same number. A line with no
+/// `@extra` is an update. Error text of TDLib can have user data, so only its code shows.
+namespace telegram
+
+/// The version that Telegram shows in the list of devices.
+const VERSION: str = "0.1.0"
+
+/// The adapter of `account`, with no session.
+pub fn Adapter.new(account: tw.Account) -> Adapter { Adapter { account } }
+
+/// What Telegram can do.
+pub fn capabilities() -> tw.Capabilities {
+    tw.Capabilities {
+        support: .Supported
+        sends_media: true
+        actions: tw.Actions {
+            reply: true
+            react: true
+            delete_for_me: true
+            delete_for_everyone: true
+            one_reaction: true
+            edit: true
+            forward: true
+        }
+        typing: true
+        mentions: true
+        message_search: true
+    }
+}
+
+/// Takes a command of the core.
+pub fn Adapter.ask(mut a: Adapter, move command: tw.Command, now_ms: i64, mut out: tw.Out) {
+    if a.stopped { return }
+    a.now = now_ms
+    if a.stage is .Closing && a.closing is .Quit { return }
+    match move command {
+        .Connect | .Authorize => connect(mut a, mut out)
+        .Disconnect => disconnect(mut a, mut out)
+        .Unlink => unlink(mut a, mut out)
+        .Shutdown => shut_down(mut a, mut out)
+        .SubmitPhone(phone) => submit_phone(mut a, phone, mut out)
+        .SubmitCode(code) => submit_code(mut a, code, mut out)
+        .SubmitPassword(password) => submit_password(mut a, password, mut out)
+        .ResendCode => resend_code(mut a, mut out)
+        .LoadChats => load_chats(mut a, mut out)
+        .OpenChat(conversation) => open_chat(mut a, conversation, mut out)
+        .OpenTopic { conversation, topic } => open_topic(mut a, conversation, topic, mut out)
+        .LoadOlder { conversation, topic, before, cursor: _ } => load_older(mut a, conversation, topic, before, mut out)
+        .View { conversation, topic } => on_view(mut a, conversation, topic, mut out)
+        .SendText { conversation, topic, body, request, reply_to } => send_text(mut a, conversation, topic, body, request, reply_to, mut out)
+        .SendMedia { conversation, topic, files, caption, request } => send_media(mut a, conversation, topic, files, caption, request, mut out)
+        .Resend { conversation, message, request } => resend(mut a, conversation, message, request, mut out)
+        .Delete { conversation: _, message, for_everyone } => delete(mut a, message, for_everyone, mut out)
+        .React { conversation: _, message, emoji, add } => react(mut a, message, emoji, add, mut out)
+        .Edit { conversation: _, message, body } => edit(mut a, message, body, mut out)
+        .Forward { from, messages, to, topic } => forward(mut a, from, messages, to, topic, mut out)
+        .MarkRead(conversation) => mark_read(mut a, conversation, mut out)
+        .SetTyping { conversation, topic, typing } => set_typing(mut a, conversation, topic, typing, mut out)
+        .LoadMembers(conversation) => load_members(mut a, conversation, mut out)
+        .PressButton { conversation, message, data } => press(mut a, conversation, message, data, mut out)
+        .Search { conversation, query, request } => search(mut a, conversation, query, request, mut out)
+        .DownloadPhoto { file, secret } => download(mut a, file, if secret { .SecretPhoto } else { .Photo }, mut out)
+        .DownloadVoice(file) => download(mut a, file, .Voice, mut out)
+        .DownloadVideo(file) => download(mut a, file, .Video, mut out)
+        .DownloadDocument(file) => download(mut a, file, .Document, mut out)
+        // The core asks for each file itself. The rest is for the helper programs.
+        .SetAutoDownload(_) | .AcceptGate | .BeginLink { .. } | .CancelLink | .RestartHelper | .RetryStoreKey => {}
+    }
+    load_due_topics(mut a, mut out)
+}
+
+/// Takes something that happened outside.
+pub fn Adapter.wake(mut a: Adapter, move event: tw.HostEvent, now_ms: i64, mut out: tw.Out) {
+    if a.stopped { return }
+    a.now = now_ms
+    match move event {
+        .Start { data_dir, cache_dir: _ } => on_start(mut a, data_dir, mut out)
+        .Td(line) => on_line(mut a, line, mut out)
+        .Secret { name, value, denied } => on_secret(mut a, name, value, denied, mut out)
+        .Renamed(ok) => on_renamed(mut a, ok, mut out)
+        .FileTaken { path, bytes } => on_file_taken(mut a, path, move bytes, mut out)
+        .Timer(id) => {
+            if id == TIMER_CLOSE { close_late(mut a, mut out) }
+            if id == TIMER_TOPICS {
+                a.look_at_topics = true
+                set_topic_timer(a, mut out)
+            }
+        }
+        _ => {}
+    }
+    load_due_topics(mut a, mut out)
+}
+
+/// A line of TDLib. A line that is not JSON does nothing.
+priv fn on_line(mut a: Adapter, line: str, mut out: tw.Out) {
+    if !a.client { return }
+    let doc = std.json.Doc.parse(line) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    if kind_of(root) == "updateAuthorizationState" { return on_authorization(mut a, root, mut out) }
+    if field(root, "@extra") is .Some(extra) {
+        let id = as_number(extra)
+        if id <= 0 { return }
+        let .Some(then) = a.asked.remove(id.to_u64()) else { return }
+        if kind_of(root) == "error" {
+            refused(mut a, move then, number_of(root, "code"), text_of(root, "message"), mut out)
+        } else {
+            answered(mut a, move then, line, root, mut out)
+        }
+        return
+    }
+    if !(a.stage is .Open) { return }
+    if a.authorized { return on_update(mut a, line, root, mut out) }
+    // TDLib sends chats and people while the session opens. The books take them, and `Ready` tells the core.
+    let quiet = tw.Out.new()
+    on_update(mut a, line, root, mut quiet)
+}
+
+priv fn on_update(mut a: Adapter, line: str, u: std.json.DocNode, mut out: tw.Out) {
+    let kind = kind_of(u)
+    match kind {
+        "updateNewChat" => on_new_chat(mut a, u, mut out)
+        "updateChatTitle" | "updateChatPhoto" | "updateChatAccentColors" | "updateChatPermissions" | "updateChatPosition" | "updateChatNotificationSettings" | "updateChatReadInbox" => on_chat_change(mut a, kind, u, mut out)
+        "updateChatReadOutbox" => on_outbox(mut a, u, mut out)
+        "updateChatReplyMarkup" => on_reply_markup(mut a, u, mut out)
+        "updateChatAction" => on_action(a, u, mut out)
+        "updateScopeNotificationSettings" => on_scope(mut a, u, mut out)
+        "updateForumTopicInfo" => on_topic_info(mut a, u, mut out)
+        "updateForumTopic" => on_topic(mut a, u, mut out)
+        "updateUser" => on_user(mut a, u, mut out)
+        "updateUserStatus" => on_user_status(mut a, u, mut out)
+        "updateBasicGroup" => on_basic_group(mut a, u, mut out)
+        "updateSupergroup" => on_supergroup(mut a, u, mut out)
+        "updateSupergroupFullInfo" => on_supergroup_info(mut a, u, mut out)
+        "updateOption" => on_option(mut a, u, mut out)
+        "updateFile" => on_file(mut a, u, mut out)
+        "updateNewMessage" | "updateChatLastMessage" | "updateMessageSendSucceeded" | "updateMessageSendFailed" | "updateMessageInteractionInfo" | "updateMessageContent" | "updateMessageEdited" | "updateDeleteMessages" => {
+            if !a.authorized || !hold(mut a, line, u, mut out) { message_update(mut a, u, mut out) }
+        }
+        _ => {}
+    }
+}
+
+/// TDLib answered a request.
+priv fn answered(mut a: Adapter, move then: Asked, line: str, answer: std.json.DocNode, mut out: tw.Out) {
+    match move then {
+        .Nothing | .Parameters | .LoginStep(_) | .LogOut | .Delete(_) | .React(_) => {}
+        .ChatList => chats_loaded(mut a, 0, mut out)
+        .History { chat, kept, count, again } => history_came(mut a, line, answer, chat, kept, count, again, mut out)
+        .TopicHistory { chat, topic } => {
+            let _ = topic_page_came(mut a, chat, topic, answer, 0, mut out)
+            out.tell(.HistoryLoaded { conversation: conversation_id(chat), cursor: .None })
+        }
+        .OlderPage { chat, before, again } => older_came(mut a, chat, before, again, answer, mut out)
+        .OlderTopicPage { chat, topic, before } => {
+            let from = if parse_message(before) is .Some(place) { place.1 } else { 0 }
+            let more = topic_page_came(mut a, chat, topic, answer, from, mut out)
+            older_done(conversation_id(chat), .Some(topic), before, more, .None, mut out)
+        }
+        .TopicList { chat, page } => if list_index(a, chat) is .Some(_) { topics_came(mut a, chat, page, answer, mut out) }
+        .OneTopic { chat, topic } => {
+            keep_topic(mut a, chat, answer, mut out)
+            release(mut a, chat, topic, mut out)
+        }
+        .Viewed { chat, topic, message, page } => view_answered(mut a, chat, topic, message, page, 0, mut out)
+        .Markup { chat } => {
+            // The keyboard of an older message can come late.
+            if chat_of(a, chat).markup == number_of(answer, "id") {
+                out.tell(.ReplyButtons { conversation: conversation_id(chat), keyboard: reply_keyboard(answer) })
+            }
+        }
+        .Entities { chat, message, content } => links_came(chat, message, content, answer, mut out)
+        .SendText { chat, request } => text_sent(mut a, chat, request, answer, mut out)
+        .SendMedia(job) => media_sent(mut a, move job, answer, mut out)
+        .Resend { chat, message, request } => resent(mut a, chat, message, request, answer, mut out)
+        .EditCheck { chat, message, body } => edit_checked(mut a, chat, message, body, answer, mut out)
+        .EditSave(chat) => edited(mut a, chat, answer, mut out)
+        .NewTopic(job) => topic_made(mut a, move job, answer, mut out)
+        .Forward(job) => forwarded(mut a, move job, page_len(answer), mut out)
+        .ReadAll(chat) => read_all(mut a, chat, answer, mut out)
+        .Members { chat, found, bots } => members_came(mut a, chat, found, bots, answer, mut out)
+        .Press { chat, message } => pressed(chat, message, answer, mut out)
+        .Search { request, query } => found(a, request, query, answer, mut out)
+        .Download(file) => download_began(mut a, file, answer, mut out)
+    }
+}
+
+/// TDLib refused a request.
+priv fn refused(mut a: Adapter, move then: Asked, code: i64, text: str, mut out: tw.Out) {
+    match move then {
+        .Nothing | .Entities { .. } | .ReadAll(_) => {}
+        .Parameters => if a.stage is .Open { parameters_failed(mut a, code, text, mut out) }
+        .LoginStep(detail) => if a.stage is .Open { step_failed(mut a, code, text, detail, mut out) }
+        .LogOut => log_out_failed(mut a, mut out)
+        .ChatList => chats_loaded(mut a, if code == 0 { -1 } else { code }, mut out)
+        .History { chat, kept, count: _, again } => if again { kept_history(mut a, chat, kept, mut out) } else { history_failed(chat, code, mut out) }
+        .TopicHistory { chat, topic: _ } => out.tell(.HistoryLoaded { conversation: conversation_id(chat), cursor: .None })
+        .OlderPage { chat, before, again: _ } => older_failed(chat, before, code, mut out)
+        .OlderTopicPage { chat, topic, before } => older_done(conversation_id(chat), .Some(topic), before, false, .None, mut out)
+        .TopicList { chat, page: _ } => topics_failed(mut a, chat, mut out)
+        .OneTopic { chat, topic } => release(mut a, chat, topic, mut out)
+        .Viewed { chat, topic, message, page } => view_answered(mut a, chat, topic, message, page, if code == 0 { -1 } else { code }, mut out)
+        .Markup(chat) => out.tell(.ReplyButtons { conversation: conversation_id(chat), keyboard: .None })
+        .SendText { chat, request } => text_refused(chat, request, code, mut out)
+        .SendMedia(job) => media_refused(job, code, text, mut out)
+        .Resend { chat, message, request } => resend_refused(conversation_id(chat), message, request, "Telegram did not send the message (TDLib $code).", mut out)
+        .Delete(chat) => failed(mut out, chat, "Telegram did not delete the message.")
+        .React(chat) => failed(mut out, chat, "Telegram did not take the reaction.")
+        .EditCheck { chat, message: _, body: _ } => failed(mut out, chat, NOT_SAVED)
+        .EditSave(chat) => failed(mut out, chat, NOT_SAVED)
+        .NewTopic(job) => topic_refused(job, mut out)
+        .Forward(job) => forwarded(mut a, move job, 0, mut out)
+        .Members { chat, found, bots } => if bots { tell_members(mut a, chat, found, mut out) } else { ask_members(mut a, chat, found, true, mut out) }
+        .Press { chat, message } => press_empty(conversation_id(chat), message_id(chat, message), mut out)
+        .Search { request, query: _ } => found_nothing(request, mut out)
+        .Download(file) => {
+            if a.downloads.remove(file) is .Some(row) { download_failed(file, row.media, mut out) }
+        }
+    }
+}
+
+/// The session ends. What the core waits for ends too, with no error text.
+priv fn abandon(mut a: Adapter, mut out: tw.Out) {
+    let asked = std.mem.replace(mut a.asked, Map.new())
+    let ids = asked.keys()
+    ids.sort()
+    for id in ids {
+        let .Some(then) = asked.remove(id) else { continue }
+        match move then {
+            .History { chat, kept: _, count: _, again: _ } => out.tell(.HistoryLoaded { conversation: conversation_id(chat), cursor: .None })
+            .TopicHistory { chat, topic: _ } => out.tell(.HistoryLoaded { conversation: conversation_id(chat), cursor: .None })
+            .OlderPage { chat, before, again: _ } => older_done(conversation_id(chat), .None, message_id(chat, before), true, .None, mut out)
+            .OlderTopicPage { chat, topic, before } => older_done(conversation_id(chat), .Some(topic), before, true, .None, mut out)
+            .SendText { chat, request } => rejected(mut out, conversation_id(chat), request)
+            .SendMedia(job) => if !job.accepted { rejected(mut out, conversation_id(job.chat), job.request) }
+            .Resend { chat, message, request } => resend_refused(conversation_id(chat), message, request, "", mut out)
+            .Press { chat, message } => press_empty(conversation_id(chat), message_id(chat, message), mut out)
+            .Members { chat, found: _, bots: _ } => out.tell(.Members { conversation: conversation_id(chat), members: [] })
+            .Search { request, query: _ } => found_nothing(request, mut out)
+            _ => {}
+        }
+    }
+    let files = a.downloads.keys()
+    files.sort()
+    for file in files {
+        if a.downloads.remove(file) is .Some(row) { download_failed(file, row.media, mut out) }
+    }
+    for row in std.mem.replace(mut a.taken, []) { out.tell(.PhotoFailed(row.0)) }
+}

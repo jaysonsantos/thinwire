@@ -1,0 +1,235 @@
+/// The small parts that every screen uses: wrapped texts, buttons, boxes to tick, and the frames of
+/// menus and dialogs.
+namespace desk
+
+/// A part of the window that scrolls. `true` is the right pane.
+@derive(Copy, Eq, Show)
+pub enum Area {
+    List(bool)
+    Thread(bool)
+    Topics(bool)
+    Typed(Field)
+    Rail
+    Menu
+    Dialog
+    Find
+    Center
+}
+
+struct Scroll { area: Area, at: f32 = 0.0, most: f32 = 0.0 }
+
+fn Ui.scroll_of(mut u: Ui, area: Area) -> u64 {
+    for i in 0..u.scrolls.len() { if u.scrolls[i].area == area { return i } }
+    u.scrolls.push(Scroll { area })
+    u.scrolls.len() - 1
+}
+
+/// Takes the wheel in `at`, whose content is `whole` high. Gives how far it is scrolled.
+fn Ui.scroll(mut u: Ui, mut p: Painter, area: Area, at: ui.Rect, whole: f32) -> f32 {
+    let i = u.scroll_of(area)
+    u.scrolls[i].most = std.f32.max(whole - at.h, 0.0)
+    u.scrolls[i].at = std.f32.clamp(u.scrolls[i].at, 0.0, u.scrolls[i].most)
+    if !p.quiet { p.scene.areas.push(ScrollZone { at: meet(at, p.clip), area }) }
+    u.scrolls[i].at
+}
+
+/// The thin bar at the right edge, while the pointer is over the list.
+fn Ui.bar(mut u: Ui, mut p: Painter, area: Area, at: ui.Rect) {
+    let i = u.scroll_of(area)
+    let (from, most) = (u.scrolls[i].at, u.scrolls[i].most)
+    let over = if u.pointer is .Some(o) { inside(at, o.0, o.1) } else { false }
+    if most <= 0.0 || !over { return }
+    let h = std.f32.max(at.h * at.h / (at.h + most), 24.0)
+    p.lift()
+    p.fill(ui.Rect.new(at.x + at.w - 6.0, at.y + (at.h - h) * from / most, 4.0, h), p.pal.text3.with_alpha(0.5), 2.0)
+}
+
+/// A text in lines. Gives its height.
+fn wrapped(mut p: Painter, x: f32, y: f32, w: f32, text: view str, size: f32, face: u8, ink: ui.Color) -> f32 needs { ui.WindowHost } {
+    if text.is_empty() { return 0.0 }
+    let i = p.ink.lines(text, size, face, w)
+    let h = p.ink.paras[i].h()
+    if !p.quiet { p.para(x, y, i, text, ink, ink) }
+    h
+}
+
+/// `wrapped` with every line in the middle.
+fn centered(mut p: Painter, x: f32, y: f32, w: f32, text: view str, size: f32, face: u8, ink: ui.Color) -> f32 needs { ui.WindowHost } {
+    let i = p.ink.lines(text, size, face, w)
+    let h = p.ink.paras[i].h()
+    if p.quiet { return h }
+    let room = p.ink.paras[i].w
+    p.para(x + (w - room) / 2.0, y, i, text, ink, ink)
+    h
+}
+
+const BUTTON_H: f32 = 32.0
+
+/// A button as wide as its text, 32 high. Gives its width.
+fn text_button(mut p: Painter, x: f32, y: f32, name: view str, move act: Act, enabled: bool) -> f32 needs { ui.WindowHost } {
+    let w = p.label_w(name, BUTTON, REGULAR) + 28.0
+    wide_button(mut p, ui.Rect.new(x, y, w, BUTTON_H), name, move act, enabled, false)
+    w
+}
+
+/// A button that fills `at`. `strong` gives it the accent color.
+fn wide_button(mut p: Painter, at: ui.Rect, name: view str, move act: Act, enabled: bool, strong: bool) needs { ui.WindowHost } {
+    let hot = enabled && p.hot(act)
+    let base = if strong && enabled { p.pal.accent } else if strong { mix(p.pal.surface, p.pal.text, 0.06) } else { p.pal.surface }
+    p.frame(at, if hot { mix(base, p.pal.text, 0.10) } else { base }, R_CONTROL, if strong { 0.0 } else { 1.0 }, p.pal.border)
+    let ink = if !enabled { p.pal.text3 } else if strong { p.pal.on_accent } else { p.pal.text }
+    let w = std.f32.min(p.label_w(name, BUTTON, REGULAR), at.w - 12.0)
+    let _ = p.label(at.x + (at.w - w) / 2.0, at.y + (at.h - line_h(BUTTON)) / 2.0, w + 2.0, name, BUTTON, REGULAR, ink)
+    p.zone_with(at, move act, .Nothing, name, .Button, enabled)
+}
+
+/// A text that acts as a button. Gives its width.
+fn link_button(mut p: Painter, x: f32, y: f32, name: view str, ink: ui.Color, move act: Act) -> f32 needs { ui.WindowHost } {
+    let w = p.label(x, y, 1_000.0, name, BUTTON, REGULAR, if p.hot(act) { p.pal.text } else { ink })
+    p.zone(ui.Rect.new(x - 4.0, y - 4.0, w + 8.0, line_h(BUTTON) + 8.0), move act, name, .Button)
+    w
+}
+
+/// A short message in a tinted box. Gives its height.
+fn note_box(mut p: Painter, x: f32, y: f32, w: f32, text: view str, tint: ui.Color) -> f32 needs { ui.WindowHost } {
+    let i = p.ink.lines(text, BODY, REGULAR, w - 2.0 * M)
+    let h = p.ink.paras[i].h() + 2.0 * S
+    p.fill(ui.Rect.new(x, y, w, h), mix(p.pal.bg, tint, 0.12), R_ROW)
+    wrapped(mut p, x + M, y + S, w - 2.0 * M, text, BODY, REGULAR, p.pal.text)
+    h
+}
+
+/// A box to tick with its text. Gives its height.
+fn checkbox(mut p: Painter, x: f32, y: f32, w: f32, name: view str, on: bool, enabled: bool, move act: Act, tip: view str) -> f32 needs { ui.WindowHost } {
+    let at = ui.Rect.new(x, y, w, 24.0)
+    let box = ui.Rect.new(x, y + 4.0, 16.0, 16.0)
+    let hot = enabled && p.hot(act)
+    p.frame(box, if on { p.pal.accent.with_alpha(if enabled { 1.0 } else { 0.4 }) } else if hot { p.pal.hover } else { p.pal.input }, 4.0, 1.0, if on { p.pal.accent } else { p.pal.border_strong })
+    if on { p.icon(box, .Check, 14.0, p.pal.on_accent) }
+    let _ = p.label(x + 24.0, y + 3.0, w - 24.0, name, BODY, REGULAR, if enabled { p.pal.text } else { p.pal.text3 })
+    p.tip(at, tip)
+    p.zone_with(at, move act, .Nothing, name, .Toggle(on), enabled)
+    24.0
+}
+
+/// One of some choices, with a round mark. Gives its height.
+fn radio(mut p: Painter, x: f32, y: f32, w: f32, name: view str, on: bool, move act: Act) -> f32 needs { ui.WindowHost } {
+    let at = ui.Rect.new(x, y, w, 24.0)
+    p.frame(ui.Rect.new(x, y + 4.0, 16.0, 16.0), if p.hot(act) { p.pal.hover } else { p.pal.input }, 8.0, 1.0, if on { p.pal.accent } else { p.pal.border_strong })
+    if on { p.fill(ui.Rect.new(x + 4.0, y + 8.0, 8.0, 8.0), p.pal.accent, 4.0) }
+    let _ = p.label(x + 24.0, y + 3.0, w - 24.0, name, BODY, REGULAR, p.pal.text)
+    p.zone(at, move act, name, .Toggle(on))
+    24.0
+}
+
+/// One of some choices in a row. Gives its width.
+fn choice(mut p: Painter, x: f32, y: f32, name: view str, on: bool, move act: Act) -> f32 needs { ui.WindowHost } {
+    let w = p.label_w(name, BUTTON, REGULAR) + 2.0 * S
+    let at = ui.Rect.new(x, y, w, 29.0)
+    if on || p.hot(act) { p.fill(at, if on { p.pal.selected } else { p.pal.hover }, R_CONTROL) }
+    let _ = p.label(x + S, y + 6.0, w, name, BUTTON, REGULAR, p.pal.text)
+    p.zone(at, move act, name, .Toggle(on))
+    w
+}
+
+/// A line of a menu. Gives its height.
+fn menu_item(mut p: Painter, x: f32, y: f32, w: f32, name: view str, spoken: view str, move act: Act, enabled: bool) -> f32 needs { ui.WindowHost } {
+    let at = ui.Rect.new(x, y, w, BUTTON_H)
+    if enabled && p.hot(act) { p.fill(at, p.pal.hover, R_CONTROL) }
+    let _ = p.label(x + S, y + 7.0, w - 2.0 * S, name, BUTTON, REGULAR, if enabled { p.pal.text } else { p.pal.text3 })
+    p.zone_with(at, move act, .Nothing, spoken, .Button, enabled)
+    BUTTON_H + 4.0
+}
+
+/// The line between two parts of a menu. Gives its height.
+fn separator(mut p: Painter, x: f32, y: f32, w: f32) -> f32 {
+    p.fill(ui.Rect.new(x, y + 3.0, w, 1.0), p.pal.border, 0.0)
+    11.0
+}
+
+fn menu_caption(mut p: Painter, x: f32, y: f32, w: f32, text: view str) -> f32 needs { ui.WindowHost } {
+    let _ = p.label(x, y + 4.0, w, text, CAPTION, SEMIBOLD, p.pal.text3)
+    23.0
+}
+
+const MENU_PAD: f32 = 8.0
+
+/// A menu whose corner is at `x`, `y`: its bottom corner with `up`. `body` draws the lines and gives
+/// their height.
+fn popup(mut u: Ui, mut p: Painter, x: f32, y: f32, w: f32, up: bool, body: (mut Ui, mut Painter, f32, f32, f32) -> f32) needs { ui.WindowHost } {
+    let quiet = p.quiet
+    p.quiet = true
+    let inner = body(mut u, mut p, 0.0, 0.0, w)
+    p.quiet = quiet
+    let all = ui.Rect.new(0.0, 0.0, u.w, u.h)
+    let room = u.h - 48.0
+    let h = std.f32.min(inner + 2.0 * MENU_PAD, room)
+    let whole = w + 2.0 * MENU_PAD
+    let left = std.f32.clamp(x, 4.0, std.f32.max(u.w - whole - 4.0, 4.0))
+    let top = std.f32.clamp(if up { y - h } else { y }, 4.0, std.f32.max(u.h - h - 4.0, 4.0))
+    p.pane = 0
+    p.menu = .Close
+    p.group(all)
+    p.zone(all, .Close, "", .Back)
+    let at = ui.Rect.new(left, top, whole, h)
+    shadow(mut p, at, R_ROW)
+    p.frame(at, p.pal.bg, R_ROW, 1.0, p.pal.border)
+    p.zone(at, .Nothing, "", .Back)
+    let view_at = shrink(at, 1.0, MENU_PAD - 4.0)
+    p.group(view_at)
+    let from = u.scroll(mut p, .Menu, view_at, inner + 8.0)
+    let _ = body(mut u, mut p, left + MENU_PAD, top + MENU_PAD - from, w)
+    u.bar(mut p, .Menu, view_at)
+    p.menu = .Nothing
+}
+
+/// A soft dark edge below a part that lies over the window.
+fn shadow(mut p: Painter, at: ui.Rect, radius: f32) {
+    let ink: f32 = if p.pal.dark { 0.025 } else { 0.012 }
+    for i in 0..8 {
+        let grow = i.to_f32() * 2.0
+        p.fill(shrink(ui.Rect.new(at.x, at.y + 4.0, at.w, at.h), -grow, -grow), black(ink), radius + grow)
+    }
+}
+
+/// A box in the middle of the window. The rest of the window is dark and closes it.
+fn dialog(mut u: Ui, mut p: Painter, w: f32, move close: Act, body: (mut Ui, mut Painter, f32, f32, f32) -> f32) needs { ui.WindowHost } {
+    let room = std.f32.min(w, u.w - 2.0 * XL - 16.0)
+    p.quiet = true
+    let inner = body(mut u, mut p, 0.0, 0.0, room)
+    p.quiet = false
+    let all = ui.Rect.new(0.0, 0.0, u.w, u.h)
+    let h = std.f32.min(inner + 2.0 * XL, u.h - 16.0)
+    let whole = room + 2.0 * XL
+    p.pane = 0
+    p.menu = .Nothing
+    p.group(all)
+    p.fill(all, black(100.0 / 255.0), 0.0)
+    p.zone(all, move close, "", .Back)
+    let at = ui.Rect.new(std.f32.round((u.w - whole) / 2.0), std.f32.round((u.h - h) / 2.0), whole, h)
+    shadow(mut p, at, R_ROW)
+    p.frame(at, p.pal.bg, R_ROW, 1.0, p.pal.border)
+    p.zone(at, .Nothing, "", .Back)
+    let view_at = shrink(at, 1.0, 1.0)
+    p.group(view_at)
+    let from = u.scroll(mut p, .Dialog, view_at, inner + 2.0 * XL - 2.0)
+    let _ = body(mut u, mut p, at.x + XL, at.y + XL - from, room)
+}
+
+/// A list in a box, `high` at most. `body` draws its rows from `y`. Gives the height of the list.
+fn list_in(mut u: Ui, mut p: Painter, area: Area, x: f32, y: f32, w: f32, high: f32, body: (mut Ui, mut Painter, f32, f32, f32) -> f32) -> f32 needs { ui.WindowHost } {
+    let quiet = p.quiet
+    p.quiet = true
+    let whole = body(mut u, mut p, x, 0.0, w)
+    p.quiet = quiet
+    let h = std.f32.min(whole, high)
+    if quiet { return h }
+    let outer = p.clip
+    let at = ui.Rect.new(x, y, w, h)
+    p.group(meet(at, outer))
+    let from = u.scroll(mut p, area, at, whole)
+    let _ = body(mut u, mut p, x, y - from, w)
+    u.bar(mut p, area, at)
+    p.group(outer)
+    h
+}

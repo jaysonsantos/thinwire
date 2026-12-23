@@ -1,0 +1,194 @@
+/// What the user did.
+namespace core
+
+/// Runs one action of the user. `now` is in Unix milliseconds.
+pub fn Core.dispatch(mut c: Core, move intent: Intent, now: i64) {
+    let auto = c.auto_media()
+    let failed = c.status_failed
+    c.status_failed = false
+    let status = c.status.clone()
+    c.run(move intent, now)
+    if c.status == status { c.status_failed = failed }
+    c.sync_auto_media(auto)
+    c.settle(now)
+}
+
+fn Core.run(mut c: Core, move intent: Intent, now: i64) {
+    match move intent {
+        .SelectAccount(account) => {
+            c.select_account(account)
+            c.prefs.inbox_all = c.pane.all
+        }
+        .SelectAll => {
+            c.select_all()
+            c.prefs.inbox_all = c.pane.all
+        }
+        .SelectRetained(slot) => {
+            c.select_retained(slot)
+            c.prefs.inbox_all = c.pane.all
+        }
+        .AddAccount(kind) => c.add_account(kind)
+        .LinkAccount(account) => c.link_account(account)
+        .RemoveAccount(account) => c.remove_account(account)
+        .UnlinkAccount(account) => c.unlink_account(account, now)
+        .MoveAccount { account, up } => c.move_account(account, up)
+        .SelectChat { row } => c.select_row(row)
+        .JumpToChat { account, chat } => c.jump_to_chat(account, chat)
+        .SelectTopic { chat, topic } => { let _ = c.select_topic(chat, topic) }
+        .CloseTopic => c.close_topic()
+        .MoveInbox { down } => c.move_inbox(down)
+        .FocusInbox { row } => c.pane.focused = .Some(row)
+        .SetSearch(text) => {
+            c.pane.search = text
+            c.sync_focused()
+        }
+        .SetFind(text) => {
+            c.pane.find = text
+            c.pane.find_at = 0
+        }
+        .SetFindOpen(open) => {
+            c.pane.find_open = open
+            if !open {
+                c.pane.find = ""
+                c.pane.find_at = 0
+            }
+        }
+        .SetFindAt(at) => c.pane.find_at = at
+        .Refresh => c.refresh()
+        .DismissError => c.error = .None
+        .Enter => c.enter_key()
+        .Escape => c.escape_key()
+
+        .SetDraft(text) => c.set_draft(text, now)
+        .SendDraft => {
+            c.see_newest()
+            c.send_compose(now)
+        }
+        .AddFiles { files, refused } => c.add_files(files, refused)
+        .RemoveFile { at } => c.remove_file(at)
+        .Retry { message } => c.retry_send(message, now)
+        .LoadOlder => c.load_older(now)
+
+        .ReplyTo { message } => c.begin_reply(message)
+        .CancelReply => c.pane.reply = .None
+        .JumpToMessage { message } => c.jump_to(message, now)
+        .OpenFound { account, chat, topic, message } => c.open_found(account, chat, topic, message, now)
+        .Delete { message, for_everyone } => c.delete(message, for_everyone)
+        .React { message, emoji, add } => c.react(message, emoji, add)
+        .Edit { message } => c.begin_edit(message)
+        .CancelEdit => c.cancel_edit()
+        .Select { message } => c.toggle_selected(message)
+        .ClearSelection => c.pane.selected = []
+        .OpenForward { message } => c.open_forward(message)
+        .SetForwardQuery(text) => edit(mut c.forward) { f => f.query = text.clone() }
+        .ForwardTo { chat } => c.forward_to(chat)
+        .ForwardToTopic(topic) => c.forward_to_topic(.Topic(topic))
+        .ForwardToNew { name } => c.forward_to_topic(.New(name))
+        .ForwardBack => edit(mut c.forward) { f => f.topic_chat = .None }
+        .CancelForward => c.forward = .None
+
+        .PressButton { message, data } => c.press_button(message, data)
+        .SendKeyboardText { text } => c.send_keyboard(text, now)
+        .CloseButtonNotice => c.button_notice = .None
+        .SetMute { account, id, muted } => {
+            let _ = c.mutes.set(account, id, muted)
+            if muted { c.notices.dismiss_muted(account, id) }
+        }
+        .MarkRead { account, chat } => c.mark_read(account, chat)
+        .LoadPhoto { account, message, file } => c.load_photo(account, message, file)
+        .LoadAvatar { account, chat } => c.load_avatar(account, chat)
+        .LoadSenderAvatar { account, chat, sender } => c.load_sender_avatar(account, chat, sender)
+        .PlayAudio { account, message } => c.play_audio(account, message)
+        .PlayVideo { account, message } => c.play_video(account, message)
+        .DownloadFile { account, message } => c.download_file(account, message)
+
+        .OpenSplit(account) => c.open_split(account)
+        .CloseSplit => {
+            c.other = .None
+            c.right = false
+        }
+        .FocusOther => c.focus_other()
+        .WindowFocus(on) => {
+            c.window_focused = on
+            if on { c.clear_viewed_unread() }
+        }
+        .SeenNewest => c.see_newest()
+        .OpenNotification { account, chat, topic } => {
+            c.open_notified(account, chat, topic)
+            c.notices.dismiss(NoteKey { account, chat, topic })
+        }
+
+        .SetTheme(theme) => c.prefs.theme = theme
+        .SetNotifications(on) => {
+            c.prefs.notifications = on
+            if !on { c.notices.clear() }
+        }
+        .SetPreview(on) => {
+            c.prefs.notification_preview = on
+            if !on { c.notices.hide_previews() }
+        }
+        .SetRailCollapsed(on) => c.prefs.rail_collapsed = on
+        .SetSendTyping(on) => {
+            c.prefs.send_typing = on
+            if !on { c.stop_typing(now) }
+        }
+        .SetLinkPreviews(on) => c.prefs.link_previews = on
+        .SetUnreadBadge(on) => c.prefs.unread_badge = on
+        .SetControl(on) => c.prefs.local_control = on
+        .SetControlUi(on) => c.prefs.local_control_ui = on
+        .SetControlSend(on) => c.prefs.local_control_send = on
+        .SetPersonColors(on) => c.prefs.person_colors = on
+        .SetMedia(choice) => c.prefs.media_download = choice
+        .SetNetworkCost(cost) => c.cost = cost
+        .UseEmoji(emoji) => c.prefs.use_emoji(emoji)
+
+        .RestartHelper(account) => {
+            let stopped = if c.at(account) is .Some(i) { c.inboxes[i].helper_stopped() } else { false }
+            if stopped {
+                c.error = .None
+                c.ask(account, .RestartHelper)
+            }
+        }
+        .RetryStoreKey(account) => c.retry_store_key(account)
+        .ShowReview(kind) => if kind.has_helper() { c.review = .Some(kind) }
+        .CloseReview => c.review = .None
+        .Shutdown => c.shutdown()
+
+        .AddTelegram => c.begin_telegram(tw.first(.Telegram))
+        .OpenApiKeys => c.open_api_keys()
+        .SubmitApiKeys { id, hash } => c.submit_keys(id, hash)
+        .SubmitPhone(text) => c.submit_phone(text)
+        .SubmitCode(text) => c.submit_code(text)
+        .SubmitPassword(text) => c.submit_password(text)
+        .ResendCode => c.resend_code()
+        .ChangeNumber => c.change_number()
+        .CancelLogin => c.cancel_login()
+        .ReconnectLogin => c.reconnect_login()
+
+        .OpenGate(kind) => if kind.has_helper() { c.open_gate(kind) }
+        .AcceptGate(kind) => if kind.has_helper() { c.accept_gate(kind) }
+        .CloseGate(kind) => if kind.has_helper() { c.close_gate(kind) }
+        .BeginLink { kind, phone } => if kind.has_helper() { c.begin_link(kind, phone) }
+        .LinkWithPhone => c.link_with_phone()
+        .Relink => c.relink()
+        .Authorize(account) => c.ask(account, .Authorize)
+        .CancelAuthorize(account) => c.ask(account, .Disconnect)
+    }
+}
+
+fn Core.enter_key(mut c: Core) {
+    match c.center() {
+        .FirstRun => c.begin_telegram(tw.first(.Telegram))
+        .Login => if c.login.step is .NeedCredentials { c.open_api_keys() }
+        .KeychainFailed => c.reconnect_login()
+        _ => ()
+    }
+}
+
+fn Core.escape_key(mut c: Core) {
+    match c.center() {
+        .Login => c.cancel_login()
+        .Thread => c.close_topic()
+        _ => ()
+    }
+}

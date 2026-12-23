@@ -1,0 +1,126 @@
+namespace control
+
+fn run(args: Vec<str>) -> Option<Invocation> {
+    if parse_args(args) is .Run { invocation } { .Some(invocation.clone()) } else { .None }
+}
+
+fn wrong(args: Vec<str>) -> str { if parse_args(args) is .Wrong { text } { text.clone() } else { "" } }
+
+fn asks(args: Vec<str>, c: Command) -> bool { run(args) == .Some(Invocation { action: .Ask { command: c.clone(), file: "" } }) }
+
+test "no argument and an option start the app" {
+    assert parse_args([]) is .App && parse_args(["--apply-update", "/a", "/b"]) is .App && parse_args(["-psn_0_1"]) is .App
+}
+
+test "each command parses its arguments" {
+    assert run(["status", "--json"]) == .Some(Invocation { action: .Ask { command: .Status, file: "" }, json: true })
+    assert asks(["chats", "--account", "telegram#1", "--limit", "5"], .Chats { account: .Some("telegram#1"), limit: .Some(5) })
+    assert run(["messages", "--chat", "42", "--account", "signal", "--instance", "/x/instance.lock"]) == .Some(Invocation { action: .Ask { command: .Messages { account: "signal", chat: "42" }, file: "" }, instance: "/x/instance.lock" })
+    assert run(["screenshot", "out.png"]) == .Some(Invocation { action: .Ask { command: .Screenshot, file: "out.png" } })
+    assert run(["screenshot"]) == .Some(Invocation { action: .Ask { command: .Screenshot, file: "thinwire.png" } })
+    assert run(["mcp"]) == .Some(Invocation { action: .Mcp })
+    for name in ["help", "--help", "-h"] { assert run([name.clone()]) == .Some(Invocation { action: .Help }) }
+}
+
+test "ui commands parse their target and options" {
+    assert asks(["ui", "click", "Send", "--button", "double", "--index", "2"], .UiClick { target: Target { name: .Some("Send"), index: .Some(2) }, button: .Some("double") })
+    assert asks(["ui", "click", "--id", "18446744073709551615"], .UiTree) == false
+    assert asks(["ui", "click", "--id", "7"], .UiClick { target: Target { id: .Some(7) } })
+    assert run(["ui", "type", "hello", "--into", "Message", "--json"]) == .Some(Invocation { action: .Ask { command: .UiType { text: "hello", target: Target { name: .Some("Message") } }, file: "" }, json: true })
+    assert asks(["ui", "key", "Enter", "--ctrl"], .UiKey { key: "Enter", modifiers: ["ctrl"] })
+    assert asks(["ui", "scroll", "--dy", "-200"], .UiScroll { target: Target {}, dy: -200 })
+    assert asks(["ui", "tree"], .UiTree)
+}
+
+test "a wrong argument is an error with the usage" {
+    let cases: Vec<(Vec<str>, str)> = [
+        (["messages", "--account", "telegram"], "messages needs --account and --chat.")
+        (["chats", "--limit", "many"], "--limit needs a number.")
+        (["chats", "--limit", "-1"], "--limit needs a number.")
+        (["chats", "--limit"], "--limit needs a value.")
+        (["status", "--chat", "1"], "Unknown argument: --chat")
+        (["status", "send"], "Unknown argument: send")
+        (["screenshot", "a.png", "b.png"], "Unknown argument: b.png")
+        (["send", "--account", "telegram", "--chat", "-42"], "send needs --account, --chat, and the text.")
+        (["send", "hi", "--account", "telegram"], "send needs --account, --chat, and the text.")
+        (["send", "two", "words", "--account", "telegram", "--chat", "-42"], "Unknown argument: words")
+        (["ui"], "ui needs a command: tree, click, type, key, or scroll.")
+        (["ui", "drag"], "Unknown ui command: drag")
+        (["ui", "click"], "ui click needs a name or --id.")
+        (["ui", "click", "--id", "-1"], "--id is 0 or more.")
+        (["ui", "click", "x", "--index", "4294967296"], "--index is 0 or more.")
+        (["ui", "type"], "ui type needs the text.")
+        (["ui", "key"], "ui key needs a key name.")
+        (["ui", "tree", "extra"], "Unknown argument: extra")
+        (["ui", "key", "Enter", "--into", "x"], "Unknown argument: --into")
+        (["ui", "scroll", "--dy", "9999999999"], "--dy is too large.")
+        (["type", "x"], "Unknown command: type")
+    ]
+    for x in cases { assert wrong(x.0) == "${x.1}\n\n${USAGE}" }
+    assert USAGE.contains("They cannot send a message.") && USAGE.starts_with("thinwire                      Start the app.\nthinwire status ")
+}
+
+test "send takes the account, the chat, and the text" {
+    let sends = Command.Send { account: "telegram", chat: "-42", text: "see you" }
+    assert asks(["send", "see you", "--account", "telegram", "--chat", "-42"], sends)
+    // A text that looks like an option goes after "--".
+    assert asks(["send", "--account", "telegram", "--chat", "-42", "--", "--json"], .Send { account: "telegram", chat: "-42", text: "--json" })
+}
+
+fn chat() -> ChatInfo { ChatInfo { account: "telegram", id: "42", title: "Book\tclub", preview: "line one\nline two", unread: 3, muted: false, group: true, last_at: 0 } }
+
+fn message(outbound: bool) -> MessageInfo { MessageInfo { id: "1", sender: "Ada\nPark", text: "hello", outbound, sent_at: 86400, edited: false, media: if outbound { .Some("photo") } else { .None } } }
+
+fn text(reply: Reply) -> str { show(.Ok(reply.clone()), false, "", [3600, -3600]).out }
+
+test "a reply is one row for each chat and message" {
+    assert text(.Chats { chats: [chat()] }) == "telegram\t42\t3\tBook club\tline one line two" && text(.Chats { chats: [] }) == "No chats."
+    let messages = Reply.Messages { loaded: true, messages: [message(true), message(false)] }
+    assert times(.Ok(messages.clone())) == [86400, 86400]
+    assert text(messages) == "1970-01-02 01:00\tYou\thello [photo]\n1970-01-01 23:00\tAda Park\thello"
+    assert text(.Messages { loaded: false, messages: [] }) == "This chat is not loaded. Open it in the thinwire window first."
+    assert text(.Status { version: 1, accounts: [AccountInfo { account: "telegram", name: "Telegram", state: "linked", unread: 2 }], unread: 2 }) == "Unread chats: 2\ntelegram\tTelegram\tlinked\tunread chats 2"
+    assert text(.Done) == "Done."
+    let field = WidgetInfo { id: 7, role: "TextInput", name: "Message", value: .Some("a\nb"), x: 0.5, y: 1.5, width: 10.0, height: 20.4, focused: true, disabled: true, actions: ["focus", "set_value"] }
+    assert text(.UiTree { widgets: [field] }) == "7\tTextInput\tMessage = a b\t0,2 10x20 focused disabled\tfocus,set_value"
+}
+
+test "errors and exit codes" {
+    let off = Refusal.Off.reply()
+    assert show(.Ok(off.clone()), false, "", []) == Shown { err: "Local control is off. Turn it on in thinwire: Settings > Local control.", code: 1 }
+    assert show(.Ok(off.clone()), true, "", []) == Shown { out: reply_line(off), code: 1 }
+    assert show(.Err(.NotRunning), true, "", []) == Shown { err: "thinwire does not run. Start the app first.", code: 1 }
+    assert show(.Ok(.Done), true, "", []) == Shown { out: "{\"reply\":\"done\"}" }
+}
+
+test "a picture goes to the file" {
+    let shot = Reply.Screenshot { width: 1, height: 1, pixels_per_point: 1.0, png_base64: "cG5nIGJ5dGVz" }
+    assert show(.Ok(shot.clone()), false, "shot.png", []) == Shown { out: "shot.png (1 x 1)", path: "shot.png", bytes: b"png bytes" }
+    assert show(.Ok(shot), true, "shot.png", []).path == ""
+    assert show(.Ok(.Screenshot { width: 1, height: 1, pixels_per_point: 1.0, png_base64: "%" }), false, "shot.png", []) == Shown { err: "The picture in the reply is not valid.", code: 1 }
+    assert not_written("a.png", "No space left").err == "a.png was not written: No space left"
+}
+
+/// Any words give an answer, and a wrong one has the usage.
+test "any arguments" (seed: u64, mut t: std.Tape) {
+    let words = ["status", "chats", "messages", "send", "ui", "click", "type", "key", "scroll", "tree", "--json", "--account", "--chat", "--limit", "--id", "--index", "--dy", "5", "-9", "--", "x", ""]
+    let args = [if t.pick(8) == 0 { t.utf8(6) } else { words[t.pick(words.len())].clone() } for _ in 0..t.pick(9)]
+    match parse_args(args) {
+        .Wrong { text } => {
+            assert text.ends_with(USAGE)
+        }
+        .App => {
+            assert args.is_empty() || args[0].starts_with("-")
+        }
+        .Run { invocation } => {
+            assert !args[0].is_empty() && (invocation.action is .Ask { .. } | .Help | .Mcp)
+        }
+    }
+}
+
+/// Each reply prints, also one with a strange time or place.
+test "any reply prints" (seed: u64, mut t: std.Tape) {
+    let reply = draw_reply(mut t)
+    let shown = show(.Ok(reply.clone()), t.bool(), "f.png", [t.draw<i64>()])
+    assert shown.code == (if reply is .Error { .. } { 1 } else { 0 }) || shown.err == "The picture in the reply is not valid."
+}

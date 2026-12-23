@@ -1,0 +1,27 @@
+namespace telegram
+
+test "a field reads as empty when it is missing or odd" {
+    let doc = std.json.Doc.parse("{\"a\":null,\"b\":\"-12\",\"c\":7,\"d\":[null,{\"@type\":\"x\"}],\"e\":true,\"f\":\"1x\"}")?
+    let root = doc.root()
+    assert text_of(root, "a") == "" && number_of(root, "a") == 0
+    assert number_of(root, "b") == -12 && number_of(root, "c") == 7
+    assert number_of(root, "f") == 0 && number_of(root, "zz") == 0
+    let kinds: Vec<str> = []
+    each(root, "d") { row => kinds.push(kind_of(row)) }
+    assert kinds == ["x"]
+    assert flag_of(root, "e") && !flag_of(root, "c")
+    let count: u64 = 0
+    each(root, "c") { _ => count += 1 }
+    assert count == 0
+}
+
+test "a request is one JSON object" {
+    let w = request("getChat")
+    w.field_i64("chat_id", -5)
+    begin(mut w, "a", "b")
+    w.field_str("text", "q\"\n")
+    w.end_object()
+    numbers(mut w, "ids", [1, 2])
+    w.end_object()
+    assert w.finish() == "{\"@type\":\"getChat\",\"chat_id\":-5,\"a\":{\"@type\":\"b\",\"text\":\"q\\\"\\n\"},\"ids\":[1,2]}"
+}

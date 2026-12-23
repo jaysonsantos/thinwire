@@ -1,0 +1,94 @@
+namespace tw
+
+test "an account key reads back" {
+    for kind in KINDS {
+        for slot in 0..9 {
+            let account = Account.at(kind, slot) ?? tw.first(kind)
+            assert Account.parse(account.key()) == .Some(account)
+        }
+    }
+    assert Account.at(.Telegram, 9) is .None
+    assert Account.parse("telegram#0") is .None
+    assert Account.parse("telegram#9") is .None
+    assert Account.parse("telegram#10") is .None
+    assert Account.parse("mail") is .None
+    assert Account { kind: .Telegram, slot: 1 }.label() == "Telegram 2"
+    assert Account { kind: .WhatsApp, slot: 2 }.folder("whatsapp") == "whatsapp-2"
+}
+
+test "a reaction names its people" {
+    let r = Reaction { emoji: "👍", count: 4, mine: true, names: ["Ada"] }
+    assert r.people() == .Some("You, Ada and 2 more")
+    assert Reaction { emoji: "👍", count: 2 }.people() is .None
+}
+
+test "one own reaction for each message" {
+    let rs: Vec<Reaction> = [Reaction { emoji: "👍", count: 2, mine: true }]
+    tw.toggle_reaction(mut rs, "❤", true, true)
+    assert rs.len() == 2 && rs[0].count == 1 && !rs[0].mine && rs[1].mine
+    tw.toggle_reaction(mut rs, "❤", false, true)
+    assert rs.len() == 1
+}
+
+/// Counts stay positive, and with `one` at most one reaction is own.
+test "reactions keep their rules" (seed: u64, mut t: std.Tape) {
+    let emoji: [str; 3] = ["👍", "❤", "😂"]
+    let rs: Vec<Reaction> = [Reaction { emoji: "👍", count: 1 }]
+    for _ in 0..t.pick(21) {
+        let e = emoji[t.pick(3)]
+        tw.toggle_reaction(mut rs, e, t.bool(), true)
+        assert rs.all({ r => r.count > 0 })
+        assert rs.count({ r => r.mine }) <= 1
+    }
+}
+
+test "web addresses in a text" {
+    let links = tw.web_links("See https://example.com/a_(b), www.rust-lang.org. or http:// and x.www.no")
+    assert links.len() == 2
+    assert links[0].target == .Web("https://example.com/a_(b)")
+    assert links[1].target == .Web("https://www.rust-lang.org")
+}
+
+test "an address that a click must not open" {
+    assert tw.openable_url("https://user@evil.example/") is .None
+    assert tw.openable_url("file:///etc/passwd") is .None
+    assert tw.openable_url("javascript:alert(1)") is .None
+    assert tw.openable_url("https://") is .None
+    assert tw.openable_url("https://a.example/x y") is .None
+    assert tw.url_host("https://www.example.com/a?b") == "example.com"
+}
+
+/// Any text gives links that lie on it, in order, with no overlap.
+test "links lie on the text" (seed: u64, mut t: std.Tape) {
+    let parts: [str; 9] = ["https://", "www.", "a.example", "/", ")", " ", "é", "👍", "@Ada"]
+    let body = ""
+    for _ in 0..t.pick(15) { body.push(parts[t.pick(9)]) }
+    let links = tw.with_web_links(body, tw.mention_links(body, [(0, 4, .None)]))
+    let cursor: u64 = 0
+    for l in links {
+        assert l.start >= cursor && l.start < l.end && l.end <= body.len()
+        assert body.is_char_boundary(l.start) && body.is_char_boundary(l.end)
+        cursor = l.end
+    }
+}
+
+test "a mention must start with an at sign and not overlap" {
+    let links = tw.mention_links("@Ada hi @Bo", [(0, 4, .None), (2, 6, .None), (8, 11, .Some("bo")), (8, 99, .None)])
+    assert links.len() == 2
+    assert links[1].target == .Mention(.Some("bo"))
+}
+
+test "a snippet keeps the match near its start" {
+    let text = "The river path is closed from the bridge to the mill until the end of March, so we meet at the station"
+    let line = tw.snippet(text, "MARCH")
+    assert line.starts_with("…")
+    assert line.contains("March")
+    assert tw.snippet("short  text", "text") == "short text"
+}
+
+test "a read point marks only sent messages" {
+    assert Delivery.Sent.with_read(5, 7) is .Read
+    assert Delivery.Sent.with_read(8, 7) is .Sent
+    assert Delivery.Pending.with_read(5, 7) is .Pending
+    assert Delivery.Sent.with_read(5, 0) is .Sent
+}

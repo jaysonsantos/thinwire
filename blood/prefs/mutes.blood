@@ -1,0 +1,128 @@
+/// The chats muted in thinwire (the file `muted_chats`), one `<account> <chat id>` on each line.
+/// A chat id can hold a phone number: the host writes the file with mode 0600 in the data folder,
+/// and no log line has an id.
+namespace prefs
+
+const MUTES_HEADER: str = "# Chats muted in thinwire. One '<protocol> <conversation_id>' per line."
+
+/// The mute of one chat.
+@derive(Copy, Eq, Show)
+pub enum Mute {
+    None
+    /// Muted in thinwire.
+    Here
+    /// Muted at the protocol. Only the protocol can end it.
+    Protocol
+}
+
+/// A mute at the protocol wins over one in thinwire.
+pub fn Mute.of(at_protocol: bool, here: bool) -> Mute {
+    if at_protocol { .Protocol } else if here { .Here } else { .None }
+}
+
+/// The chat does not notify and is in no count.
+pub fn Mute.is_muted(m: Mute) -> bool { !(m is .None) }
+
+struct Muted {
+    account: tw.Account
+    id: str
+}
+
+/// The muted chats, in the order of the file.
+pub struct Mutes {
+    priv rows: Vec<Muted> = []
+}
+
+/// No mute.
+pub fn Mutes.new() -> Mutes { Mutes {} }
+
+/// The count of muted chats.
+pub fn Mutes.len(m: Mutes) -> u64 { m.rows.len() }
+
+fn account_rank(a: tw.Account) -> u64 {
+    let rank: u64 = 0
+    for kind in tw.KINDS {
+        if kind == a.kind { break }
+        rank += 1
+    }
+    rank * 16 + a.slot.to_u64()
+}
+
+fn compare(row: Muted, account: tw.Account, id: str) -> Ordering {
+    let a = account_rank(row.account)
+    let b = account_rank(account)
+    if a == b { std.text.cmp(row.id, id) } else { a.cmp(b) }
+}
+
+/// The place of a chat, and whether it is there.
+fn place(m: Mutes, account: tw.Account, id: str) -> (u64, bool) {
+    let low: u64 = 0
+    let high = m.rows.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        match compare(m.rows[mid], account, id) {
+            .Less => {
+                low = mid + 1
+            }
+            .Equal => return (mid, true)
+            .Greater => {
+                high = mid
+            }
+        }
+    }
+    (low, false)
+}
+
+/// The chat is muted in thinwire.
+pub fn Mutes.contains(m: Mutes, account: tw.Account, id: str) -> bool { place(m, account, id).1 }
+
+/// Mutes or unmutes a chat. `true` when that changed something.
+pub fn Mutes.set(mut m: Mutes, account: tw.Account, id: str, muted: bool) -> bool {
+    let (at, there) = place(m, account, id)
+    if there == muted { return false }
+    if muted {
+        let _ = try m.rows.insert(at, Muted { account, id: id.clone() })
+    } else {
+        let _ = try m.rows.remove(at)
+    }
+    true
+}
+
+/// Drops every mute of an account. `true` when it had one.
+pub fn Mutes.forget(mut m: Mutes, account: tw.Account) -> bool {
+    let before = m.rows.len()
+    m.rows.retain { row => row.account != account }
+    m.rows.len() != before
+}
+
+/// Reads the file. A line that is not UTF-8 or not `<account> <id>` is left out.
+pub fn read_mutes(bytes: [u8]) -> Mutes {
+    let m = Mutes.new()
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = start
+        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+        let stop = if end > start && bytes[end - 1] == '\r' { end - 1 } else { end }
+        read_mute(mut m, std.text.from_utf8_slice(bytes[start..stop]) ?? "")
+        start = end + 1
+    }
+    m
+}
+
+fn read_mute(mut m: Mutes, line: str) {
+    if line.starts_with("#") { return }
+    let space = line.find(" ") catch { std.NotFound {} => return }
+    if space + 1 >= line.len() { return }
+    let id = line[space + 1..].clone()
+    if tw.Account.parse(line[0..space]) is .Some(account) { let _ = m.set(account, id, true) }
+}
+
+/// The text of the file. An id with a line end cannot be one line: it stays muted in this run only.
+pub fn write_mutes(m: Mutes) -> str {
+    let out = MUTES_HEADER.clone()
+    out.push("\n")
+    for row in m.rows {
+        if !row.id.contains("\n") && !row.id.contains("\r") { out.push("${row.account.key()} ${row.id}\n") }
+    }
+    out
+}

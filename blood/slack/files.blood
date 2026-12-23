@@ -1,0 +1,196 @@
+/// The audio and video files of the messages. A file downloads only when the user plays it, only
+/// from the file host of Slack, and with the bot token.
+namespace slack
+
+const FILES_HOST: str = "files.slack.com"
+/// The largest audio file that downloads.
+pub const VOICE_MAX: u64 = 16777216
+/// The largest video that downloads.
+pub const VIDEO_MAX: u64 = 104857600
+const DOWNLOAD_MS: u32 = 60000
+/// Files that the adapter remembers.
+const FILES_KEPT: u64 = 4096
+/// A longer answer is not an error of Slack.
+const ERROR_MAX: u64 = 4096
+
+/// Whether the token may go to this address: HTTPS, on the file host of Slack.
+pub fn on_files_host(url: str) -> bool {
+    let rest = url.strip_prefix("https://") catch { std.NotFound {} => return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b <= 32 || b >= 127 || b == '\\' { return false }
+    }
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let host = rest[0..end]
+    if host.len() < FILES_HOST.len() || !std.text.eq_ignore_ascii_case(host[0..FILES_HOST.len()], FILES_HOST) { return false }
+    let port = host[FILES_HOST.len()..]
+    if port.is_empty() { return true }
+    if port.len() < 2 || port.byte(0) != ':' { return false }
+    for i in 1..port.len() { if !is_digit(port.byte(i)) { return false } }
+    true
+}
+
+fn media_type(mime: str) -> str { mime[0..mime.find(";") ?? mime.len()].trim().ascii_lower_str() }
+
+/// Slack records a voice clip as `audio_message.<something>`, also with a video type.
+fn is_recording(name: str) -> bool {
+    let start: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '/' || name.byte(i) == '\\' { start = i + 1 } }
+    let end = name.len()
+    for i in start..name.len() { if name.byte(i) == '.' { end = i } }
+    name[start..end] == "audio_message"
+}
+
+fn Incoming.is_audio(f: Incoming) -> bool {
+    let mime = media_type(f.mime)
+    mime.starts_with("audio/") || (is_recording(f.name) && (mime == "video/mp4" || mime == "video/webm"))
+}
+
+fn Incoming.is_voice(f: Incoming) -> bool {
+    let mime = media_type(f.mime)
+    is_recording(f.name) || mime == "audio/webm" || (mime.starts_with("audio/") && f.filetype.ascii_lower_str() == "webm")
+}
+
+fn Incoming.is_video(f: Incoming) -> bool {
+    (media_type(f.mime).starts_with("video/") || tw.is_gif_mime(f.mime)) && !f.is_audio()
+}
+
+/// A file that the user can play.
+@derive(Eq)
+pub struct Playable {
+    pub file: i64
+    pub url: str
+    pub video: bool = false
+    pub gif: bool = false
+}
+
+/// What the row of a message shows of its files.
+@derive(Eq)
+pub struct Presented {
+    /// The words in place of the text, or empty for a message with a text.
+    pub label: str = ""
+    pub audio: Option<Playable> = .None
+    pub video: Option<Playable> = .None
+}
+
+/// The number of a file. It is the same each time that the message comes, and never 0.
+fn file_number(channel: str, ts: str, kind: str) -> i64 {
+    let h = std.hash.Xxh64.new(0)
+    h.update(std.bytes.of_str("$channel\n$ts\n$kind"))
+    ((h.finish() >> 2) | 1).to_i64()
+}
+
+/// The first audio file and the first video of a message, and the words for a message with no text.
+pub fn present(post: Post) -> Presented {
+    let audio = post.files.find_index({ f => f.is_audio() })
+    let video = post.files.find_index({ f => f.is_video() })
+    let shown = Presented {}
+    if audio is .Some(i) && on_files_host(post.files[i].url) {
+        shown.audio = .Some(Playable { file: file_number(post.channel, post.ts, "audio"), url: post.files[i].url.clone() })
+    }
+    if video is .Some(i) && on_files_host(post.files[i].url) {
+        shown.video = .Some(Playable { file: file_number(post.channel, post.ts, "video"), url: post.files[i].url.clone(), video: true, gif: tw.is_gif_mime(post.files[i].mime) })
+    }
+    if !post.text.trim().is_empty() { return shown }
+    shown.label = if audio is .Some(i) { if post.files[i].is_voice() { "[voice message]" } else { "[audio]" } }
+        else if video is .Some(i) { if tw.is_gif_mime(post.files[i].mime) { "[GIF]" } else { "[video]" } }
+        else if post.files.is_empty() { NO_TEXT }
+        else { "[file]" }
+    shown
+}
+
+/// Whether an answer says that the app has no right to read files.
+fn is_scope_error(body: Vec<u8>) -> bool {
+    if body.len() > ERROR_MAX { return false }
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return false }
+    text(doc.root(), "error") == "missing_scope"
+}
+
+/// A download that runs.
+@derive(Eq)
+struct Download {
+    id: u64
+    file: i64
+    video: bool
+    path: str
+    /// The access ended before the download. Its file goes away.
+    gone: bool = false
+}
+
+fn tell_stop(file: i64, video: bool, stop: tw.VoiceStop, mut out: tw.Out) {
+    out.tell(if video { tw.Event.VideoFailed { file } } else { tw.Event.VoiceFailed { file, stop } })
+}
+
+fn Adapter.remember_file(mut a: Adapter, playable: Playable) {
+    if a.files.find_index({ f => f.file == playable.file }) is .Some(i) {
+        // A new page can have a new address.
+        a.files[i] = playable.clone()
+        return
+    }
+    if a.files.len() >= FILES_KEPT { a.files.drop_front(FILES_KEPT / 4) }
+    a.files.push(playable.clone())
+}
+
+/// The user plays a file.
+fn Adapter.download(mut a: Adapter, file: i64, video: bool, mut out: tw.Out) {
+    if a.downloads.any({ d => d.file == file && !d.gone }) { return }
+    let at = a.files.find_index({ f => f.file == file && f.video == video })
+    // A late file of the ended access would delete the new one.
+    let late = a.downloads.any({ d => d.file == file })
+    if at is .Some(i) && a.phase is .Live && !a.dir.is_empty() && !late {
+        let path = "${a.dir}/$file.${if video { "video" } else { "audio" }}"
+        let id = a.new_id()
+        a.downloads.push(Download { id, file, video, path: path.clone() })
+        out.run(.Http { request: tw.Request {
+            id,
+            url: a.files[i].url.clone(),
+            headers: [tw.Header { name: "User-Agent", value: "thinwire" }, bearer(a.keys.bot)],
+            save_as: path,
+            max_bytes: if video { VIDEO_MAX } else { VOICE_MAX },
+            public_only: true,
+            timeout_ms: DOWNLOAD_MS,
+        } })
+        return
+    }
+    tell_stop(file, video, .Unplayable, mut out)
+}
+
+fn header(headers: Vec<tw.Header>, name: str) -> str {
+    let i = headers.find_index({ h => std.text.eq_ignore_ascii_case(h.name, name) }) ?? return ""
+    headers[i].value.trim().clone()
+}
+
+fn Adapter.end_download(mut a: Adapter, at: u64, stop: Option<tw.VoiceStop>, mut out: tw.Out) {
+    let d = a.downloads.remove(at) catch { std.NotFound {} => return }
+    if d.gone { return out.run(.Delete { paths: [d.path.clone()] }) }
+    if stop is .Some(why) { return tell_stop(d.file, d.video, why, mut out) }
+    out.tell(if d.video { tw.Event.VideoReady { file: d.file, path: d.path.clone() } } else { tw.Event.VoiceReady { file: d.file, path: d.path.clone() } })
+}
+
+/// Takes the end of a download. False when `id` is not a download.
+fn Adapter.downloaded(mut a: Adapter, id: u64, status: u32, headers: Vec<tw.Header>, body: Vec<u8>, mut out: tw.Out) -> bool {
+    let at = a.downloads.find_index({ d => d.id == id }) ?? return false
+    if status == 200 && media_type(header(headers, "Content-Type")) == "application/json" {
+        // Slack can send an error with status 200. It is in the file now.
+        out.run(.TakeFile { path: a.downloads[at].path.clone() })
+        return true
+    }
+    let stop: Option<tw.VoiceStop> = if status == 403 || (status != 200 && is_scope_error(body)) { .Some(.SlackFilesDenied) }
+        else if status == 200 && header(headers, "Content-Length") != "0" { .None }
+        else { .Some(.Unplayable) }
+    a.end_download(at, stop, mut out)
+    true
+}
+
+/// An answer that is an error, read back from the file of a download.
+fn Adapter.error_read(mut a: Adapter, path: str, bytes: Vec<u8>, mut out: tw.Out) {
+    let at = a.downloads.find_index({ d => d.path == path }) ?? return
+    a.end_download(at, .Some(if is_scope_error(bytes) { .SlackFilesDenied } else { .Unplayable }), mut out)
+}

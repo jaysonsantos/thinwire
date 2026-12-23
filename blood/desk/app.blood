@@ -1,0 +1,394 @@
+/// The state of the window: the core, what the window remembers, and the scene of the last frame.
+namespace desk
+
+/// A selected part of the text of a message.
+@derive(Eq)
+struct TextSpan { message: str, from: u64, to: u64, pane: u8 }
+
+/// The bubble that glows after a jump.
+struct Flash { message: str, since: i64 }
+
+const FLASH_MS: i64 = 1_500
+
+/// How strong it glows now, from 1 to 0.
+fn Flash.left(f: Flash, ms: i64) -> f32 { std.f32.clamp(1.0 - (ms - f.since).to_f32() / FLASH_MS.to_f32(), 0.0, 1.0) }
+
+/// An open menu and the place where it opened.
+struct OpenMenu { menu: Menu, x: f32, y: f32, up: bool = false }
+
+/// What the layout reads and the core does not know.
+pub struct Ui {
+    /// The left pane, then the right one.
+    sides: [PaneUi; 2] = [PaneUi {}, PaneUi {}]
+    scrolls: Vec<Scroll> = []
+    /// The height of the accounts in the last frame.
+    rail_h: f32 = 0.0
+    w: f32 = 1100.0
+    h: f32 = 720.0
+    /// Unix seconds, and milliseconds of a clock that only goes forward.
+    now: i64 = 0
+    ms: i64 = 0
+    frame: u64 = 0
+    /// The pointer, or none when it is not in the window.
+    pointer: Option<(f32, f32)> = .None
+    /// The pointer rests here since this time.
+    rests: i64 = 0
+    /// The desktop asks for less motion.
+    still: bool = false
+    /// The desktop has a dark theme, as far as it says.
+    system_dark: bool = true
+    /// The build or the keychain has the Telegram app keys.
+    has_keys: bool = true
+    /// The left pane has this part of the split view.
+    share: f32 = 0.5
+    /// The widths that the user dragged. 0 is the usual one.
+    rail_w: f32 = 0.0
+    list_w: f32 = 0.0
+    split_list_w: [f32; 2] = [216.0, 216.0]
+
+    /// The field that takes the keys, and the texts of all fields.
+    field: Option<Field> = .None
+    fields: Vec<Typed> = []
+    typed_at: i64 = 0
+    caret_moved: bool = false
+    menu: Option<OpenMenu> = .None
+    dialog: Option<Dialog> = .None
+    /// The box of the open dialog is ticked.
+    tick: bool = false
+    /// The chats that the user opened in this run, the newest first.
+    recent: Vec<(tw.Account, str)> = []
+    switch_at: u64 = 0
+    switch_moved: bool = false
+
+    stamps: std.Map<i64, Stamp> = std.Map.new()
+    sel: Option<TextSpan> = .None
+    flash: Option<Flash> = .None
+    /// The message that the thread must show.
+    scroll_to: Option<str> = .None
+    /// Photos with a spoiler that the user opened.
+    revealed: Vec<str> = []
+    fetching: Vec<str> = []
+    open_failed: Vec<str> = []
+    /// The note card that the user closed.
+    note_closed: u64 = 0
+
+    voice: Slot = .Idle
+    clip: Slot = .Idle
+    clip_inline: bool = false
+    clip_paused: bool = false
+    clip_ended: bool = false
+    clip_shown: bool = false
+    clip_image: ui.ImageId = ui.ImageId.none()
+    clip_w: u32 = 0
+    clip_h: u32 = 0
+    gifs: Vec<Gif> = []
+    gif_count: u64 = 0
+
+    cards: cards.Cards = cards.Cards.new()
+    want_cards: Vec<str> = []
+    update: update.Prompt = .Quiet
+    build: str = ""
+    errands: Vec<Errand> = []
+    start: Start = .Ready
+    /// The user closed the window.
+    leave: bool = false
+}
+
+pub struct App {
+    core: core.Core
+    ui: Ui = Ui {}
+    p: Painter = Painter {}
+    demo: Option<core.Demo> = .None
+    /// Unix milliseconds.
+    now_ms: i64 = 0
+    /// The step of the login that shows, to give its field the keys.
+    step: core.Step = .Idle
+    /// The scene does not show the state any more.
+    stale: bool = true
+    /// The zone under the pressed button, and where the press was.
+    press: Option<Press> = .None
+    mods: ui.Mods = ui.Mods {}
+}
+
+/// Something that the user did in the focused pane.
+fn App.act(mut a: App, move intent: core.Intent) {
+    a.core.dispatch(move intent, a.now_ms)
+    a.stale = true
+    a.after_core()
+}
+
+/// Takes the one-shot wishes of the core.
+fn App.after_core(mut a: App) {
+    if a.core.focus_compose {
+        a.core.focus_compose = false
+        if a.ui.dialog is .None { a.focus_on(.Some(.Compose(a.core.right))) }
+    }
+    if a.core.scroll_to_message is .Some(id) {
+        a.ui.scroll_to = .Some(id.clone())
+        a.core.scroll_to_message = .None
+    }
+    if a.core.open_url is .Some(url) {
+        if tw.openable_url(url) is .Some(good) { a.ui.errands.push(.OpenUrl(good)) }
+        a.core.open_url = .None
+    }
+    if a.core.scroll_to_selected || a.core.scroll_to_focused {
+        let key = if a.core.scroll_to_focused { a.core.pane.focused.clone() } else { a.core.open_row_key(a.core.pane) }
+        a.core.scroll_to_selected = false
+        a.core.scroll_to_focused = false
+        if key is .Some(k) { a.show_row(k) }
+    }
+    if a.core.pane.chat is .Some(chat) {
+        let account = a.core.pane.account
+        let same = if a.ui.recent.is_empty() { false } else { a.ui.recent[0].0 == account && a.ui.recent[0].1 == chat }
+        if !same {
+            let id = chat.clone()
+            a.ui.recent.retain { r => !(r.0 == account && r.1 == id) }
+            let list: Vec<(tw.Account, str)> = [(account, id)]
+            for r in a.ui.recent { if list.len() < 20 { list.push(r.clone()) } }
+            a.ui.recent = list
+        }
+    }
+    if a.core.login.step != a.step {
+        a.step = a.core.login.step
+        for f in [Field.Phone, .Code, .Password, .ApiId, .ApiHash] { a.ui.set_text(f, "") }
+        let first = login_fields(a.step)
+        if !first.is_empty() { a.focus_on(.Some(first[0])) }
+    }
+    if a.core.forward is .Some(f) {
+        // The picker takes the keys when it opens.
+        let own: Field = if f.topic_chat is .Some(_) { .NewTopic } else { .Forward }
+        if a.ui.field != .Some(own) { a.focus_on(.Some(own)) }
+    } else if a.ui.field is .Some(.Forward | .NewTopic) { a.back_to_text() }
+    a.sync_media()
+}
+
+/// Scrolls the chat list until the row is in view.
+fn App.show_row(mut a: App, key: str) {
+    let rows = a.core.list(a.core.pane)
+    let s = a.ui.scroll_of(.List(a.core.right))
+    let high = a.ui.h - 120.0
+    for i in 0..rows.len() {
+        if a.core.row_key(a.core.pane, rows[i]) != key { continue }
+        let top = i.to_f32() * (CHAT_ROW + ROW_GAP)
+        if top < a.ui.scrolls[s].at { a.ui.scrolls[s].at = top }
+        if top + CHAT_ROW > a.ui.scrolls[s].at + high { a.ui.scrolls[s].at = top + CHAT_ROW - high }
+        if a.ui.scrolls[s].most < a.ui.scrolls[s].at { a.ui.scrolls[s].most = a.ui.scrolls[s].at }
+    }
+}
+
+/// Gives the keyboard to a field, or to the chat list.
+fn App.focus_on(mut a: App, f: Option<Field>) {
+    a.ui.field = f
+    a.ui.typed_at = a.ui.ms
+    a.ui.caret_moved = true
+    a.p.focus = .None
+    a.stale = true
+}
+
+/// Lays the window out. The act under the pointer changes the colors, so a change of it lays out again.
+fn App.lay_out(mut a: App) needs { ui.WindowHost, std.sys.Clock } {
+    if !a.stale { return }
+    a.stale = false
+    a.p.ink.trim()
+    a.p.pics.frame += 1
+    a.ui.frame += 1
+    if a.ui.flash is .Some(f) && f.left(a.ui.ms) <= 0.0 { a.ui.flash = .None }
+    for _ in 0..2 {
+        a.p.scene.clear()
+        a.p.wants.clear()
+        a.ui.want_cards.clear()
+        window(a.core, mut a.ui, mut a.p)
+        let under: Option<Act> = match a.ui.pointer {
+            .Some(at) => match a.p.scene.zone_at(at.0, at.1) {
+                .Some(i) => .Some(a.p.scene.zones[i].act.clone())
+                .None => .None
+            }
+            .None => .None
+        }
+        if under == a.p.hover { break }
+        a.p.hover = under
+    }
+    // A field that the window does not show has no focus, and no key reaches it.
+    if a.ui.field is .Some(f) {
+        let i = a.ui.typed(f)
+        if a.ui.fields[i].frame != a.ui.frame { a.ui.field = .None }
+    }
+    a.ui.caret_moved = false
+    a.sync_gifs()
+    // The parts in view ask for their pictures and pages.
+    let wants = std.mem.replace(mut a.p.wants, [])
+    for w in move wants { a.core.dispatch(move w, a.now_ms) }
+    if !a.core.asks.is_empty() { a.stale = true }
+}
+
+/// The width of the accounts: the choice of the user, else the size of the window decides.
+fn rail_width(c: core.Core, u: Ui) -> f32 {
+    if c.prefs.rail_collapsed { 76.0 } else if u.rail_w > 0.0 { u.rail_w } else if u.w < 960.0 { 188.0 } else { 216.0 }
+}
+
+/// The width of the chat list of a half of the window.
+fn split_list(u: Ui, side: u64, at: ui.Rect) -> f32 {
+    std.f32.clamp(u.split_list_w[side], 168.0, std.f32.max(std.f32.min(at.w - 190.0, 312.0), 168.0))
+}
+
+/// The columns: the accounts, the chats, and the thread, and the boxes over them.
+fn window(c: core.Core, mut u: Ui, mut p: Painter) needs { ui.WindowHost, std.sys.Clock } {
+    p.pal = if dark(c, u) { Pal.dark() } else { Pal.light() }
+    p.pane = 0
+    p.menu = .Nothing
+    if !(u.start is .Ready) {
+        start_screen(u, mut p)
+        return
+    }
+    if c.open_gate_kind() is .Some(kind) {
+        gate_screen(c, mut u, mut p, kind)
+        update_box(mut u, mut p)
+        tooltip(u, mut p)
+        return
+    }
+    let all = ui.Rect.new(0.0, 0.0, u.w, u.h)
+    p.group(all)
+    p.fill(all, p.pal.bg, 0.0)
+    let top = strip(c, mut u, mut p)
+    let narrow = u.w < 960.0
+    let rail_w: f32 = rail_width(c, u)
+    rail(c, mut u, mut p, ui.Rect.new(0.0, top, rail_w, u.h - top))
+    let rest = ui.Rect.new(rail_w, top, std.f32.max(u.w - rail_w, 100.0), u.h - top)
+    // The thread with the focus: a note floats over it.
+    let main = rest
+    if c.other is .Some(other) {
+        let middle = std.f32.round(rest.x + rest.w * u.share)
+        let left = ui.Rect.new(rest.x, top, middle - rest.x, rest.h)
+        let right = ui.Rect.new(middle + 1.0, top, rest.x + rest.w - middle - 1.0, rest.h)
+        let (a, b) = (split_list(u, 0, left), split_list(u, 1, right))
+        pane_column(c, mut u, mut p, if c.right { other } else { c.pane }, false, left, a)
+        pane_column(c, mut u, mut p, if c.right { c.pane } else { other }, true, right, b)
+        p.edge(middle, top, rest.h, .Panes, "Pane divider")
+        p.group(all)
+        let (mine, list_w) = if c.right { (right, b) } else { (left, a) }
+        main = ui.Rect.new(mine.x + list_w, mine.y, mine.w - list_w, mine.h)
+        p.fill(ui.Rect.new(mine.x, mine.y, mine.w, 2.0), p.pal.accent, 0.0)
+    } else {
+        let list_w = std.f32.clamp(if u.list_w > 0.0 { u.list_w } else if narrow { 256.0 } else { 312.0 }, 200.0, std.f32.max(std.f32.min(480.0, rest.w - 240.0), 200.0))
+        pane_column(c, mut u, mut p, c.pane, c.right, rest, list_w)
+        main = ui.Rect.new(rest.x + list_w, top, rest.w - list_w, rest.h)
+    }
+    if !c.prefs.rail_collapsed { p.edge(rail_w, top, rest.h, .Rail, "Sidebar border") }
+    note_card(c, u, mut p, main)
+    open_dialog(c, mut u, mut p)
+    video_over(c, mut u, mut p)
+    open_menu(c, mut u, mut p)
+    update_box(mut u, mut p)
+    tooltip(u, mut p)
+}
+
+/// The line between two columns, and the zone that drags it.
+fn Painter.edge(mut p: Painter, x: f32, y: f32, h: f32, side: Edge, name: view str) {
+    p.pane = 0
+    p.group(ui.Rect.new(x - 4.0, y, 8.0, h))
+    p.fill(ui.Rect.new(x, y, 1.0, h), p.pal.border, 0.0)
+    p.zone(ui.Rect.new(x - 4.0, y, 8.0, h), .Divider(side), name, .Back)
+}
+
+/// A chat list and its thread.
+fn pane_column(c: core.Core, mut u: Ui, mut p: Painter, pane: core.Pane, right: bool, at: ui.Rect, list_w: f32) needs { ui.WindowHost, std.sys.Clock } {
+    chats(c, mut u, mut p, pane, right, ui.Rect.new(at.x, at.y, list_w, at.h))
+    let rest = ui.Rect.new(at.x + list_w, at.y, std.f32.max(at.w - list_w, 40.0), at.h)
+    if c.center() is .Thread { thread_column(c, mut u, mut p, pane, right, rest) } else { center_screen(c, mut u, mut p, rest) }
+    p.edge(rest.x, at.y, at.h, .List(right), "Chat list border")
+}
+
+/// The colors of the window. The system choice comes from the desktop.
+fn dark(c: core.Core, u: Ui) -> bool {
+    match c.prefs.theme {
+        .Dark => true
+        .Light => false
+        .System => u.system_dark
+    }
+}
+
+/// The lines over the whole window: a failure, a note of an account, or a status. Gives its height.
+fn strip(c: core.Core, mut u: Ui, mut p: Painter) -> f32 needs { ui.WindowHost } {
+    let error: Option<core.UserError> = if c.login.step is .Idle { c.error.clone() } else { .None }
+    let news = c.news()
+    let note = standing_note(c)
+    if error is .None && news.line.is_empty() && note.is_empty() { return 0.0 }
+    let failed = error is .Some(_) || news.failed
+    let tint = if failed { p.pal.error } else { p.pal.accent }
+    let w = u.w - 2.0 * L
+    p.quiet = true
+    let h = strip_body(mut p, error, news.line, news.failed, note, L, 0.0, w)
+    p.quiet = false
+    p.fill(ui.Rect.new(0.0, 0.0, u.w, h + 2.0 * S), mix(p.pal.bg, tint, 0.10), 0.0)
+    let _ = strip_body(mut p, error, news.line, news.failed, note, L, S, w)
+    h + 2.0 * S
+}
+
+/// Why an account that is not linked does not work, such as a bot token that Discord refused.
+fn standing_note(c: core.Core) -> str {
+    for b in c.inboxes { if b.account == c.pane.account && !b.linked() { return b.notice.clone() } }
+    ""
+}
+
+fn banner_line(mut p: Painter, x: f32, y: f32, w: f32, text: str, tint: ui.Color) -> f32 needs { ui.WindowHost } {
+    p.fill(ui.Rect.new(x + 0.5, y + 5.5, 7.0, 7.0), tint, 3.5)
+    wrapped(mut p, x + 16.0, y, w - 16.0, text, BODY, REGULAR, p.pal.text)
+}
+
+fn strip_body(mut p: Painter, error: Option<core.UserError>, line: str, failed: bool, note: str, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let top = y
+    if !line.is_empty() { top += banner_line(mut p, x, top, w, line, if failed { p.pal.error } else { p.pal.accent }) + 6.0 }
+    if !note.is_empty() { top += banner_line(mut p, x, top, w, note, p.pal.accent) + 6.0 }
+    if error is .Some(e) {
+        let button = p.label_w("Dismiss", BUTTON, REGULAR) + 28.0
+        let _ = text_button(mut p, x + w - button, top, "Dismiss", .Do(.DismissError), true)
+        top += std.f32.max(wrapped(mut p, x, top + 7.0, w - button - S, "What happened: ${e.happened}", BODY, SEMIBOLD, p.pal.error) + 7.0, BUTTON_H) + 2.0
+        top += wrapped(mut p, x, top, w, "Why: ${e.why}", BODY, REGULAR, p.pal.text2) + 2.0
+        top += wrapped(mut p, x, top, w, "What to do: ${e.next}", BODY, REGULAR, p.pal.text2) + 6.0
+    }
+    top - y - 6.0
+}
+
+const NOTE_MS: i64 = 6_000
+
+/// The note of a linked account, over the bottom of the thread.
+fn note_card(c: core.Core, u: Ui, mut p: Painter, area: ui.Rect) needs { ui.WindowHost } {
+    for b in c.inboxes {
+        if b.account != c.pane.account || !b.linked() || b.notice.is_empty() || b.notice_serial == u.note_closed { continue }
+        let i = p.ink.lines(b.notice, BODY, REGULAR, 480.0 - 2.0 * M - 16.0)
+        let (w, h) = (p.ink.paras[i].w + 16.0 + 2.0 * M, p.ink.paras[i].h() + 2.0 * S)
+        let at = ui.Rect.new(std.f32.round(area.x + (area.w - w) / 2.0), area.y + area.h - 88.0 - h, w, h)
+        p.pane = 0
+        p.group(ui.Rect.new(0.0, 0.0, u.w, u.h))
+        shadow(mut p, at, R_CARD)
+        p.frame(at, p.pal.surface, R_CARD, 1.0, p.pal.border_strong)
+        let _ = banner_line(mut p, at.x + M, at.y + S, w - 2.0 * M + 2.0, b.notice, p.pal.accent)
+        p.zone(at, .Close, b.notice, .Button)
+    }
+}
+
+const TIP_MS: i64 = 500
+
+/// The words for the part under a pointer that rests.
+fn tooltip(u: Ui, mut p: Painter) needs { ui.WindowHost } {
+    let .Some((x, y)) = u.pointer else { return }
+    if u.ms - u.rests < TIP_MS { return }
+    let text = ""
+    for t in p.scene.tips { if inside(t.at, x, y) { text = t.text.clone() } }
+    if text.is_empty() { return }
+    let i = p.ink.lines(text, SECONDARY, REGULAR, 340.0)
+    let (w, h) = (p.ink.paras[i].w + 2.0 * S, p.ink.paras[i].h() + 2.0 * 6.0)
+    let top = if y + 20.0 + h > u.h { y - h - 8.0 } else { y + 20.0 }
+    let at = ui.Rect.new(std.f32.clamp(x, 4.0, std.f32.max(u.w - w - 4.0, 4.0)), top, w, h)
+    p.group(ui.Rect.new(0.0, 0.0, u.w, u.h))
+    p.frame(at, p.pal.surface, R_CONTROL, 1.0, p.pal.border_strong)
+    p.para(at.x + S, at.y + 6.0, i, text, p.pal.text, p.pal.text)
+}
+
+/// Lets the demo answer the core.
+fn App.pump_demo(mut a: App, now: i64) {
+    let .Some(d) = std.mem.replace(mut a.demo, .None) else { return }
+    d.pump(mut a.core, now)
+    a.demo = .Some(move d)
+    a.after_core()
+}

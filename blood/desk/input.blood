@@ -1,0 +1,795 @@
+/// The pointer, the keys, and what an act does.
+namespace desk
+
+/// What the pressed button holds.
+enum Grab {
+    /// The act runs when the button goes up over the same part.
+    Click
+    /// Selects letters of a field, or of a message.
+    Letters(Field)
+    Text(str)
+    Divider(Edge)
+    /// Moves an account up or down, with Ctrl held.
+    Account(tw.Account)
+}
+
+struct Press { act: Act, grab: Grab, x: f32, y: f32, moved: bool = false }
+
+/// Lines that one step of a wheel gives.
+const WHEEL_STEP: f32 = 1.0
+
+/// An event acts on what the window shows. More than one can come between two frames, so the layout
+/// follows what the last one changed.
+fn App.fresh(mut a: App) needs { ui.WindowHost, std.sys.Clock } { a.lay_out() }
+
+fn App.input(mut a: App, e: ui.InputEvent) needs { ui.WindowHost, std.sys.Clock } {
+    match e.kind {
+        .Down { button, clicks } => {
+            a.mods = e.mods
+            a.ui.pointer = .Some((e.x, e.y))
+            if button is .Right { a.right_click(e.x, e.y) } else if button is .Left { a.left_down(e.x, e.y, clicks, e.mods) }
+        }
+        .Move => {
+            a.mods = e.mods
+            a.move_to(e.x, e.y)
+        }
+        .Up { button } => if button is .Left { a.left_up(e.x, e.y) }
+        .Cancel => {
+            a.press = .None
+            a.p.pressed = .None
+            a.stale = true
+        }
+        .Leave => {
+            a.ui.pointer = .None
+            a.stale = true
+        }
+        .Wheel { dy, .. } => a.wheel(e.x, e.y, dy * WHEEL_STEP)
+        .Key { key, .. } => a.key(key, e.mods)
+        .Text { text } => a.type_text(text)
+        _ => ()
+    }
+}
+
+/// The focus goes to the pane of a zone before its act runs there.
+fn App.to_pane(mut a: App, pane: u8) {
+    if pane == 0 || a.core.other is .None { return }
+    if (pane == 2) != a.core.right { a.act(.FocusOther) }
+}
+
+/// The zone at a point. A narrow window cuts its panes, and the part outside takes no event.
+fn App.zone_under(a: App, x: f32, y: f32) -> Option<u64> {
+    if x < 0.0 || y < 0.0 || x >= a.ui.w || y >= a.ui.h { return .None }
+    a.p.scene.zone_at(x, y)
+}
+
+// region: pointer
+
+fn App.left_down(mut a: App, x: f32, y: f32, clicks: u32, mods: ui.Mods) needs { ui.WindowHost, std.sys.Clock } {
+    a.fresh()
+    a.p.focus_shown = false
+    a.p.focus = .None
+    a.stale = true
+    a.ui.rests = a.ui.ms
+    let .Some(i) = a.zone_under(x, y) else {
+        a.focus_on(.None)
+        return
+    }
+    if !a.p.scene.zones[i].enabled { return }
+    let act = a.p.scene.zones[i].act.clone()
+    a.to_pane(a.p.scene.zones[i].pane)
+    if !(act is .Text(_)) { a.ui.sel = .None }
+    let grab: Grab = .Click
+    match act {
+        .Focus(f) => {
+            a.focus_on(.Some(f))
+            let at = a.letter_in(f, x, y)
+            let k = a.ui.typed(f)
+            if clicks == 2 { a.ui.fields[k].e.word(at) } else if clicks > 2 { a.ui.fields[k].e.all() } else { a.ui.fields[k].e.set_caret(at, mods.shift) }
+            grab = .Letters(f)
+        }
+        .Text(message) => {
+            grab = .Text(message.clone())
+            if a.letter_of_message(message, x, y) is .Some((at, side)) {
+                let (from, to) = if clicks == 2 { a.word_of_message(message, at) } else { (at, at) }
+                a.ui.sel = .Some(TextSpan { message: message.clone(), from, to, pane: side })
+            }
+        }
+        .Line(message) => if clicks == 2 && a.core.actions(a.core.pane.account).reply { a.act(.ReplyTo { message: message.clone() }) }
+        .Divider(e) => grab = .Divider(e)
+        .Do(.SelectAccount(account)) => if mods.cmd { grab = .Account(account) }
+        _ => ()
+    }
+    a.p.pressed = .Some(act.clone())
+    a.press = .Some(Press { act, grab: move grab, x, y })
+}
+
+/// The letter of a message text under the pointer, and the pane of the message.
+fn App.letter_of_message(mut a: App, message: str, x: f32, y: f32) -> Option<(u64, u8)> needs { ui.WindowHost } {
+    for i in 0..a.p.scene.texts.len() {
+        if a.p.scene.texts[i].message != message { continue }
+        let (at, para, side) = (a.p.scene.texts[i].at, a.p.scene.texts[i].para, a.p.scene.texts[i].pane)
+        let .Some(body) = a.body_of(message) else { return .None }
+        return .Some((a.p.ink.letter_at(para, body, x - at.x, y - at.y), side))
+    }
+    .None
+}
+
+/// The text of a message of the focused pane, as its bubble shows it.
+fn App.body_of(a: App, message: str) -> Option<str> {
+    let i = a.core.row_at(a.core.pane, message)?
+    .Some(shown_body(a.core.rows(a.core.pane)[i]))
+}
+
+fn App.word_of_message(a: App, message: str, at: u64) -> (u64, u64) {
+    let body = a.body_of(message) ?? ""
+    if at > body.len() { return (0, 0) }
+    ui.edit_run(body, 0, body.len(), at)
+}
+
+fn App.move_to(mut a: App, x: f32, y: f32) needs { ui.WindowHost, std.sys.Clock } {
+    a.fresh()
+    if a.ui.pointer == .Some((x, y)) { return }
+    let tip = a.tip_at(x, y) || (if a.ui.pointer is .Some(o) { a.tip_at(o.0, o.1) } else { false })
+    if tip && a.ui.ms - a.ui.rests >= TIP_MS { a.stale = true }
+    let area = a.area_at(x, y)
+    if a.ui.pointer is .Some(o) { if a.area_at(o.0, o.1) != area { a.stale = true } } else { a.stale = true }
+    a.ui.pointer = .Some((x, y))
+    a.ui.rests = a.ui.ms
+    let under: Option<Act> = if a.zone_under(x, y) is .Some(i) { .Some(a.p.scene.zones[i].act.clone()) } else { .None }
+    if under != a.p.hover { a.stale = true }
+    let .Some(press) = a.press.clone() else { return }
+    let far = std.f32.abs(x - press.x) + std.f32.abs(y - press.y) > 3.0
+    if !press.moved && !far { return }
+    a.press = .Some(Press { moved: true, ..press.clone() })
+    match press.grab {
+        .Click => ()
+        .Letters(f) => {
+            let at = a.letter_in(f, x, y)
+            let k = a.ui.typed(f)
+            a.ui.fields[k].e.set_caret(at, true)
+            a.ui.caret_moved = true
+            a.ui.typed_at = a.ui.ms
+        }
+        .Text(message) => if a.letter_of_message(message, x, y) is .Some((at, _)) {
+            if a.ui.sel is .Some(s) { a.ui.sel = .Some(TextSpan { to: at, ..s.clone() }) }
+        }
+        .Divider(e) => a.drag_edge(e, x)
+        .Account(account) => {
+            let row: Act = .Do(.SelectAccount(account))
+            for z in a.p.scene.zones {
+                if z.act != row { continue }
+                if y < z.at.y { a.act(.MoveAccount { account, up: true }) }
+                else if y > z.at.y + z.at.h { a.act(.MoveAccount { account, up: false }) }
+                break
+            }
+        }
+    }
+    a.stale = true
+}
+
+fn App.drag_edge(mut a: App, e: Edge, x: f32) {
+    let rail = rail_width(a.core, a.ui)
+    let rest = std.f32.max(a.ui.w - rail, 1.0)
+    let split = a.core.other is .Some(_)
+    let middle = rail + rest * a.ui.share
+    match e {
+        .Panes => a.ui.share = std.f32.clamp((x - rail) / rest, 0.3, 0.7)
+        .Rail => a.ui.rail_w = std.f32.clamp(x, 188.0, 256.0)
+        .List(right) => if split { a.ui.split_list_w[if right { 1u64 } else { 0u64 }] = std.f32.clamp(x - (if right { middle } else { rail }), 168.0, 312.0) }
+            else { a.ui.list_w = std.f32.clamp(x - rail, 256.0, 480.0) }
+    }
+}
+
+fn App.tip_at(a: App, x: f32, y: f32) -> bool { a.p.scene.tips.any { t => inside(t.at, x, y) } }
+
+fn App.area_at(a: App, x: f32, y: f32) -> Option<Area> {
+    let i = a.p.scene.areas.len()
+    while i > 0 {
+        i -= 1
+        if inside(a.p.scene.areas[i].at, x, y) { return .Some(a.p.scene.areas[i].area) }
+    }
+    .None
+}
+
+fn App.left_up(mut a: App, x: f32, y: f32) needs { ui.WindowHost, std.sys.Clock } {
+    a.fresh()
+    let .Some(press) = a.press.clone() else { return }
+    a.press = .None
+    a.p.pressed = .None
+    a.stale = true
+    if press.moved && !(press.grab is .Click) { return }
+    if press.grab is .Text(message) {
+        let empty = if a.ui.sel is .Some(s) { s.from == s.to } else { true }
+        if empty {
+            a.ui.sel = .None
+            a.press_link(message, x, y)
+        }
+        return
+    }
+    let .Some(i) = a.zone_under(x, y) else { return }
+    if a.p.scene.zones[i].act != press.act || !a.p.scene.zones[i].enabled { return }
+    a.press_act(press.act, a.p.scene.zones[i].at)
+}
+
+/// Runs the act of a part. A menu opens at its place.
+fn App.press_act(mut a: App, act: Act, at: ui.Rect) {
+    // The settings open beside their button, because they are high.
+    let beside = act is .Open(.Settings)
+    a.run(act, if beside { at.x + at.w + 8.0 } else { at.x }, if beside { at.y + at.h } else { at.y })
+}
+
+/// The link of a message under the pointer.
+fn App.link_under(mut a: App, message: str, x: f32, y: f32) -> Option<tw.Link> needs { ui.WindowHost } {
+    let i = a.core.row_at(a.core.pane, message)?
+    let links = a.core.rows(a.core.pane)[i].links.clone()
+    if links.is_empty() { return .None }
+    let (at, _) = a.letter_of_message(message, x, y)?
+    for l in links { if at >= l.start && at < l.end { return .Some(l.clone()) } }
+    .None
+}
+
+fn App.press_link(mut a: App, message: str, x: f32, y: f32) needs { ui.WindowHost } {
+    let .Some(link) = a.link_under(message, x, y) else { return }
+    let body = a.body_of(message) ?? ""
+    if link.end > body.len() { return }
+    match link.target {
+        .Web(url) => a.run(.Link { url: url.clone(), label: body[link.start..link.end].clone() }, x, y)
+        .Mention(.Some(chat)) => a.act(.SelectChat { row: chat.clone() })
+        .Mention(.None) => ()
+    }
+}
+
+fn App.right_click(mut a: App, x: f32, y: f32) needs { ui.WindowHost, std.sys.Clock } {
+    a.fresh()
+    a.stale = true
+    let .Some(i) = a.zone_under(x, y) else { return }
+    let menu = a.p.scene.zones[i].menu.clone()
+    a.to_pane(a.p.scene.zones[i].pane)
+    a.run(menu, x, y)
+}
+
+fn App.wheel(mut a: App, x: f32, y: f32, dy: f32) {
+    let i = a.p.scene.areas.len()
+    while i > 0 {
+        i -= 1
+        if !inside(a.p.scene.areas[i].at, x, y) { continue }
+        let area = a.p.scene.areas[i].area
+        if a.scroll_by(area, dy) { return }
+        // The wheel never moves a part under a box.
+        if area is .Dialog | .Menu { return }
+    }
+}
+
+/// `true` when the part can scroll at all.
+fn App.scroll_by(mut a: App, area: Area, dy: f32) -> bool {
+    let s = a.ui.scroll_of(area)
+    if a.ui.scrolls[s].most <= 0.0 { return false }
+    a.ui.scrolls[s].at = std.f32.clamp(a.ui.scrolls[s].at + dy, 0.0, a.ui.scrolls[s].most)
+    if area is .Thread(right) {
+        let side: u64 = if right { 1 } else { 0 }
+        a.ui.sides[side].moved = true
+        a.ui.sides[side].stick = false
+    }
+    a.stale = true
+    true
+}
+
+// endregion
+
+// region: acts
+
+/// A choice of the settings menu keeps the menu open.
+fn stays(i: core.Intent) -> bool {
+    i is .SetTheme(_) | .SetNotifications(_) | .SetPreview(_) | .SetSendTyping(_) | .SetLinkPreviews(_) | .SetUnreadBadge(_) | .SetControl(_) | .SetControlUi(_) | .SetControlSend(_) | .SetPersonColors(_) | .SetMedia(_)
+}
+
+/// Runs an act. A menu that it opens has its corner at `x`, `y`.
+fn App.run(mut a: App, act: Act, x: f32, y: f32) {
+    a.stale = true
+    match act {
+        .Nothing | .Divider(_) | .Line(_) | .Text(_) => ()
+        .Do(i) => {
+            if !stays(i) { a.ui.menu = .None }
+            if i is .Delete { .. } | .UnlinkAccount(_) | .JumpToChat { .. } { a.close_dialog() }
+            a.act(i.clone())
+        }
+        .Focus(f) => a.focus_on(.Some(f))
+        .Submit(f) => a.submit(f)
+        .Open(menu) => {
+            a.reset_scroll(.Menu)
+            a.ui.menu = .Some(OpenMenu { menu: menu.clone(), x, y, up: menu is .Settings | .AddAccount })
+        }
+        .Show(d) => a.open_box(d.clone())
+        .Close => a.close_top()
+        .Link { url, label } => {
+            if tw.openable_url(url) is .Some(good) {
+                if needs_confirm(label, good) { a.open_box(.Link { url: good, label: label.clone() }) } else { a.ui.errands.push(.OpenUrl(good)) }
+            }
+        }
+        .Url(url) => {
+            if a.ui.dialog is .Some(.Link { .. }) { a.close_dialog() }
+            if tw.openable_url(url) is .Some(good) { a.ui.errands.push(.OpenUrl(good)) }
+        }
+        .Copy(text) => {
+            a.ui.menu = .None
+            a.ui.errands.push(.Copy(text.clone()))
+        }
+        .Reveal(id) => if !a.ui.revealed.contains(id) { a.ui.revealed.push(id.clone()) }
+        .Photo(id) => a.open_box(.Photo(id.clone()))
+        .Voice(id) => a.press_voice(id)
+        .Clip(id) => a.press_clip(id)
+        .StopClip => a.stop_clip()
+        .ToggleClip => a.toggle_clip()
+        .Gif(id) => a.press_gif(id)
+        .GetFile(id) => {
+            let account = a.core.pane.account
+            if !a.ui.fetching.contains(id) { a.ui.fetching.push(id.clone()) }
+            let left = id.clone()
+            a.ui.open_failed.retain { o => o != left }
+            a.act(.DownloadFile { account, message: id.clone() })
+        }
+        .OpenFile(id) => if a.file_of(id) is .Some(f) { a.ui.errands.push(.OpenFile { path: f.path.clone(), message: id.clone() }) }
+        .SaveTo(id) => if a.file_of(id) is .Some(f) { a.ui.errands.push(.PickSave { name: f.name.clone(), from: f.path.clone() }) }
+        .Newest => a.ui.sides[if a.core.right { 1u64 } else { 0u64 }].jump = true
+        .PickFiles => a.ui.errands.push(.PickMedia)
+        .Mention(i) => a.complete_mention(i)
+        .Emoji(e) => a.pick_emoji(e)
+        .Tick => a.ui.tick = !a.ui.tick
+        .Update(u) => {
+            a.ui.menu = .None
+            a.ui.errands.push(.Update(u))
+        }
+    }
+}
+
+fn App.file_of(a: App, message: str) -> Option<tw.File> {
+    let i = a.core.row_at(a.core.pane, message)?
+    let f = a.core.rows(a.core.pane)[i].file.clone()?
+    if f.path.is_empty() { .None } else { .Some(f) }
+}
+
+fn App.reset_scroll(mut a: App, area: Area) {
+    let i = a.ui.scroll_of(area)
+    a.ui.scrolls[i].at = 0.0
+}
+
+fn App.open_box(mut a: App, move d: Dialog) {
+    a.ui.menu = .None
+    a.reset_scroll(.Dialog)
+    a.ui.tick = if d is .Delete { me, .. } { !me } else { false }
+    let f: Option<Field> = match d { .Switcher => .Some(.Switcher), .Emoji(_) => .Some(.Emoji), _ => .None }
+    if f is .Some(own) {
+        a.ui.set_text(own, "")
+        a.reset_scroll(.Typed(own))
+    }
+    a.ui.switch_at = 0
+    a.focus_on(f)
+    a.ui.dialog = .Some(move d)
+}
+
+fn App.close_dialog(mut a: App) {
+    if a.ui.dialog is .None { return }
+    a.ui.dialog = .None
+    a.back_to_text()
+}
+
+/// The keys go to the compose field again, when a chat is open.
+fn App.back_to_text(mut a: App) {
+    let f: Option<Field> = if a.core.open_chat(a.core.pane) is .Some(_) && a.core.center() is .Thread { .Some(.Compose(a.core.right)) } else { .None }
+    a.focus_on(f)
+}
+
+/// Closes the menu, else the box, else the note.
+fn App.close_top(mut a: App) {
+    if a.ui.menu is .Some(_) { a.ui.menu = .None }
+    else if a.ui.dialog is .Some(_) { a.close_dialog() }
+    else {
+        for b in a.core.inboxes { if b.account == a.core.pane.account { a.ui.note_closed = b.notice_serial } }
+    }
+}
+
+fn App.pick_emoji(mut a: App, emoji: str) {
+    let .Some(.Emoji(message)) = a.ui.dialog.clone() else { return }
+    let .Some(i) = a.core.row_at(a.core.pane, message) else { return }
+    let mine = a.core.rows(a.core.pane)[i].reactions.any { r => r.mine && r.emoji == emoji }
+    a.close_dialog()
+    a.act(.React { message, emoji: emoji.clone(), add: !mine })
+    if !mine { a.act(.UseEmoji(emoji.clone())) }
+}
+
+/// Sends the text of a field: a step of the login, the number for a pair code, or a new topic.
+fn App.submit(mut a: App, f: Field) {
+    let text = a.ui.text_of(f).trim().clone()
+    match f {
+        .Phone => {
+            if a.core.login.step is .Connecting { a.act(.ReconnectLogin) } else if login_ready(a.core, mut a.ui) { a.act(.SubmitPhone(text)) }
+        }
+        .Code => if login_ready(a.core, mut a.ui) {
+            a.ui.set_text(.Code, "")
+            a.act(.SubmitCode(text))
+        }
+        .Password => if login_ready(a.core, mut a.ui) {
+            // The spaces of a password belong to it.
+            let own = a.ui.text_of(.Password)
+            a.ui.set_text(.Password, "")
+            a.act(.SubmitPassword(own))
+        }
+        .ApiId | .ApiHash => {
+            if !login_ready(a.core, mut a.ui) {
+                a.focus_on(.Some(if f is .ApiId { .ApiHash } else { .ApiId }))
+                return
+            }
+            let id = a.ui.text_of(.ApiId).trim().clone()
+            let hash = a.ui.text_of(.ApiHash).trim().clone()
+            a.ui.set_text(.ApiHash, "")
+            a.act(.SubmitApiKeys { id, hash })
+        }
+        .LinkPhone => if a.core.open_gate_kind() is .Some(kind) {
+            if a.core.linker(kind).started { return }
+            a.ui.set_text(.LinkPhone, "")
+            a.act(.BeginLink { kind, phone: if kind is .WhatsApp { text } else { "" } })
+        }
+        .NewTopic => if !text.is_empty() {
+            a.ui.set_text(.NewTopic, "")
+            a.act(.ForwardToNew { name: text })
+        }
+        .Compose(_) => a.act(.SendDraft)
+        _ => ()
+    }
+}
+
+// endregion
+
+// region: keys
+
+fn is_letter(key: ui.KeyIn, letter: u32) -> bool { if key is .Char { ch } { ch == letter || ch + 32 == letter } else { false } }
+
+fn App.key(mut a: App, key: ui.KeyIn, mods: ui.Mods) needs { ui.WindowHost, std.sys.Clock } {
+    a.fresh()
+    a.stale = true
+    if mods.cmd && !mods.shift && !mods.opt {
+        if is_letter(key, 'k') {
+            if a.ui.dialog is .Some(.Switcher) { a.close_dialog() } else { a.run(.Show(.Switcher), 0.0, 0.0) }
+            return
+        }
+        if is_letter(key, 'f') && a.ui.dialog is .None && a.core.center() is .Thread {
+            if a.core.pane.find_open && a.ui.field == .Some(.Find) { a.close_find() }
+            else if a.core.open_chat(a.core.pane) is .Some(_) {
+                if !a.core.pane.find_open { a.act(.SetFindOpen(true)) }
+                a.focus_on(.Some(.Find))
+            }
+            return
+        }
+    }
+    if key is .Escape {
+        a.escape()
+        return
+    }
+    if key is .Tab && !(a.ui.dialog is .Some(.Switcher)) && !a.mentions() {
+        a.tab(mods.shift)
+        return
+    }
+    if key is .F { n } && n == 10 && mods.shift {
+        a.menu_key()
+        return
+    }
+    // A list that shows takes the arrows and Enter before its field.
+    if a.ui.dialog is .Some(.Switcher) && a.switcher_key(key, mods) { return }
+    if a.mentions() && a.mention_key(key, mods) { return }
+    if a.ui.dialog is .None && a.core.pane.find_open && a.ui.field == .Some(.Find) && a.find_key(key, mods) { return }
+    if a.ui.field is .Some(f) && a.p.focus is .None {
+        a.field_key(f, key, mods)
+        return
+    }
+    if a.p.focus.clone() is .Some(act) && key is .Enter | .Space {
+        for z in a.p.scene.zones {
+            if z.act != act || !z.enabled { continue }
+            let (at, side) = (z.at, z.pane)
+            a.to_pane(side)
+            a.run(act, at.x, at.y)
+            return
+        }
+    }
+    if mods.cmd && is_letter(key, 'c') {
+        a.copy_selection()
+        return
+    }
+    if a.boxed() { return }
+    match key {
+        .Up => a.act(.MoveInbox { down: false })
+        .Down => a.act(.MoveInbox { down: true })
+        .PageUp => a.page(-1.0)
+        .PageDown => a.page(1.0)
+        .End => a.run(.Newest, 0.0, 0.0)
+        .Enter => if a.core.pane.focused.clone() is .Some(row) { a.act(.SelectChat { row }) } else { a.act(.Enter) }
+        _ => ()
+    }
+}
+
+/// A menu or a box is over the window.
+fn App.boxed(a: App) -> bool { a.ui.menu is .Some(_) || a.ui.dialog is .Some(_) || a.core.forward is .Some(_) || a.core.review is .Some(_) }
+
+fn App.page(mut a: App, by: f32) {
+    let _ = a.scroll_by(.Thread(a.core.right), by * (a.ui.h - 220.0))
+}
+
+fn App.copy_selection(mut a: App) {
+    let .Some(s) = a.ui.sel.clone() else { return }
+    let .Some(body) = a.body_of(s.message) else { return }
+    let (from, to) = if s.from < s.to { (s.from, s.to) } else { (s.to, s.from) }
+    if to <= body.len() && from < to { a.ui.errands.push(.Copy(body[from..to].clone())) }
+}
+
+fn App.close_find(mut a: App) {
+    a.act(.SetFindOpen(false))
+    a.back_to_text()
+}
+
+/// Closes the top thing, one for each press.
+fn App.escape(mut a: App) {
+    let side: u64 = if a.core.right { 1 } else { 0 }
+    if a.ui.menu is .Some(_) { a.ui.menu = .None }
+    else if !(a.ui.update is .Quiet) { a.ui.errands.push(.Update(a.ui.update.closed())) }
+    else if a.ui.dialog is .Some(_) { a.close_dialog() }
+    else if a.core.review is .Some(_) { a.act(.CloseReview) }
+    else if a.core.forward is .Some(f) { a.act(if f.topic_chat is .Some(_) { .ForwardBack } else { .CancelForward }) }
+    else if a.ui.clip is .Playing(_) { a.stop_clip() }
+    else if a.core.open_gate_kind() is .Some(kind) { a.act(.CloseGate(kind)) }
+    else if a.mentions() { a.ui.sides[side].mention.closed = a.ui.sides[side].mention.open }
+    else if a.core.pane.find_open { a.close_find() }
+    else if !a.core.pane.selected.is_empty() { a.act(.ClearSelection) }
+    else if a.core.pane.editing is .Some(_) { a.act(.CancelEdit) }
+    else if a.core.pane.reply is .Some(_) { a.act(.CancelReply) }
+    else if a.ui.field == .Some(.Search(a.core.right)) && !a.core.pane.search.is_empty() { a.act(.SetSearch("")) }
+    else if a.ui.sel is .Some(_) { a.ui.sel = .None }
+    else { a.act(.Escape) }
+}
+
+/// The names after "@" show in the last frame.
+fn App.mentions(a: App) -> bool {
+    let side: u64 = if a.core.right { 1 } else { 0 }
+    !a.boxed() && a.ui.field == .Some(.Compose(a.core.right)) && a.ui.sides[side].mention.open is .Some(_)
+}
+
+fn App.mention_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let side: u64 = if a.core.right { 1 } else { 0 }
+    let row = a.ui.sides[side].mention.row
+    match key {
+        .Up => a.ui.sides[side].mention.row = if row == 0 { 0 } else { row - 1 }
+        .Down => a.ui.sides[side].mention.row = row + 1
+        .Tab => a.complete_mention(row)
+        .Enter => {
+            if mods.shift { return false }
+            a.complete_mention(row)
+        }
+        _ => return false
+    }
+    true
+}
+
+fn App.switcher_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let at = a.ui.switch_at
+    let up = key is .Up || (key is .Tab && mods.shift)
+    let down = key is .Down || (key is .Tab && !mods.shift)
+    if up || down {
+        // The layout keeps the mark on the last row.
+        a.ui.switch_at = if down { at + 1 } else if at == 0 { 0 } else { at - 1 }
+        a.ui.switch_moved = true
+        return true
+    }
+    if key is .Enter {
+        let rows = switch_rows(a.core, mut a.ui)
+        if at < rows.len() {
+            let r = rows[at].chat
+            let account = a.core.inboxes[r.inbox].account
+            let chat = a.core.chat(r).id.clone()
+            a.run(.Do(.JumpToChat { account, chat }), 0.0, 0.0)
+        }
+        return true
+    }
+    false
+}
+
+fn App.find_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let .Found(list) = a.core.found_in_chat(a.core.pane) else { return false }
+    let n = list.len()
+    if n == 0 { return false }
+    let at = std.num.min(a.core.pane.find_at, n - 1)
+    match key {
+        .Up => a.act(.SetFindAt(if at == 0 { 0 } else { at - 1 }))
+        .Down => a.act(.SetFindAt(std.num.min(at + 1, n - 1)))
+        .Enter => {
+            let h = list[at].clone()
+            let next = if mods.shift { if at == 0 { n - 1 } else { at - 1 } } else if at + 1 == n { 0 } else { at + 1 }
+            a.act(.OpenFound { account: h.account, chat: h.chat.clone(), topic: h.topic, message: h.message.clone() })
+            a.act(.SetFindAt(next))
+            a.focus_on(.Some(.Find))
+        }
+        _ => return false
+    }
+    true
+}
+
+/// The zones that Tab visits: the ones over the last part that covers the window.
+fn App.stops(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.p.scene.zones.len() {
+        let z = a.p.scene.zones[i]
+        if z.at.w >= a.ui.w - 0.5 && z.at.h >= a.ui.h - 0.5 { out.clear() }
+        if z.enabled && !(z.role is .Back | .Label) && !z.name.is_empty() { out.push(i) }
+    }
+    out
+}
+
+fn App.tab(mut a: App, back: bool) {
+    let stops = a.stops()
+    if stops.is_empty() { return }
+    let now: Option<u64> = .None
+    for k in 0..stops.len() {
+        let z = a.p.scene.zones[stops[k]]
+        let on = if a.p.focus is .Some(act) { act == z.act } else if a.ui.field is .Some(f) { z.act == .Focus(f) } else { false }
+        if on { now = .Some(k) }
+    }
+    let next: u64 = match now {
+        .None => if back { stops.len() - 1 } else { 0 }
+        .Some(k) => if back { if k == 0 { stops.len() - 1 } else { k - 1 } } else if k + 1 == stops.len() { 0 } else { k + 1 }
+    }
+    let act = a.p.scene.zones[stops[next]].act.clone()
+    let side = a.p.scene.zones[stops[next]].pane
+    if act is .Focus(f) {
+        a.to_pane(side)
+        a.focus_on(.Some(f))
+        return
+    }
+    a.p.focus = .Some(act)
+    a.p.focus_shown = true
+}
+
+/// Shift+F10: the menu of the part with the keyboard focus, else the menu of the open chat's account.
+fn App.menu_key(mut a: App) needs { ui.WindowHost } {
+    for z in a.p.scene.zones {
+        if !a.p.focused(z.act) { continue }
+        let (menu, at, side) = (z.menu.clone(), z.at, z.pane)
+        a.to_pane(side)
+        a.run(menu, at.x + 12.0, at.y + at.h)
+        return
+    }
+}
+
+fn App.field_key(mut a: App, f: Field, key: ui.KeyIn, mods: ui.Mods) needs { ui.WindowHost } {
+    let i = a.ui.typed(f)
+    a.ui.typed_at = a.ui.ms
+    a.ui.caret_moved = true
+    if key is .Enter {
+        if f is .Compose(_) && mods.shift {
+            a.ui.fields[i].e.insert("\n", true)
+            a.text_changed(f)
+        } else { a.submit(f) }
+        return
+    }
+    // The space bar comes as a key and not as text.
+    if key is .Space && !mods.cmd && !mods.ctrl && !mods.opt {
+        a.put_text(f, " ", true)
+        return
+    }
+    let edit = ui.edit_key(key, mods)
+    if edit is .Copy | .Cut {
+        // A secret never goes to the clipboard.
+        if a.ui.fields[i].secret { return }
+        if !a.ui.fields[i].e.has_span() {
+            a.copy_selection()
+            return
+        }
+        a.ui.errands.push(.Copy(a.ui.fields[i].e.selected()))
+        if edit is .Cut && a.ui.fields[i].e.delete(.Grapheme, false) { a.text_changed(f) }
+        return
+    }
+    if key is .Up | .Down && a.vertical(f, key is .Down, mods.shift) { return }
+    match edit {
+        .Move { unit, right, extend } => a.ui.fields[i].e.step(unit, right, extend)
+        .Delete { unit, right } => if a.ui.fields[i].e.delete(unit, right) { a.text_changed(f) }
+        .SelectAll => a.ui.fields[i].e.all()
+        .Paste => a.ui.errands.push(.Paste)
+        .Undo => if a.ui.fields[i].e.back(false) { a.text_changed(f) }
+        .Redo => if a.ui.fields[i].e.back(true) { a.text_changed(f) }
+        _ => ()
+    }
+}
+
+/// Up and Down in a field with lines. In an empty or a one-line field they move in the chat list.
+fn App.vertical(mut a: App, f: Field, down: bool, extend: bool) -> bool needs { ui.WindowHost } {
+    let i = a.ui.typed(f)
+    let para = a.ui.fields[i].para
+    let many = a.ui.fields[i].e.lines && para < a.p.ink.paras.len() && a.p.ink.paras[para].lines > 1
+    if !many {
+        if f is .Search(_) || (f is .Compose(_) && a.ui.fields[i].e.text.is_empty()) { a.act(.MoveInbox { down }) }
+        return true
+    }
+    let text = a.ui.fields[i].e.text.clone()
+    let (line, x) = a.p.ink.caret(para, text, a.ui.fields[i].e.at)
+    let goal = a.ui.fields[i].e.goal ?? x
+    let h = a.p.ink.paras[para].line_h
+    let last = a.p.ink.paras[para].lines - 1
+    let at: u64 = if !down && line == 0 { 0 } else if down && line.to_u64() >= last.to_u64() { text.len() }
+        else { a.p.ink.letter_at(para, text, goal, (if down { line.to_f32() + 1.5 } else { line.to_f32() - 0.5 }) * h) }
+    a.ui.fields[i].e.set_caret(at, extend)
+    a.ui.fields[i].e.goal = .Some(goal)
+    true
+}
+
+/// Typed letters go to the field with the focus. With none, they start a draft of the open chat.
+fn App.type_text(mut a: App, text: str) needs { ui.WindowHost, std.sys.Clock } {
+    a.fresh()
+    let f = match a.ui.field {
+        .Some(f) => f
+        .None => {
+            if a.boxed() || a.core.open_chat(a.core.pane) is .None || !(a.core.center() is .Thread) { return }
+            Field.Compose(a.core.right)
+        }
+    }
+    if a.p.focus is .Some(_) && text == " " { return }
+    if a.p.focus is .Some(_) || a.ui.field is .None { a.focus_on(.Some(f)) }
+    a.put_text(f, text, true)
+}
+
+fn App.put_text(mut a: App, f: Field, text: str, typed: bool) {
+    let i = a.ui.typed(f)
+    if f is .Compose(_) && a.core.open_chat(a.core.pane) is .Some(r) {
+        if !a.core.chat(r).writable || a.core.topic_closed(a.core.pane) { return }
+    }
+    let new = text.clone()
+    if f is .Code && !(a.core.login.via is .Some(.SmsWord)) {
+        new = ""
+        for ch in text.chars() { if ch >= '0' && ch <= '9' { new.push_char(ch) } }
+    }
+    a.ui.fields[i].e.insert(new, typed)
+    if f is .NewTopic && std.text.char_count(a.ui.fields[i].e.text) > 128 { let _ = a.ui.fields[i].e.back(false) }
+    a.ui.typed_at = a.ui.ms
+    a.ui.caret_moved = true
+    a.stale = true
+    a.text_changed(f)
+}
+
+/// The core keeps the texts that it works with.
+fn App.text_changed(mut a: App, f: Field) {
+    let text = a.ui.text_of(f)
+    match f {
+        .Compose(_) => a.act(.SetDraft(text))
+        .Search(_) => {
+            a.reset_scroll(.List(a.core.right))
+            a.act(.SetSearch(text))
+        }
+        .Find => a.act(.SetFind(text))
+        .Forward => {
+            a.reset_scroll(.Typed(.Forward))
+            a.act(.SetForwardQuery(text))
+        }
+        .Switcher => {
+            a.ui.switch_at = 0
+            a.reset_scroll(.Typed(.Switcher))
+        }
+        .Emoji => a.reset_scroll(.Typed(.Emoji))
+        _ => ()
+    }
+}
+
+// endregion
+
+/// The time goes on. The window lays out again only when something changes with the time.
+fn App.tick(mut a: App, now_ms: i64, ms: i64) {
+    let before = a.ui.ms
+    a.now_ms = now_ms
+    a.ui.ms = ms
+    let now = now_ms / 1000
+    if now / 60 != a.ui.now / 60 { a.stale = true }
+    a.ui.now = now
+    if a.ui.field is .Some(_) && (ms - a.ui.typed_at) / 530 != (before - a.ui.typed_at) / 530 { a.stale = true }
+    if a.ui.flash is .Some(_) { a.stale = true }
+    if a.ui.pointer is .Some(o) && before - a.ui.rests < TIP_MS && ms - a.ui.rests >= TIP_MS && a.tip_at(o.0, o.1) { a.stale = true }
+    let due = if a.core.next_wake() is .Some(at) { at <= now_ms } else { false }
+    if due {
+        a.core.tick(now_ms)
+        a.stale = true
+        a.after_core()
+    }
+}

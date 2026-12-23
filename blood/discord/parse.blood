@@ -1,0 +1,376 @@
+/// The JSON of the Discord REST API as values. A part that is missing or odd has its empty value,
+/// and no answer of the server can stop the program.
+namespace discord
+
+/// The address of the API.
+pub const API: str = "https://discord.com/api/v10"
+
+/// The largest photo that downloads.
+pub const PHOTO_MAX: u64 = 26214400
+/// The largest audio file that downloads.
+pub const VOICE_MAX: u64 = 16777216
+/// The largest video or document that downloads.
+pub const FILE_MAX: u64 = 104857600
+
+const EPOCH_MS: u64 = 1420070400000
+/// The largest id that fits in a handle.
+const HANDLE_MAX: u64 = 9223372036854775807
+const REPLY: u64 = 19
+const VOICE_FLAG: u64 = 8192
+const NO_TEXT: str = "[no text]"
+const STICKER_SIDE: u32 = 320
+
+/// A server that the bot is in.
+@derive(Eq)
+pub struct Guild {
+    pub id: u64
+    pub name: str = ""
+    pub owner: bool = false
+    pub permissions: u64 = 0
+}
+
+/// A channel of a server.
+@derive(Eq)
+pub struct RawChannel {
+    pub id: u64
+    pub name: str = ""
+    /// A text channel or an announcement channel.
+    pub text: bool = false
+    pub last_message: u64 = 0
+    pub overwrites: Vec<Overwrite> = []
+}
+
+/// What a file of a message is.
+@derive(Copy, Eq, Show)
+pub enum FileKind {
+    Photo
+    Voice
+    Video
+    Document
+}
+
+/// A file on the CDN that the user can download.
+@derive(Eq)
+pub struct Media {
+    pub file: i64
+    pub kind: FileKind
+    pub url: str
+    pub name: str = ""
+}
+
+/// A message of a channel: its row, and the files that it offers.
+@derive(Eq)
+pub struct Parsed {
+    pub id: u64
+    /// The text as the server has it.
+    pub content: str = ""
+    /// The line of the chat list.
+    pub preview: str = ""
+    pub row: tw.Message
+    pub media: Vec<Media> = []
+}
+
+/// The Unix seconds of a Discord id.
+pub fn id_seconds(id: u64) -> i64 { (((id >> 22) + EPOCH_MS) / 1000).to_i64() }
+
+/// A handle for the file with this id, or none.
+fn handle(id: u64) -> Option<i64> {
+    if id == 0 || id > HANDLE_MAX { .None } else { .Some(id.to_i64()) }
+}
+
+/// A decimal number, or 0 for any other text.
+fn digits(text: str) -> u64 { std.text.parse_u64(text) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }
+
+/// A number that Discord sends as text or as a number. 0 when it is neither.
+fn number(node: std.json.DocNode, key: str) -> u64 {
+    let Some(n) = node.get(key) else { return 0 }
+    if n.as_u64() is .Some(v) { return v }
+    let Some(text) = n.as_str() else { return 0 }
+    digits(text)
+}
+
+fn text(node: std.json.DocNode, key: str) -> str {
+    let Some(n) = node.get(key) else { return "" }
+    n.as_str() ?? ""
+}
+
+fn flag(node: std.json.DocNode, key: str) -> bool {
+    let Some(n) = node.get(key) else { return false }
+    n.as_bool() ?? false
+}
+
+/// The `id` of an answer, or 0.
+pub fn parse_id(body: Vec<u8>) -> u64 {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return 0 }
+    number(doc.root(), "id")
+}
+
+/// The servers of `/users/@me/guilds`, or none when the answer is not a list.
+pub fn parse_guilds(body: Vec<u8>) -> Option<Vec<Guild>> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_array() { return .None }
+    let guilds: Vec<Guild> = []
+    let it = root.elems()
+    while it.next(root) is .Some(n) {
+        let id = number(n, "id")
+        if id == 0 { continue }
+        guilds.push(Guild { id, name: text(n, "name"), owner: flag(n, "owner"), permissions: number(n, "permissions") })
+    }
+    .Some(guilds)
+}
+
+/// The roles of the bot in a server.
+pub fn parse_roles(body: Vec<u8>) -> Option<Vec<u64>> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let roles: Vec<u64> = []
+    let Some(list) = root.get("roles") else { return .Some(roles) }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let id = n.as_u64() ?? digits(n.as_str() ?? "")
+        if id != 0 { roles.push(id) }
+    }
+    .Some(roles)
+}
+
+/// The channels of a server.
+pub fn parse_channels(body: Vec<u8>) -> Option<Vec<RawChannel>> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_array() { return .None }
+    let channels: Vec<RawChannel> = []
+    let it = root.elems()
+    while it.next(root) is .Some(n) {
+        let id = number(n, "id")
+        if id == 0 { continue }
+        let kind = if n.get("type") is .Some(k) { k.as_u64() ?? 99 } else { 99 }
+        channels.push(RawChannel {
+            id,
+            name: text(n, "name"),
+            text: kind == 0 || kind == 5,
+            last_message: number(n, "last_message_id"),
+            overwrites: overwrites_of(n),
+        })
+    }
+    .Some(channels)
+}
+
+fn overwrites_of(channel: std.json.DocNode) -> Vec<Overwrite> {
+    let all: Vec<Overwrite> = []
+    let Some(list) = channel.get("permission_overwrites") else { return all }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let id = number(n, "id")
+        // Discord sends the type as a number, and older answers as a word.
+        let target = match number(n, "type") {
+            1 => Target.Member(id)
+            _ => if text(n, "type") == "member" { Target.Member(id) } else { Target.Role(id) }
+        }
+        all.push(Overwrite { target, allow: number(n, "allow"), deny: number(n, "deny") })
+    }
+    all
+}
+
+/// The messages of a page, newest first as the server sends them.
+pub fn parse_messages(body: Vec<u8>, conversation: str, bot: u64) -> Option<Vec<Parsed>> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_array() { return .None }
+    let rows: Vec<Parsed> = []
+    let it = root.elems()
+    while it.next(root) is .Some(n) {
+        if message_of(n, conversation, bot) is .Some(row) { rows.push(row) }
+    }
+    .Some(rows)
+}
+
+/// One message, or none when the answer is not a message.
+pub fn parse_message(body: Vec<u8>, conversation: str, bot: u64) -> Option<Parsed> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    message_of(doc.root(), conversation, bot)
+}
+
+fn sender_of(message: std.json.DocNode) -> str {
+    let Some(author) = message.get("author") else { return "" }
+    let name = text(author, "global_name")
+    if name.is_empty() { text(author, "username") } else { name }
+}
+
+fn reactions_of(message: std.json.DocNode) -> Vec<tw.Reaction> {
+    let all: Vec<tw.Reaction> = []
+    let Some(list) = message.get("reactions") else { return all }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let count = number(n, "count")
+        let Some(emoji) = n.get("emoji") else { continue }
+        let name = text(emoji, "name")
+        // A custom emoji of a server has an id and no character.
+        if number(emoji, "id") != 0 || name.is_empty() || count == 0 { continue }
+        all.push(tw.Reaction { emoji: name, count: small(count), mine: flag(n, "me") })
+    }
+    all
+}
+
+/// `n` as a `u32`, or the largest one.
+fn small(n: u64) -> u32 { if n > 4294967295 { 4294967295 } else { n.to_u32() } }
+
+fn seconds_of(attachment: std.json.DocNode) -> u32 {
+    let Some(n) = attachment.get("duration_secs") else { return 0 }
+    let secs = n.as_f64() ?? 0.0
+    if secs > 0.0 && secs < 4000000000.0 { (secs + 0.5).to_u32() } else { 0 }
+}
+
+fn starts(mime: str, prefix: str) -> bool { mime.ascii_lower_str().starts_with(prefix) }
+
+fn photo(width: u32, height: u32, file: i64) -> tw.Photo {
+    tw.Photo { width, height, sizes: [tw.PhotoSize { width, height, file: .Some(file) }] }
+}
+
+fn count_of(node: std.json.DocNode, key: str) -> u64 {
+    let Some(list) = node.get(key) else { return 0 }
+    if list.is_array() { list.len() } else { 0 }
+}
+
+/// The address of the image of a sticker. A Lottie or GIF sticker has none.
+fn sticker_url(id: u64, format: u64) -> Option<str> {
+    if id == 0 || (format != 1 && format != 2) { return .None }
+    .Some("https://cdn.discordapp.com/stickers/$id.png")
+}
+
+fn message_of(n: std.json.DocNode, conversation: str, bot: u64) -> Option<Parsed> {
+    let id = number(n, "id")
+    if id == 0 { return .None }
+    let content = text(n, "content")
+    let author: u64 = if n.get("author") is .Some(a) { number(a, "id") } else { 0 }
+    let row = tw.Message {
+        conversation: conversation.clone(),
+        id: message_id(id),
+        sender: sender_of(n),
+        body: "",
+        outbound: author != 0 && author == bot,
+        sent_at: id_seconds(id),
+        reactions: reactions_of(n),
+        edited: !text(n, "edited_timestamp").is_empty(),
+    }
+    if number(n, "type") == REPLY && n.get("message_reference") is .Some(reference) {
+        let target = number(reference, "message_id")
+        if target != 0 { row.reply_to = .Some(message_id(target)) }
+    }
+    let found = Attached {}
+    if n.get("attachments") is .Some(list) {
+        let voice = (number(n, "flags") & VOICE_FLAG) != 0
+        let it = list.elems()
+        while it.next(list) is .Some(file) { attach(mut found, file, voice) }
+    }
+    if found.video.is_none() && !found.image {
+        // A GIF beside a still image does not play.
+        found.video = std.mem.replace(mut found.gif, .None)
+    } else if found.gif.is_some() {
+        found.others += 1
+    }
+    let stickers = count_of(n, "sticker_items")
+    if found.photo.is_none() && stickers > 0 && n.get("sticker_items") is .Some(list) && list.at(0) is .Some(s) {
+        let sticker = number(s, "id")
+        if sticker_url(sticker, number(s, "format_type")) is .Some(url) && handle(sticker) is .Some(file) {
+            found.photo = .Some(photo(STICKER_SIDE, STICKER_SIDE, file))
+            found.media.push(Media { file, kind: .Photo, url })
+        }
+    }
+    let shown = if content.is_empty() { label(found, count_of(n, "embeds"), stickers) } else { content.clone() }
+    let preview = if shown == NO_TEXT { "" } else { shown.clone() }
+    if shown.is_empty() && found.file is .Some(file) { preview = file.name.clone() }
+    // The photo takes the place of its label.
+    let only_photo = content.is_empty() && found.photo.is_some() && (shown == "[image]" || shown == "[sticker]")
+    row.body = if only_photo { "" } else { shown }
+    row.audio = std.mem.replace(mut found.audio, .None)
+    row.video = std.mem.replace(mut found.video, .None)
+    row.file = std.mem.replace(mut found.file, .None)
+    row.photo = std.mem.replace(mut found.photo, .None)
+    .Some(Parsed { id, content, preview, row, media: std.mem.replace(mut found.media, []) })
+}
+
+/// What the attachments of one message are. The row shows the first one of each kind.
+struct Attached {
+    image: bool = false
+    /// The image is too large, so the row keeps its label.
+    photo: Option<tw.Photo> = .None
+    audio: Option<tw.Audio> = .None
+    voice: bool = false
+    video: Option<tw.Video> = .None
+    gif: Option<tw.Video> = .None
+    file: Option<tw.File> = .None
+    others: u64 = 0
+    media: Vec<Media> = []
+}
+
+fn attach(mut found: Attached, n: std.json.DocNode, voice: bool) {
+    let mime = text(n, "content_type")
+    let id = handle(number(n, "id")) ?? 0
+    let size = number(n, "size")
+    let url = text(n, "url")
+    let name = text(n, "filename")
+    let width = small(number(n, "width"))
+    let height = small(number(n, "height"))
+    let gif = tw.is_gif_mime(mime)
+    let known = id != 0 && !url.is_empty()
+    if starts(mime, "image/") && !gif {
+        found.image = true
+        if known && found.photo.is_none() && size <= PHOTO_MAX {
+            found.photo = .Some(photo(width, height, id))
+            found.media.push(Media { file: id, kind: .Photo, url, name })
+        }
+        return
+    }
+    if known && starts(mime, "audio/") && found.audio.is_none() {
+        found.audio = .Some(tw.Audio { secs: seconds_of(n), file: id })
+        found.voice = voice
+        found.media.push(Media { file: id, kind: .Voice, url, name })
+        return
+    }
+    if known && size <= FILE_MAX && starts(mime, "video/") && found.video.is_none() {
+        found.video = .Some(tw.Video { secs: seconds_of(n), width, height, file: id })
+        found.media.push(Media { file: id, kind: .Video, url, name })
+        return
+    }
+    if known && size <= FILE_MAX && gif && found.gif.is_none() {
+        found.gif = .Some(tw.Video { secs: 0, width, height, file: id, clip: .Gif })
+        found.media.push(Media { file: id, kind: .Video, url, name })
+        return
+    }
+    if found.file.is_none() && !name.is_empty() {
+        // A document that is too large shows its name and size only.
+        let file = if known && size <= FILE_MAX { id } else { 0 }
+        if file != 0 { found.media.push(Media { file, kind: .Document, url, name: name.clone() }) }
+        found.file = .Some(tw.File { name, mime, size, file })
+        return
+    }
+    found.others += 1
+}
+
+/// The text of a message with no text, from the parts that it has. A picture and a document that
+/// the row draws need no label.
+fn label(found: Attached, embeds: u64, stickers: u64) -> str {
+    let labels: Vec<str> = []
+    if found.image { labels.push("[image]") }
+    if found.audio.is_some() { labels.push(if found.voice { "[voice message]" } else { "[audio]" }) }
+    if found.video is .Some(video) { labels.push(if video.clip is .Gif { "[GIF]" } else { "[video]" }) }
+    if found.others > 0 { labels.push("[attachment]") }
+    if embeds > 0 { labels.push("[embed]") }
+    if stickers > 0 { labels.push("[sticker]") }
+    if labels.is_empty() { return if found.file.is_some() { "" } else { NO_TEXT } }
+    std.text.join(labels, " ")
+}
+
+/// `discord:<message>`.
+pub fn message_id(id: u64) -> str { "discord:$id" }
+
+/// The number in the id of a row, or none for a row that the server does not have.
+pub fn message_number(id: str) -> Option<u64> {
+    let n = digits(id.strip_prefix("discord:") catch { std.NotFound {} => return .None })
+    if n == 0 { .None } else { .Some(n) }
+}
+
+/// `discord:<server>:<channel>`.
+pub fn conversation_id(guild: u64, channel: u64) -> str { "discord:$guild:$channel" }

@@ -1,0 +1,113 @@
+/// Pictures of the demo scenarios with no window, to look at the layout.
+///
+///     thinwire --shot SCENARIO dark|light WIDTH HEIGHT FILE [STEP]...
+///
+/// A step is `click:NAME`, `right:NAME`, `double:NAME`, `text:WORDS`, `key:NAME`, `hover:NAME`, or `list`.
+namespace desk
+
+fn shots(args: Vec<str>) -> u8 needs { std.sys.Host, ui.WindowHost, emoji.Native } {
+    if args.len() < 6 {
+        std.sys.Stdio.eprintln("usage: --shot SCENARIO dark|light WIDTH HEIGHT FILE [STEP]...")
+        return 2
+    }
+    let w = args[3].parse_u64() ?? 1084
+    let h = args[4].parse_u64() ?? 704
+    shot(args[1], args[2] != "light", w.to_f32(), h.to_f32(), args[5], args[6..])
+}
+
+/// The app in a demo scenario, or nothing when no scenario has the name.
+fn shot_app(name: str, dark: bool, w: f32, h: f32) -> Option<App> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let actions = tw.Actions { reply: true, react: true, delete_for_me: true, delete_for_everyone: true, edit: true, forward: true }
+    let caps = tw.Capabilities { support: .Supported, sends_media: true, actions, typing: true, mentions: true, message_search: true }
+    let kinds: Vec<(tw.Kind, tw.Capabilities)> = [(k, caps) for k in tw.KINDS]
+    let assets = assets_folder()
+    let .Some(scenario) = core.Scenario.parse(name) else {
+        std.sys.Stdio.eprintln("No scenario has the name $name. The names are: ${std.text.join([s.name() for s in core.SCENARIOS], ", ")}.")
+        return .None
+    }
+    let (made, demo) = core.demo(scenario, kinds, "$assets/demo")
+    let a = App { core: move made, demo: .Some(move demo) }
+    a.core.prefs.theme = if dark { .Dark } else { .Light }
+    a.now_ms = core.DEMO_NOW * 1000
+    a.ui.now = core.DEMO_NOW
+    a.ui.w = w
+    a.ui.h = h
+    a.p.assets = assets
+    .Some(a)
+}
+
+/// Runs one step of the command line on the app. `false` when its part is not there.
+fn App.step_of(mut a: App, step: str) -> bool needs { ui.WindowHost, std.sys.Stdio, std.sys.Clock } {
+    if step == "list" {
+        for z in a.p.scene.zones { std.sys.Stdio.eprintln("${z.name} @ ${z.at.x},${z.at.y} ${z.at.w}x${z.at.h}") }
+        return true
+    }
+    let at = step.find(":") catch { std.NotFound {} => return false }
+    let (what, name) = (step[0..at].clone(), step[at + 1..].clone())
+    if what == "text" {
+        a.type_text(name)
+        return true
+    }
+    if what == "key" {
+        let mods = ui.Mods { cmd: name.contains("ctrl-"), shift: name.contains("shift-") }
+        let key: ui.KeyIn = if name.ends_with("Escape") { .Escape } else if name.ends_with("Tab") { .Tab } else if name.ends_with("Enter") { .Enter } else if name.ends_with("Up") { .Up } else if name.ends_with("Down") { .Down } else { .Char { ch: name.byte(name.len() - 1).to_u32() } }
+        a.key(key, mods)
+        return true
+    }
+    let found: Option<(f32, f32)> = .None
+    for z in a.p.scene.zones { if z.name.starts_with(name) { found = .Some((z.at.x + z.at.w / 2.0, z.at.y + std.f32.min(z.at.h / 2.0, 16.0))) } }
+    let .Some((x, y)) = found else { return false }
+    match what {
+        "right" => a.right_click(x, y)
+        "hover" => {
+            a.move_to(x, y)
+            a.ui.rests = a.ui.ms - TIP_MS
+        }
+        _ => {
+            a.left_down(x, y, if what == "double" { 2 } else { 1 }, ui.Mods {})
+            a.left_up(x, y)
+        }
+    }
+    true
+}
+
+fn shot(name: str, dark: bool, w: f32, h: f32, file: str, steps: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, emoji.Native } {
+    let .Some(s) = shot_app(name, dark, w, h) else { return 2 }
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+    defer r.close()
+    for i in 0u8..3 { r.font(REGULAR + i, "${s.p.assets}/Inter.ttf", i) }
+    let turns: u64 = 0
+    let missing = ""
+    let last = 24 + steps.len() * 12
+    let bad = false
+    while r.next(mut s,
+        { _s, mut sh =>
+            sh.window(ui.app.MAIN, "thinwire", w, h)
+            sh.on_close(.Close)
+            sh.every("tick", std.time.millis(10), .Tick)
+        },
+        { _id, s, mut v => v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v => s.p.scene.draw(s.p.pics, mut v) } },
+        { mut s, move _m, mut _c =>
+            if s.demo is .Some(_) {
+                let now = s.now_ms
+                s.pump_demo(now)
+            }
+            s.stale = true
+            s.lay_out()
+        }) {
+        r.with_window(ui.app.MAIN) { mut win =>
+            let _ = s.p.ink.attach(win.host_text())
+            let _ = s.p.pics.load(mut win)
+            if turns == last && !win.screenshot(file) { bad = true }
+        }
+        if turns >= 12 && turns % 12 == 0 && turns / 12 - 1 < steps.len() {
+            let step = steps[turns / 12 - 1]
+            if !s.step_of(step) { missing = step.clone() }
+        }
+        turns += 1
+        if turns > last { r.request_quit() }
+    }
+    if bad { std.sys.Stdio.eprintln("no picture") }
+    if !missing.is_empty() { std.sys.Stdio.eprintln("no part for the step $missing") }
+    if bad || !missing.is_empty() { 1 } else { 0 }
+}

@@ -1,0 +1,274 @@
+namespace telegram
+
+test "a login goes from the keychain to a phone, a code, and a password" {
+    let r = idle()
+    r.ask(.Connect)
+    assert r.did() == [.SecretGet(API_ID), .SecretGet(API_HASH), .SecretGet(DB_KEY)]
+    r.wake(secret(API_ID, "12345"))
+    r.wake(secret(API_HASH, "hash"))
+    assert r.did() == []
+    r.wake(secret(DB_KEY, KEY))
+    assert r.did() == [.TdOpen]
+    assert r.waits() == ["setLogVerbosityLevel"]
+    assert told_status(r.told(), .Connecting, "TDLib client started. Waiting for authorization state.")
+    r.state("WaitTdlibParameters")
+    let parameters = r.ok("setTdlibParameters")
+    assert parameters.contains(quoted("'database_directory':'/data/tdlib','files_directory':'','database_encryption_key':'$KEY'"))
+    assert parameters.contains(quoted("'api_id':12345,'api_hash':'hash'")) && parameters.contains(quoted("'use_secret_chats':false"))
+
+    r.state("WaitPhoneNumber")
+    assert r.told() == [.LoginPhase(.NeedPhone), .Status { status: .Connecting, detail: "Telegram needs a phone number. Values stay in the secret store." }]
+    r.ask(.SubmitPhone(" +100 "))
+    assert r.ok("setAuthenticationPhoneNumber").contains(quoted("'phone_number':'+100'"))
+    r.td("{'@type':'updateAuthorizationState','authorization_state':{'@type':'authorizationStateWaitCode','code_info':{'type':{'@type':'authenticationCodeTypeTelegramMessage','length':5}}}}")
+    let events = r.told()
+    assert events[0] == .CodeSent(.TelegramApp) && events[1] == .LoginPhase(.NeedCode)
+    r.ask(.ResendCode)
+    assert r.ok("resendAuthenticationCode").contains("resendCodeReasonUserRequest")
+    r.ask(.SubmitCode("12 345 "))
+    assert r.ok("checkAuthenticationCode").contains(quoted("'code':'12 345'"))
+    r.state("WaitPassword")
+    assert r.told().contains(.LoginPhase(.NeedPassword))
+    r.ask(.SubmitPassword(""))
+    assert r.request("checkAuthenticationPassword") == ""
+    r.ask(.SubmitPassword(" pass "))
+    assert r.ok("checkAuthenticationPassword").contains(quoted("'password':' pass '"))
+    r.state("Ready")
+    let events = r.told()
+    assert events[0] == .Link(.Linked) && events[1] == .LoginPhase(.Ready)
+    assert told_status(events, .Ready, "Telegram is ready. Loading the chat list.")
+    assert r.did() == [.SecretSet { name: SESSION, value: "tdlib-ready" }]
+    assert r.request("loadChats").contains("chatListMain")
+}
+
+test "a saved session opens by itself, and an account has its own folder" {
+    let r = Rig { a: Adapter.new(tw.Account { kind: .Telegram, slot: 2 }) }
+    r.wake(.Start { data_dir: "/data", cache_dir: "/cache" })
+    assert r.did() == [.SecretGet(SESSION)]
+    r.wake(secret(SESSION, "tdlib-ready"))
+    r.wake(secret(API_ID, "1"))
+    r.wake(secret(API_HASH, "h"))
+    r.wake(secret(DB_KEY, KEY))
+    r.state("WaitTdlibParameters")
+    assert r.request("setTdlibParameters").contains(quoted("'database_directory':'/data/tdlib-2'"))
+    // The session is gone at Telegram: the mark goes too.
+    let _ = r.did()
+    r.state("WaitPhoneNumber")
+    assert r.did() == [.SecretDelete(SESSION)]
+}
+
+test "a connect before the host is ready waits" {
+    let r = Rig { a: Adapter.new(tw.first(.Telegram)) }
+    r.ask(.Connect)
+    assert r.did() == []
+    r.wake(.Start { data_dir: "/data", cache_dir: "/cache" })
+    assert r.did().contains(.SecretGet(API_ID))
+}
+
+test "missing or odd credentials do not start TDLib" {
+    let r = idle()
+    r.ask(.Connect)
+    for name in [API_ID, API_HASH, DB_KEY] { r.wake(secret(name, "")) }
+    let events = r.told()
+    assert events[0] == .LoginPhase(.Unavailable) && told_status(events, .Error, NO_CREDENTIALS)
+    assert !r.did().contains(.TdOpen)
+    // A new try reads the keychain again.
+    r.ask(.Connect)
+    assert r.did().contains(.SecretGet(API_ID))
+    r.wake(secret(API_ID, "12x"))
+    r.wake(secret(API_HASH, "h"))
+    r.wake(secret(DB_KEY, KEY))
+    assert told_status(r.told(), .Error, "telegram api_id must be a number")
+    assert r.did() == []
+}
+
+test "a keychain that does not answer stops the start and keeps the data" {
+    let r = idle()
+    r.ask(.Connect)
+    r.wake(secret(API_ID, "1"))
+    r.wake(secret(API_HASH, "h"))
+    r.wake(.Secret { name: DB_KEY, value: .None, denied: true })
+    let events = r.told()
+    assert events == [.LoginRejected(.Setup { code: 0 }), .LoginPhase(.Failed), .Status { status: .Error, detail: NO_KEYCHAIN }]
+    assert r.did() == [.SecretGet(API_ID), .SecretGet(API_HASH), .SecretGet(DB_KEY)]
+}
+
+test "a lost key moves the data aside and makes a new key" {
+    let r = idle()
+    r.ask(.Connect)
+    r.wake(secret(API_ID, "1"))
+    r.wake(secret(API_HASH, "h"))
+    let _ = r.did()
+    r.wake(secret(DB_KEY, "short"))
+    assert r.did() == [.Rename { from: "/data/tdlib", to: "/data/tdlib.stale-1000" }]
+    r.wake(.Renamed(true))
+    assert r.did() == [.SecretMake(DB_KEY)]
+    assert r.told() == [.Notice("Telegram data on this device could not be opened. It was moved to \"tdlib.stale-1000\" in the thinwire data folder and kept. Sign in again.")]
+    r.wake(secret(DB_KEY, KEY))
+    assert r.did() == [.TdOpen]
+}
+
+test "a new account has no folder to move, so no note shows" {
+    let r = idle()
+    r.ask(.Connect)
+    r.wake(secret(API_ID, "1"))
+    r.wake(secret(API_HASH, "h"))
+    r.wake(secret(DB_KEY, ""))
+    r.wake(.Renamed(false))
+    assert r.told() == []
+    r.wake(.Secret { name: DB_KEY, value: .None, denied: true })
+    assert r.told().contains(.LoginPhase(.Failed))
+}
+
+test "a wrong key is made again one time, in the same client" {
+    let r = opened()
+    r.state("WaitTdlibParameters")
+    let _ = r.did()
+    let _ = r.refuse("setTdlibParameters", 401, "Wrong database encryption key")
+    assert r.did() == [.Rename { from: "/data/tdlib", to: "/data/tdlib.stale-1000" }]
+    r.wake(.Renamed(true))
+    r.wake(secret(DB_KEY, KEY))
+    assert r.did() == [.SecretMake(DB_KEY)]
+    let _ = r.told()
+    let _ = r.refuse("setTdlibParameters", 401, "Wrong database encryption key")
+    assert r.told() == [.LoginRejected(.Setup { code: 401 }), .LoginPhase(.Failed), .Status { status: .Error, detail: "Telegram could not start (error 401)." }]
+    // The next try closes this client first.
+    r.ask(.Connect)
+    assert r.waits().contains("close")
+    r.state("Closed")
+    assert r.did().contains(.SecretGet(API_ID))
+}
+
+test "a database in use is not a wrong key" {
+    assert !wrong_key(401, "Can't lock file: already in use, encryption key")
+    assert !wrong_key(400, "Database is locked")
+    assert wrong_key(400, " Wrong database encryption key ")
+    assert wrong_key(401, "Bad Encryption Key")
+    assert !wrong_key(400, "API_ID_INVALID")
+}
+
+test "each refused step names its reason, and no text of TDLib shows" {
+    let r = opened()
+    r.state("WaitPhoneNumber")
+    let _ = r.told()
+    r.ask(.SubmitPhone("+1"))
+    let _ = r.refuse("setAuthenticationPhoneNumber", 400, "PHONE_NUMBER_INVALID")
+    assert r.told() == [.LoginRejected(.PhoneInvalid), .LoginPhase(.Failed), .Status { status: .Error, detail: "Telegram rejected the phone number. Check the number or Cancel." }]
+    r.ask(.SubmitCode("1"))
+    let _ = r.refuse("checkAuthenticationCode", 400, "PHONE_CODE_EXPIRED")
+    assert r.told().contains(.LoginRejected(.CodeExpired))
+    r.ask(.SubmitPassword("p"))
+    let _ = r.refuse("checkAuthenticationPassword", 400, "PASSWORD_HASH_INVALID")
+    assert told_status(r.told(), .Error, "Telegram rejected the 2FA password. Try again or Cancel.")
+    r.ask(.ResendCode)
+    let _ = r.refuse("resendAuthenticationCode", 429, "Too Many Requests: retry after 30")
+    assert r.told() == [.LoginRejected(.FloodWait { secs: 30 })]
+}
+
+test "login errors" {
+    assert login_error(400, "PHONE_CODE_EMPTY") == .CodeInvalid
+    assert login_error(420, "FLOOD_WAIT_12") == .FloodWait { secs: 12 }
+    assert login_error(420, "FLOOD_WAIT_x") == .Other { code: 420 }
+    assert login_error(429, "Too Many Requests: retry after 5") == .FloodWait { secs: 5 }
+    assert login_error(400, "retry after 5") == .Other { code: 400 }
+    assert login_error(99999999999, "") == .Other { code: 0 }
+}
+
+test "a login step that the app does not have" {
+    let r = opened()
+    r.state("WaitRegistration")
+    assert told_status(r.told(), .Error, "Telegram asked for a login step thinwire does not support yet. Cancel and use another client.")
+}
+
+test "a disconnect closes the client and keeps the session" {
+    let r = linked()
+    r.ask(.Disconnect)
+    assert r.waits() == ["close"] && r.did() == []
+    assert r.told() == [.Status { status: .NotSetUp, detail: "Telegram disconnected." }]
+    // A new connect waits for the old client.
+    r.ask(.Connect)
+    assert r.did() == [.Timer { id: TIMER_CLOSE, after_ms: 10000 }]
+    r.td("{'@type':'updateNewChat','chat':{'id':5,'title':'late'}}")
+    assert r.told() == []
+    r.state("Closed")
+    assert r.did() == [.SecretGet(API_ID), .SecretGet(API_HASH), .SecretGet(DB_KEY)]
+    assert r.told() == []
+}
+
+test "a client that does not close says so" {
+    let r = linked()
+    r.ask(.Disconnect)
+    r.ask(.Connect)
+    let _ = r.told()
+    r.wake(.Timer(TIMER_CLOSE))
+    assert r.told() == [.LoginPhase(.Failed), .Status { status: .Error, detail: "Telegram is still closing the last session. Cancel and try again." }]
+    r.state("Closed")
+    assert !r.did().contains(.SecretGet(API_ID))
+}
+
+test "an unlink logs out and deletes the mark, not the key" {
+    let r = linked()
+    r.ask(.Unlink)
+    assert r.waits() == ["logOut"] && r.did() == [.SecretDelete(SESSION)]
+    assert r.told() == [.Link(.Unlinked), .Status { status: .NotSetUp, detail: "Telegram is unlinked. This computer is logged out." }]
+    let _ = r.refuse("logOut", 500, "x")
+    assert r.waits() == ["close"]
+    r.state("Closed")
+    assert r.told() == []
+}
+
+test "a login that ends after the user cancelled it logs out" {
+    let r = opened()
+    r.state("WaitPhoneNumber")
+    r.ask(.Disconnect)
+    let _ = r.told()
+    r.state("Ready")
+    assert r.waits().contains("logOut") && r.told() == []
+    assert !r.did().contains(.SecretSet { name: SESSION, value: "tdlib-ready" })
+}
+
+test "Telegram ends the session" {
+    let r = linked()
+    r.state("LoggingOut")
+    assert r.did() == [.SecretDelete(SESSION)]
+    assert !r.told().contains(.SessionEnded)
+    r.state("Closed")
+    assert r.told().contains(.SessionEnded)
+    r.ask(.Connect)
+    assert r.did().contains(.SecretGet(API_ID))
+}
+
+test "the app closes" {
+    let r = linked()
+    r.ask(.Shutdown)
+    assert r.waits() == ["close"] && r.did() == [.Timer { id: TIMER_CLOSE, after_ms: 4000 }] && r.told() == []
+    r.ask(.Connect)
+    r.state("Closed")
+    assert r.told() == [.Stopped] && r.did() == []
+    r.ask(.Shutdown)
+    assert r.told() == []
+
+    let late = linked()
+    late.ask(.Shutdown)
+    late.wake(.Timer(TIMER_CLOSE))
+    assert late.told() == [.Stopped]
+
+    let off = idle()
+    off.ask(.Shutdown)
+    assert off.told() == [.Stopped]
+}
+
+test "a session that ends answers what the core waits for" {
+    let r = linked()
+    r.ask(.SendText { conversation: "telegram:5", topic: .None, body: "x", request: 7, reply_to: .None })
+    r.ask(.Search { conversation: .None, query: "tea", request: 8 })
+    r.ask(.OpenChat("telegram:5"))
+    r.ask(.DownloadVideo(3))
+    let _ = r.told()
+    r.ask(.Disconnect)
+    let events = r.told()
+    assert events.contains(.SendRejected { conversation: "telegram:5", request: 7 })
+    assert events.contains(.Found { request: 8, results: [] })
+    assert events.contains(.HistoryLoaded { conversation: "telegram:5", cursor: .None })
+    assert events.contains(.VideoFailed(3))
+}

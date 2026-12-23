@@ -1,0 +1,163 @@
+namespace control
+
+/// The newest revision of the Model Context Protocol that this server knows.
+const LATEST: str = "2025-06-18"
+/// The version of the program in the handshake.
+const SERVER_VERSION: str = "0.1.0"
+
+const PARSE_ERROR: i64 = -32700
+const INVALID_REQUEST: i64 = -32600
+const METHOD_NOT_FOUND: i64 = -32601
+const INVALID_PARAMS: i64 = -32602
+
+/// What the MCP server does with one line of its input.
+@derive(Eq)
+pub enum McpStep {
+    /// A notification, an empty line, or a response of the client.
+    Quiet
+    /// Write this line to stdout.
+    Say { line: str }
+    /// Send the command to the app. `mcp_answer` makes the line with its reply. `id` is the JSON of
+    /// the request id.
+    Ask { id: str, command: Command }
+}
+
+/// One line of the input of `thinwire mcp`. The server keeps no state. Only its lines go to stdout.
+pub fn mcp_line(line: str) -> McpStep {
+    if line.trim().is_empty() { return .Quiet }
+    let doc = std.json.Doc.parse(line) ?? return failure("null", PARSE_ERROR, "The line is not JSON.")
+    let root = doc.root()
+    let id: Option<str> = if root.get("id") is .Some(node) { .Some(std.text.from_utf8_lossy(node.raw_bytes())) } else { .None }
+    let method = text_of(root, "method") ?? {
+        if root.get("result") is .Some(_) { return .Quiet }
+        return failure(id ?? "null", INVALID_REQUEST, "The message has no method.")
+    }
+    let id = id ?? return .Quiet
+    let params = root.get("params")
+    match method {
+        "initialize" => success(id, hello(if params is .Some(p) { text_of(p, "protocolVersion") ?? "" } else { "" }))
+        "ping" => success(id, "{}")
+        "tools/list" => success(id, "{\"tools\":${TOOLS.replace("\n", "")}}")
+        "tools/call" => {
+            let params = params ?? return failure(id, INVALID_PARAMS, "The call has no tool name.")
+            let name = text_of(params, "name") ?? return failure(id, INVALID_PARAMS, "The call has no tool name.")
+            let none = std.json.Doc.parse("{}") ?? return .Quiet
+            match tool(name, params.get("arguments") ?? none.root()) {
+                .Ok(command) => .Ask { id, command: command.clone() }
+                .Err(.Unknown) => failure(id, INVALID_PARAMS, "This server has no such tool.")
+                .Err(.Needs(what)) => success(id, tool_text("${name} needs ${what}.", true))
+            }
+        }
+        _ => failure(id, METHOD_NOT_FOUND, "This server has tools only.")
+    }
+}
+
+/// The line with the reply of the app to `McpStep.Ask`. A picture is an image block. Another reply is
+/// its JSON as text.
+pub fn mcp_answer(id: str, result: Result<Reply, AskError>) -> str {
+    let body = match result {
+        .Err(e) => tool_text(e.text(), true)
+        .Ok(.Error { message, .. }) => tool_text(message, true)
+        .Ok(.Screenshot { width, height, pixels_per_point, png_base64 }) => {
+            let scale = "${pixels_per_point}"
+            let w = std.json.Writer.with_capacity(png_base64.len() + 300)
+            w.begin_object()
+            w.key("content")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "image")
+            w.field_str("data", png_base64)
+            w.field_str("mimeType", "image/png")
+            w.end_object()
+            w.begin_object()
+            w.field_str("type", "text")
+            w.field_str("text", "The thinwire window, ${width} x ${height} pixels, ${scale.strip_suffix(".0") ?? scale} pixels for each point.")
+            w.end_object()
+            w.end_array()
+            w.field_bool("isError", false)
+            w.end_object()
+            w.finish()
+        }
+        .Ok(reply) => tool_text(reply_line(reply), false)
+    }
+    result_line(id, body)
+}
+
+fn result_line(id: str, body: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${body}}" }
+
+fn success(id: str, body: str) -> McpStep { .Say { line: result_line(id, body) } }
+
+fn failure(id: str, code: i64, message: str) -> McpStep {
+    .Say { line: "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}}}" }
+}
+
+fn tool_text(text: str, bad: bool) -> str { "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":${bad}}" }
+
+fn hello(asked: str) -> str {
+    let version = if asked == "2024-11-05" || asked == "2025-03-26" { asked } else { LATEST }
+    "{\"protocolVersion\":\"${version}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"thinwire\",\"version\":\"${SERVER_VERSION}\"},\"instructions\":${std.json.encode(INSTRUCTIONS)}}"
+}
+
+fn text_of(node: std.json.DocNode, key: str) -> Option<str> { (node.get(key) ?? return .None).as_str() }
+
+enum NoCall {
+    Unknown
+    /// The arguments that the tool lacks.
+    Needs(str)
+}
+
+/// The command of a tool call.
+fn tool(name: str, arguments: std.json.DocNode) -> Result<Command, NoCall> {
+    let account = text_of(arguments, "account")
+    let chat = text_of(arguments, "chat")
+    let text = text_of(arguments, "text")
+    let limit = small_number(arguments, "limit")
+    let target = Target {
+        id: if arguments.get("id") is .Some(node) { node.as_u64() } else { .None }
+        name: text_of(arguments, "name")
+        index: small_number(arguments, "index")
+    }
+    match name {
+        "thinwire_status" => .Ok(.Status)
+        "thinwire_chats" => .Ok(.Chats { account, limit })
+        "thinwire_messages" => {
+            if account is .None || chat is .None { return .Err(.Needs("\"account\" and \"chat\"")) }
+            .Ok(.Messages { account: account ?? "", chat: chat ?? "", limit })
+        }
+        "thinwire_screenshot" => .Ok(.Screenshot)
+        "thinwire_send" => {
+            if account is .None || chat is .None || text is .None { return .Err(.Needs("\"account\", \"chat\", and \"text\"")) }
+            .Ok(.Send { account: account ?? "", chat: chat ?? "", text: text ?? "" })
+        }
+        "thinwire_ui_tree" => .Ok(.UiTree)
+        "thinwire_ui_click" => {
+            if target.is_none() { return .Err(.Needs("\"name\" or \"id\"")) }
+            .Ok(.UiClick { target, button: text_of(arguments, "button") })
+        }
+        "thinwire_ui_type" => .Ok(.UiType { text: text ?? return .Err(.Needs("\"text\"")), target })
+        "thinwire_ui_key" => {
+            let key = text_of(arguments, "key") ?? return .Err(.Needs("\"key\""))
+            let modifiers: Vec<str> = []
+            if arguments.get("modifiers") is .Some(list) {
+                let each = list.elems()
+                while each.next(list) is .Some(item) {
+                    if item.as_str() is .Some(word) { modifiers.push(word.clone()) }
+                }
+            }
+            .Ok(.UiKey { key, modifiers })
+        }
+        "thinwire_ui_scroll" => .Ok(.UiScroll { target, dx: scroll_points(arguments, "dx"), dy: scroll_points(arguments, "dy") })
+        _ => .Err(.Unknown)
+    }
+}
+
+/// A whole number, cut at the largest one that a request takes.
+fn small_number(node: std.json.DocNode, key: str) -> Option<u32> {
+    let n = (node.get(key) ?? return .None).as_u64() ?? return .None
+    .Some(std.num.min(n, std.u32.MAX.to_u64()).to_u32())
+}
+
+fn scroll_points(node: std.json.DocNode, key: str) -> i32 {
+    let n = (node.get(key) ?? return 0).as_i64() ?? return 0
+    std.num.clamp(n, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}

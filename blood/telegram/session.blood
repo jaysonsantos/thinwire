@@ -1,0 +1,430 @@
+/// The login, and the life of the TDLib client: open, close, unlink, and the database key.
+namespace telegram
+
+const API_ID: str = "telegram.api_id"
+const API_HASH: str = "telegram.api_hash"
+const SESSION: str = "telegram.session"
+const DB_KEY: str = "telegram.db_key"
+/// The value of the session mark.
+const SESSION_READY: str = "tdlib-ready"
+
+const TIMER_CLOSE: u64 = 1
+const TIMER_TOPICS: u64 = 2
+/// A new client waits this long for the old one.
+const CLOSE_MS: u64 = 10000
+/// The app waits this long for the client when it closes.
+const QUIT_MS: u64 = 4000
+
+const NO_CREDENTIALS: str = "telegram api credentials are missing; set a keychain override or rebuild with TELEGRAM_API_ID"
+const NO_KEYCHAIN: str = "Telegram could not start (keychain still opening)."
+
+/// The host is ready: a saved session opens by itself.
+priv fn on_start(mut a: Adapter, data_dir: str, mut out: tw.Out) {
+    a.folder = "$data_dir/${a.account.folder("tdlib")}"
+    if a.connect_on_start {
+        a.connect_on_start = false
+        connect(mut a, mut out)
+    } else {
+        out.run(.SecretGet(SESSION))
+    }
+}
+
+priv fn connect(mut a: Adapter, mut out: tw.Out) {
+    if a.folder.is_empty() {
+        a.connect_on_start = true
+        return
+    }
+    match a.stage {
+        .Off => start_client(mut a, mut out)
+        .Closing => {
+            if a.closing is .Quit { return }
+            a.again = true
+            out.run(.Timer { id: TIMER_CLOSE, after_ms: CLOSE_MS })
+        }
+        .Secrets | .Moving | .Making => {}
+        .Open => {
+            if a.broken {
+                close_client(mut a, .Cancel, mut out)
+                a.again = true
+                out.run(.Timer { id: TIMER_CLOSE, after_ms: CLOSE_MS })
+            } else if a.phase is .Some(phase) {
+                if a.authorized { out.tell(.Link(.Linked)) }
+                out.tell(.LoginPhase(phase))
+            }
+        }
+    }
+}
+
+/// Reads the secrets. TDLib starts when they are here.
+priv fn start_client(mut a: Adapter, mut out: tw.Out) {
+    forget_session(mut a)
+    a.stage = .Secrets
+    a.secrets = Secrets {}
+    a.broken = false
+    a.repaired = false
+    a.again = false
+    a.keys_due += 1
+    for name in [API_ID, API_HASH, DB_KEY] { out.run(.SecretGet(name.clone())) }
+}
+
+priv fn on_secret(mut a: Adapter, name: str, value: Option<str>, denied: bool, mut out: tw.Out) {
+    let given = if value is .Some(text) { text.trim() } else { "" }
+    let found: Option<str> = if given.is_empty() { .None } else { .Some(given) }
+    if name == SESSION {
+        a.saved = found is .Some(_)
+        if a.saved && a.stage is .Off { connect(mut a, mut out) }
+        return
+    }
+    let old = a.keys_due > 1
+    if name == DB_KEY && a.keys_due > 0 { a.keys_due -= 1 }
+    if old { return }
+    if a.stage is .Making && name == DB_KEY {
+        if !is_key(found ?? "") { return setup_failed(mut a, .Failed, NO_KEYCHAIN, .Some(0), mut out) }
+        a.secrets.db_key = .Some(found)
+        open(mut a, mut out)
+        return
+    }
+    if !(a.stage is .Secrets) { return }
+    if name == API_ID {
+        a.secrets.api_id = .Some(found)
+    } else if name == API_HASH {
+        a.secrets.api_hash = .Some(found)
+    } else if name == DB_KEY {
+        a.secrets.db_key = .Some(found)
+    } else {
+        return
+    }
+    if denied { a.secrets.denied = true }
+    if a.secrets.api_id is .None || a.secrets.api_hash is .None || a.secrets.db_key is .None { return }
+    if a.secrets.denied { return setup_failed(mut a, .Failed, NO_KEYCHAIN, .Some(0), mut out) }
+    if held_secret(a.secrets.api_id).is_empty() || held_secret(a.secrets.api_hash).is_empty() {
+        return setup_failed(mut a, .Unavailable, NO_CREDENTIALS, .None, mut out)
+    }
+    if api_number(a) <= 0 { return setup_failed(mut a, .Failed, "telegram api_id must be a number", .None, mut out) }
+    if is_key(held_secret(a.secrets.db_key)) { open(mut a, mut out) } else { new_key(mut a, mut out) }
+}
+
+priv fn held_secret(value: Option<Option<str>>) -> str {
+    match value { .Some(.Some(text)) => text.clone(), _ => "" }
+}
+
+/// The application id, or 0 when it is not a number of 32 bits.
+priv fn api_number(a: Adapter) -> i64 {
+    let value = parse_number(held_secret(a.secrets.api_id)) ?? 0
+    if value > 2147483647 { 0 } else { value }
+}
+
+/// A database key is 64 hex digits.
+priv fn is_key(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64 {
+        let b = text.byte(i)
+        if !(std.text.is_ascii_digit(b) || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F') { return false }
+    }
+    true
+}
+
+/// The client cannot run. The next `Connect` tries again.
+priv fn setup_failed(mut a: Adapter, phase: tw.LoginPhase, detail: str, code: Option<i32>, mut out: tw.Out) {
+    a.broken = true
+    a.phase = .Some(phase)
+    a.stage = if a.client { .Open } else { .Off }
+    if code is .Some(code) { out.tell(.LoginRejected(.Setup { code })) }
+    out.tell(.LoginPhase(phase))
+    status(mut out, .Error, detail)
+}
+
+/// The key of the database is lost, so its data cannot open. The folder moves aside, and it is kept.
+priv fn new_key(mut a: Adapter, mut out: tw.Out) {
+    a.stage = .Moving
+    // A move of a cancelled login still runs. A second one could take the folder of the new client.
+    if !a.moving_to.is_empty() { return }
+    let secs = if a.now > 0 { a.now / 1000 } else { 0 }
+    a.moving_to = "${a.account.folder("tdlib")}.stale-$secs"
+    out.run(.Rename { from: a.folder.clone(), to: "${a.folder}.stale-$secs" })
+}
+
+/// `ok` is false when there was no folder.
+priv fn on_renamed(mut a: Adapter, ok: bool, mut out: tw.Out) {
+    if ok && !a.moving_to.is_empty() {
+        out.tell(.Notice("Telegram data on this device could not be opened. It was moved to \"${a.moving_to}\" in the thinwire data folder and kept. Sign in again."))
+    }
+    a.moving_to = ""
+    if !(a.stage is .Moving) { return }
+    a.stage = .Making
+    a.keys_due += 1
+    out.run(.SecretMake(DB_KEY))
+}
+
+/// Every secret is here.
+priv fn open(mut a: Adapter, mut out: tw.Out) {
+    a.stage = .Open
+    if a.client { return send_parameters(mut a, mut out) }
+    a.client = true
+    out.run(.TdOpen)
+    status(mut out, .Connecting, "TDLib client started. Waiting for authorization state.")
+    // The first request also starts the updates. The log of TDLib can have message text: only fatal errors go there.
+    let w = request("setLogVerbosityLevel")
+    w.field_i64("new_verbosity_level", 0)
+    send(mut a, w, .Nothing, mut out)
+}
+
+priv fn send_parameters(mut a: Adapter, mut out: tw.Out) {
+    let w = request("setTdlibParameters")
+    w.field_bool("use_test_dc", false)
+    w.field_str("database_directory", a.folder)
+    w.field_str("files_directory", "")
+    w.field_str("database_encryption_key", held_secret(a.secrets.db_key))
+    w.field_bool("use_file_database", true)
+    w.field_bool("use_chat_info_database", true)
+    w.field_bool("use_message_database", true)
+    w.field_bool("use_secret_chats", false)
+    w.field_i64("api_id", api_number(a))
+    w.field_str("api_hash", held_secret(a.secrets.api_hash))
+    w.field_str("system_language_code", "en")
+    w.field_str("device_model", "thinwire")
+    w.field_str("system_version", "")
+    w.field_str("application_version", VERSION)
+    send(mut a, w, .Parameters, mut out)
+}
+
+/// TDLib refused its parameters. A wrong database key gets a new key one time.
+priv fn parameters_failed(mut a: Adapter, code: i64, text: str, mut out: tw.Out) {
+    if !a.repaired && wrong_key(code, text) {
+        a.repaired = true
+        return new_key(mut a, mut out)
+    }
+    setup_failed(mut a, .Failed, "Telegram could not start (error $code).", .Some(to_code(code)), mut out)
+}
+
+/// A database that another program holds is not a wrong key: its folder must stay.
+priv fn wrong_key(code: i64, text: str) -> bool {
+    let line = text.trim().ascii_lower_str()
+    if line.contains("already in use") || line.contains("lock") { return false }
+    line == "wrong database encryption key" || code == 401 && line.contains("encryption key")
+}
+
+priv fn to_code(code: i64) -> i32 {
+    if code > 2147483647 || code < -2147483648 { 0 } else { code.to_i32() }
+}
+
+/// `updateAuthorizationState`.
+priv fn on_authorization(mut a: Adapter, update: std.json.DocNode, mut out: tw.Out) {
+    let .Some(state) = field(update, "authorization_state") else { return }
+    let kind = kind_of(state)
+    if kind == "authorizationStateClosed" { return client_closed(mut a, mut out) }
+    if a.stage is .Closing {
+        // The user cancelled the login, and Telegram accepted it at the same time.
+        if kind == "authorizationStateReady" && a.new_login && !(a.closing is .Quit) { send(mut a, request("logOut"), .LogOut, mut out) }
+        return
+    }
+    if !(a.stage is .Open) { return }
+    match kind {
+        "authorizationStateWaitTdlibParameters" => send_parameters(mut a, mut out)
+        "authorizationStateWaitPhoneNumber" => {
+            a.new_login = true
+            if a.saved { drop_marker(mut a, mut out) }
+            login_step(mut a, .NeedPhone, "Telegram needs a phone number. Values stay in the secret store.", mut out)
+        }
+        "authorizationStateWaitCode" => {
+            a.new_login = true
+            if field(state, "code_info") is .Some(info) { out.tell(.CodeSent(code_via(kind_at(info, "type")))) }
+            login_step(mut a, .NeedCode, "Telegram sent a login code. Enter it here. It is not logged.", mut out)
+        }
+        "authorizationStateWaitPassword" => {
+            a.new_login = true
+            login_step(mut a, .NeedPassword, "Telegram needs the account password (two-step verification).", mut out)
+        }
+        "authorizationStateReady" => ready(mut a, mut out)
+        "authorizationStateLoggingOut" | "authorizationStateClosing" => {
+            if a.authorized {
+                a.ended = true
+                drop_marker(mut a, mut out)
+            }
+            a.authorized = false
+            status(mut out, .NotSetUp, "Telegram session closed.")
+        }
+        _ => status(mut out, .Error, "Telegram asked for a login step thinwire does not support yet. Cancel and use another client.")
+    }
+}
+
+priv fn login_step(mut a: Adapter, phase: tw.LoginPhase, detail: str, mut out: tw.Out) {
+    a.phase = .Some(phase)
+    out.tell(.LoginPhase(phase))
+    status(mut out, .Connecting, detail)
+}
+
+priv fn drop_marker(mut a: Adapter, mut out: tw.Out) {
+    a.saved = false
+    out.run(.SecretDelete(SESSION))
+}
+
+priv fn code_via(kind: str) -> tw.CodeVia {
+    match kind {
+        "authenticationCodeTypeTelegramMessage" => .TelegramApp
+        "authenticationCodeTypeSms" => .Sms
+        "authenticationCodeTypeSmsWord" | "authenticationCodeTypeSmsPhrase" => .SmsWord
+        "authenticationCodeTypeCall" | "authenticationCodeTypeFlashCall" | "authenticationCodeTypeMissedCall" => .Call
+        _ => .Other
+    }
+}
+
+priv fn ready(mut a: Adapter, mut out: tw.Out) {
+    a.authorized = true
+    a.saved = true
+    a.phase = .Some(.Ready)
+    out.run(.SecretSet { name: SESSION, value: SESSION_READY })
+    out.tell(.Link(.Linked))
+    out.tell(.LoginPhase(.Ready))
+    status(mut out, .Ready, "Telegram is ready. Loading the chat list.")
+    tell_chats(mut a, mut out)
+    load_chats(mut a, mut out)
+    catch_up(mut a, mut out)
+}
+
+/// Asks the client to close. With no client, the stage is `Off` at once.
+priv fn close_client(mut a: Adapter, why: Closing, mut out: tw.Out) {
+    a.again = false
+    if !a.client {
+        a.stage = .Off
+        a.phase = .None
+        return
+    }
+    if !(a.stage is .Closing) {
+        abandon(mut a, mut out)
+        let kind = if why is .Unlink && a.authorized { "logOut" } else { "close" }
+        send(mut a, request(kind), .LogOut, mut out)
+    }
+    a.stage = .Closing
+    a.closing = why
+    a.authorized = false
+}
+
+/// `logOut` or `close` failed: the client must close in any case.
+priv fn log_out_failed(mut a: Adapter, mut out: tw.Out) {
+    if a.stage is .Closing { send(mut a, request("close"), .Nothing, mut out) }
+}
+
+priv fn client_closed(mut a: Adapter, mut out: tw.Out) {
+    if !a.client { return }
+    a.client = false
+    let asked = a.stage is .Closing
+    a.stage = .Off
+    if asked {
+        if a.closing is .Quit { return stop(mut a, mut out) }
+        forget_session(mut a)
+        if a.again { start_client(mut a, mut out) }
+        return
+    }
+    let ended = a.ended || a.authorized
+    abandon(mut a, mut out)
+    forget_session(mut a)
+    status(mut out, .NotSetUp, "Telegram session closed.")
+    if ended { out.tell(.SessionEnded) }
+}
+
+priv fn disconnect(mut a: Adapter, mut out: tw.Out) {
+    a.connect_on_start = false
+    close_client(mut a, .Cancel, mut out)
+    status(mut out, .NotSetUp, "Telegram disconnected.")
+}
+
+/// The database key stays for the next login.
+priv fn unlink(mut a: Adapter, mut out: tw.Out) {
+    a.connect_on_start = false
+    drop_marker(mut a, mut out)
+    close_client(mut a, .Unlink, mut out)
+    out.tell(.Link(.Unlinked))
+    status(mut out, .NotSetUp, "Telegram is unlinked. This computer is logged out.")
+}
+
+priv fn shut_down(mut a: Adapter, mut out: tw.Out) {
+    close_client(mut a, .Quit, mut out)
+    if a.client {
+        out.run(.Timer { id: TIMER_CLOSE, after_ms: QUIT_MS })
+    } else {
+        stop(mut a, mut out)
+    }
+}
+
+priv fn stop(mut a: Adapter, mut out: tw.Out) {
+    a.stopped = true
+    forget_session(mut a)
+    out.tell(.Stopped)
+}
+
+/// The client did not close in time.
+priv fn close_late(mut a: Adapter, mut out: tw.Out) {
+    if !(a.stage is .Closing) { return }
+    if a.closing is .Quit { return stop(mut a, mut out) }
+    if !a.again { return }
+    a.again = false
+    out.tell(.LoginPhase(.Failed))
+    status(mut out, .Error, "Telegram is still closing the last session. Cancel and try again.")
+}
+
+priv fn submit_phone(mut a: Adapter, phone: str, mut out: tw.Out) {
+    let w = request("setAuthenticationPhoneNumber")
+    w.field_str("phone_number", phone.trim())
+    submit(mut a, w, "Telegram rejected the phone number. Check the number or Cancel.", mut out)
+}
+
+priv fn submit_code(mut a: Adapter, code: str, mut out: tw.Out) {
+    let w = request("checkAuthenticationCode")
+    w.field_str("code", code.trim())
+    submit(mut a, w, "Telegram rejected the login code. Try again or Cancel.", mut out)
+}
+
+priv fn submit_password(mut a: Adapter, password: str, mut out: tw.Out) {
+    if password.is_empty() { return }
+    let w = request("checkAuthenticationPassword")
+    w.field_str("password", password)
+    submit(mut a, w, "Telegram rejected the 2FA password. Try again or Cancel.", mut out)
+}
+
+priv fn resend_code(mut a: Adapter, mut out: tw.Out) {
+    let w = request("resendAuthenticationCode")
+    tag(mut w, "reason", "resendCodeReasonUserRequest")
+    submit(mut a, w, "", mut out)
+}
+
+/// Sends a login step. With no client, the login starts again and asks for the phone number.
+priv fn submit(mut a: Adapter, move w: std.json.Writer, detail: str, mut out: tw.Out) {
+    if !(a.stage is .Open) || a.broken { return connect(mut a, mut out) }
+    if a.authorized { return }
+    send(mut a, move w, .LoginStep(detail.clone()), mut out)
+}
+
+/// `detail` is empty for a new code: the step before is still open.
+priv fn step_failed(mut a: Adapter, code: i64, text: str, detail: str, mut out: tw.Out) {
+    out.tell(.LoginRejected(login_error(code, text)))
+    if detail.is_empty() { return }
+    out.tell(.LoginPhase(.Failed))
+    status(mut out, .Error, detail)
+}
+
+priv fn login_error(code: i64, text: str) -> tw.LoginError {
+    let line = text.trim()
+    match line {
+        "PHONE_NUMBER_INVALID" => return .PhoneInvalid
+        "PHONE_CODE_INVALID" | "PHONE_CODE_EMPTY" => return .CodeInvalid
+        "PHONE_CODE_EXPIRED" => return .CodeExpired
+        "PASSWORD_HASH_INVALID" => return .PasswordInvalid
+        _ => {}
+    }
+    if flood_wait(code, line) is .Some(secs) { return .FloodWait { secs } }
+    .Other { code: to_code(code) }
+}
+
+/// The seconds of "FLOOD_WAIT_30", or of "Too Many Requests: retry after 30" with the code 429.
+priv fn flood_wait(code: i64, line: str) -> Option<u32> {
+    let digits = ""
+    if line.starts_with("FLOOD_WAIT_") {
+        digits = line[11..].clone()
+    } else if code == 429 {
+        let at = line.find("retry after ") catch { std.NotFound {} => return .None }
+        digits = line[at + 12..].trim()
+    }
+    let secs = parse_number(digits) ?? -1
+    if secs < 0 || secs > 4294967295 { .None } else { .Some(secs.to_u32()) }
+}

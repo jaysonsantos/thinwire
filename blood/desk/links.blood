@@ -1,0 +1,95 @@
+/// Whether a link in a text is the address that opens. A label that hides the host asks first.
+namespace desk
+
+fn needs_confirm(label: str, target: str) -> bool {
+    if mail_of(label) is .Some(a) && mail_of(target) is .Some(b) && a == b { return false }
+    if !looks_like_url(label) { return true }
+    if same_bare_host(label, target) { return false }
+    plain_url(label) != plain_url(target)
+}
+
+fn has_space(text: str) -> bool {
+    for c in text.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}
+
+/// The address of an email label or a `mailto` link.
+fn mail_of(text: str) -> Option<str> {
+    let low = text.trim().ascii_lower_str()
+    if low.is_empty() || has_space(low) { return .None }
+    let at = if low.starts_with("mailto:") { low[7..].clone() } else { low }
+    if at.contains("://") || !at.contains("@") { return .None }
+    let end = std.num.min(at.find("?") ?? at.len(), at.find("#") ?? at.len())
+    let mail = at[0..end].clone()
+    if mail.is_empty() || mail.starts_with("@") || mail.ends_with("@") { .None } else { .Some(mail) }
+}
+
+fn looks_like_url(label: str) -> bool {
+    let low = label.trim().ascii_lower_str()
+    if low.is_empty() || has_space(low) || low.starts_with("mailto:") { return false }
+    if low.contains("@") && !low.contains("://") { return false }
+    low.contains("://") || low.contains(".")
+}
+
+/// The scheme and the rest of an address. `https` when it has none.
+fn parts_of(url: str) -> (str, str) {
+    let own = url.trim().clone()
+    let i = own.find("://") catch { std.NotFound {} => return ("https", own) }
+    (own[0..i].clone().ascii_lower_str(), own[i + 3..].clone())
+}
+
+/// A plain host: letters, digits, dots, and dashes. Anything else, such as "@" or a port, is none.
+fn plain_host(rest: str) -> Option<str> {
+    let host = if rest.ends_with("/") { rest[0..rest.len() - 1].clone().ascii_lower_str() } else { rest.clone().ascii_lower_str() }
+    if host.is_empty() { return .None }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-') { return .None }
+    }
+    .Some(if host.starts_with("www.") { host[4..].clone() } else { host })
+}
+
+/// The label is only a host, and the target opens a page on that host.
+fn same_bare_host(label: str, target: str) -> bool {
+    let (scheme, rest) = parts_of(label)
+    let .Some(shown) = plain_host(rest) else { return false }
+    let (to, path) = parts_of(target)
+    if !(to == "http" || to == "https") || (label.contains("://") && scheme != to) { return false }
+    let end = std.num.min(std.num.min(path.find("/") ?? path.len(), path.find("?") ?? path.len()), path.find("#") ?? path.len())
+    plain_host(path[0..end].clone()) == .Some(shown)
+}
+
+/// The address with a scheme, a lower case host, and no slash at its end.
+fn plain_url(url: str) -> str {
+    let (scheme, rest) = parts_of(url)
+    let one = if rest.ends_with("/") { rest[0..rest.len() - 1].clone() } else { rest }
+    let end = one.find("/") ?? one.len()
+    "$scheme://${one[0..end].clone().ascii_lower_str()}${one[end..]}"
+}
+
+test "a label that hides the host asks" {
+    assert !needs_confirm("https://docs.example/a", "https://docs.example/a/")
+    assert !needs_confirm("docs.example", "https://www.docs.example/start?x=1")
+    assert !needs_confirm("www.a.com", "http://a.com")
+    assert !needs_confirm("ada@a.com", "mailto:ada@a.com?subject=x")
+    assert needs_confirm("docs", "https://docs.example")
+    assert needs_confirm("http://a.com", "https://a.com/x")
+    assert needs_confirm("a.com", "https://a.com@evil.example/")
+    assert needs_confirm("a.com", "https://a.com.evil.example/")
+    assert needs_confirm("a.com/x", "https://a.com/y")
+    assert needs_confirm("ada@a.com", "mailto:eve@a.com")
+    assert needs_confirm("a.com", "https://a.com:8080/")
+}
+
+/// A label that is a host never hides another host.
+test "a bare host label opens only its own host" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let hosts: [str; 4] = ["a.com", "b.com", "a.com.b.com", "www.a.com"]
+    let tails: [str; 6] = ["", "/", "/x", "?a.com", "@b.com/", ":1/"]
+    let label = hosts[t.pick(4)]
+    let host = hosts[t.pick(4)]
+    let tail = tails[t.pick(6)]
+    let same = plain_host(label) == plain_host(host)
+    let plain = same && !tail.contains("@") && !tail.contains(":")
+    assert needs_confirm(label, "https://$host$tail") || plain
+}

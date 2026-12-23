@@ -1,0 +1,53 @@
+/// The words of the Discord adapter, as in the Rust program.
+namespace discord
+
+const TOKEN_SECRET: str = "discord.bot_token"
+const CONNECTING: str = "Discord bot inbox is loading guild channels. bot token is in the OS keychain."
+const NO_TOKEN: str = "Discord bot inbox. bot token is not in the OS keychain. Store a bot token to load guild channels. Not a personal Discord client."
+const NO_KEYCHAIN: str = "Discord bot inbox. The OS keychain did not answer. Allow access, then connect again."
+const USER_TOKEN: str = "Discord refused: Discord user-account tokens are refused. A Bearer prefix does not prove application or bot provenance or the bot scope, so it is not sent. The keychain slot accepts a bot token."
+const DISCONNECTED: str = "Discord bot inbox disconnected."
+const UNLINKED: str = "Discord is unlinked. The bot token was removed from the keychain."
+const NOT_CONNECTED: str = "Discord bot inbox is not connected. Store a bot token, then connect"
+const STILL_LOADING: str = "Discord bot inbox is still loading guild channels."
+const UNKNOWN_CHANNEL: str = "That Discord conversation is not a guild channel the bot can read. Direct messages are out of scope."
+const READ_ONLY: str = "The bot does not have Send Messages in that channel."
+const EMPTY_SEND: str = "A message needs text."
+const DELETE_FAILED: str = "Discord did not delete the message. The bot deletes only its own messages."
+const EDIT_FAILED: str = "Discord did not change the message. The bot edits only its own messages."
+const REACT_FAILED: str = "Discord did not take the reaction. The bot needs Add Reactions."
+const NOT_HANDLED: str = "command is not handled by the Discord adapter"
+
+/// Why a request to the API failed.
+@derive(Copy, Eq, Show)
+pub enum ApiError {
+    Unauthorized
+    Forbidden
+    NotFound
+    RateLimited
+    Rejected
+    Network
+}
+
+/// The error of an HTTP status that is not a success.
+pub fn ApiError.of(status: u32) -> ApiError {
+    match status {
+        401 => .Unauthorized
+        403 => .Forbidden
+        404 => .NotFound
+        429 => .RateLimited
+        _ => .Rejected
+    }
+}
+
+/// The words for the user. They have no id and no text of a message.
+pub fn ApiError.reason(e: ApiError) -> str {
+    match e {
+        .Unauthorized => "Discord rejected the bot token. Replace discord.bot_token in the OS keychain."
+        .Forbidden => "the bot does not have permission for that channel"
+        .NotFound => "Discord did not find that guild or channel"
+        .RateLimited => "Discord rate limit. Try again later"
+        .Rejected => "Discord rejected the request"
+        .Network => "network error while talking to Discord"
+    }
+}

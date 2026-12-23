@@ -1,0 +1,90 @@
+/// The picture of a notification: the picture of the chat as a circle, with the tile of its
+/// protocol in the bottom right corner. A chat with no picture gets the mark of the program.
+namespace desk
+
+const NOTE_SIDE: u32 = 256
+const NOTE_TILE: u32 = 96
+/// The corner of the tile, and the clear ring around it.
+const NOTE_CORNER: f32 = 27.0
+const NOTE_RING: f32 = 7.0
+/// The notification server reads the file late, so a file stays until this many more came.
+const NOTE_FILES: u64 = 32
+
+fn note_folder(w: Wires) -> str needs { host.Native } { std.path.join(w.h.folders().cache, "notify") }
+
+fn note_file(w: Wires, token: u64) -> str needs { host.Native } { std.path.join(note_folder(w), "picture-${token % NOTE_FILES}.png") }
+
+/// The path of the picture for a notification, or empty.
+fn App.note_picture(a: App, w: Wires, key: core.NoteKey, token: u64) -> str needs { host.Native, std.sys.Fs } {
+    let name = key.account.kind.key()
+    let mark = "${a.p.assets}/badge-$name.png"
+    let .Some(r) = a.core.find_chat(key.account, key.chat) else { return mark }
+    let face = a.core.chat(r).avatar.clone()
+    let bytes = if !face.bytes.is_empty() { face.bytes.clone() } else if !face.path.is_empty() { read_file(face.path) } else { [] }
+    if bytes.is_empty() { return mark }
+    let tile = read_file("${a.p.assets}/tile-$name.png")
+    let .Some(png) = note_png(bytes, tile) else { return mark }
+    let path = note_file(w, token)
+    std.sys.Fs.write_atomic(path, png) catch { std.sys.IoError { .. } => return mark }
+    path
+}
+
+fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MOST_BYTES) catch { std.sys.IoError { .. } => return [] }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+fn note_png(face: [u8], tile: [u8]) -> Option<Vec<u8>> {
+    let whole = decoded(face, NOTE_SIDE, NOTE_SIDE)?
+    let mark = decoded(tile, NOTE_TILE, NOTE_TILE)?
+    let pixels = with_tile(whole, mark)
+    let .Ok(png) = try image.png_encode(image.Image { w: NOTE_SIDE, h: NOTE_SIDE, pixels }) else { return .None }
+    .Some(png)
+}
+
+/// How much of a pixel is in a rounded square: 0 to 1. A corner of half the side gives a circle.
+fn in_square(x: u32, y: u32, middle: f32, half: f32, corner: f32) -> f32 {
+    let dx = std.f32.max(std.f32.abs(x.to_f32() + 0.5 - middle) - (half - corner), 0.0)
+    let dy = std.f32.max(std.f32.abs(y.to_f32() + 0.5 - middle) - (half - corner), 0.0)
+    std.f32.clamp(0.5 - (std.f32.sqrt(dx * dx + dy * dy) - corner), 0.0, 1.0)
+}
+
+fn with_tile(face: Vec<u8>, tile: Vec<u8>) -> Vec<u8> {
+    let out = face.clone()
+    let half = NOTE_SIDE.to_f32() / 2.0
+    let small = NOTE_TILE.to_f32() / 2.0
+    let middle = NOTE_SIDE.to_f32() - small
+    let from = NOTE_SIDE - NOTE_TILE
+    for y in 0..NOTE_SIDE {
+        for x in 0..NOTE_SIDE {
+            let at = (y.to_u64() * NOTE_SIDE.to_u64() + x.to_u64()) * 4
+            let top = in_square(x, y, middle, small, NOTE_CORNER)
+            if top > 0.0 && x >= from && y >= from {
+                let own = ((y - from).to_u64() * NOTE_TILE.to_u64() + (x - from).to_u64()) * 4
+                for i in 0u64..3 { out[at + i] = tile[own + i] }
+                out[at + 3] = std.f32.round(top * 255.0).to_u8()
+                continue
+            }
+            let under = in_square(x, y, half, half, half) * (1.0 - in_square(x, y, middle, small + NOTE_RING, NOTE_CORNER + NOTE_RING))
+            out[at + 3] = std.f32.round(out[at + 3].to_f32() * under).to_u8()
+        }
+    }
+    out
+}
+
+test "the picture of a notification is a circle with a tile" {
+    let red: [u8; 4] = [255, 0, 0, 255]
+    let blue: [u8; 4] = [0, 0, 255, 255]
+    let face: Vec<u8> = []
+    for _ in 0..NOTE_SIDE * NOTE_SIDE { for b in red { face.push(b) } }
+    let tile: Vec<u8> = []
+    for _ in 0..NOTE_TILE * NOTE_TILE { for b in blue { tile.push(b) } }
+    let out = with_tile(face, tile)
+    let side = NOTE_SIDE.to_u64()
+    // The corner is clear, the middle has the picture, and the bottom right has the tile.
+    assert out[3] == 0
+    let middle = (side / 2 * side + side / 2) * 4
+    assert out[middle] == 255 && out[middle + 3] == 255
+    let corner = ((side - 48) * side + side - 48) * 4
+    assert out[corner + 2] == 255 && out[corner + 3] == 255
+}

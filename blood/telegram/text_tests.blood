@@ -1,0 +1,59 @@
+namespace telegram
+
+test "ids read back, and only in one form" {
+    assert parse_chat(conversation_id(-1001234)) == .Some(-1001234)
+    assert parse_message(message_id(-5, 99)) == .Some((-5, 99))
+    for bad in ["telegram:", "telegram:+5", "telegram:007", "slack:5", "telegram:5:6", "telegram:-", "telegram:99999999999999999999"] {
+        assert parse_chat(bad) is .None
+    }
+    for bad in ["telegram:5", "telegram:5:", "telegram:5:+6", "telegram::6", "x"] {
+        assert parse_message(bad) is .None
+    }
+}
+
+test "UTF-16 offsets become bytes" {
+    let text = "a😀é b"
+    assert utf16_len(text) == 6
+    assert utf16_range(text, 1, 2) == .Some((1, 5))
+    assert utf16_range(text, 3, 1) == .Some((5, 7))
+    assert utf16_range(text, 0, 6) == .Some((0, text.len()))
+    assert utf16_range(text, 2, 1) is .None
+    assert utf16_range(text, 1, 1) is .None
+    assert utf16_range(text, 0, 7) is .None
+    assert utf16_range(text, 0, 0) is .None
+    assert utf16_range(text, -1, 2) is .None
+    assert utf16_range(text, 9223372036854775807, 9223372036854775807) is .None
+}
+
+/// Each range of whole characters goes to UTF-16 and back, and no odd range cuts a character.
+test "UTF-16 ranges round trip" (seed: u64, mut t: std.Tape) {
+    let text = t.utf8(40)
+    let cuts: Vec<u64> = [at for (at, _) in text.char_indices()]
+    cuts.push(text.len())
+    let a = cuts[t.pick(cuts.len())]
+    let b = cuts[t.pick(cuts.len())]
+    let (from, to) = if a < b { (a, b) } else { (b, a) }
+    let offset = utf16_len(text[0..from]).to_i64()
+    let length = utf16_len(text[from..to]).to_i64()
+    let expected: Option<(u64, u64)> = if from < to { .Some((from, to)) } else { .None }
+    assert utf16_range(text, offset, length) == expected
+    let (first, last) = utf16_range(text, t.pick(50).to_i64() - 5, t.pick(50).to_i64() - 5) ?? (0, text.len())
+    assert first <= last && text.is_char_boundary(first) && text.is_char_boundary(last)
+}
+
+test "an address in a text" {
+    assert web_address("example.com/x") == .Some("https://example.com/x")
+    assert web_address("example.com:443") == .Some("https://example.com:443")
+    assert web_address("http://a.example") == .Some("http://a.example")
+    assert web_address("javascript:1") is .None
+    assert web_address("tg://resolve?domain=x") is .None
+    assert web_address("mailto:a@b.example") is .None
+    assert web_address(" ") is .None
+}
+
+test "a preview is one short line" {
+    assert preview_line(" a\n\tb ") == "a b"
+    assert preview_line("é".repeat(80)) == "é".repeat(80)
+    assert preview_line("é".repeat(81)) == "${"é".repeat(80)}…"
+    assert clip("abcd", 3) == "ab…" && clip("abc", 3) == "abc"
+}

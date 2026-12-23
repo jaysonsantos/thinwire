@@ -1,0 +1,231 @@
+/// The message menu, the buttons of bots, the typing state, and "Mark as read".
+namespace telegram
+
+const FORWARD_BATCH: u64 = 100
+const TOPIC_NAME: u64 = 128
+/// The blue icon of a new topic, 0x6FB9F0.
+const TOPIC_COLOR: i64 = 7322096
+const NOT_FORWARDED: str = "Telegram did not forward the messages."
+const NOT_SAVED: str = "Telegram did not save the edit."
+
+/// The place of a message, only while the session is open.
+priv fn message_place(a: Adapter, message: str) -> Option<(i64, i64)> {
+    if a.authorized { parse_message(message) } else { .None }
+}
+
+priv fn message_fields(mut w: std.json.Writer, chat: i64, message: i64) {
+    w.field_i64("chat_id", chat)
+    w.field_i64("message_id", message)
+}
+
+/// `updateDeleteMessages` then removes the row.
+priv fn delete(mut a: Adapter, message: str, for_everyone: bool, mut out: tw.Out) {
+    let .Some((chat, id)) = message_place(a, message) else { return }
+    let w = request("deleteMessages")
+    w.field_i64("chat_id", chat)
+    numbers(mut w, "message_ids", [id])
+    w.field_bool("revoke", for_everyone)
+    send(mut a, w, .Delete { chat }, mut out)
+}
+
+priv fn react(mut a: Adapter, message: str, emoji: str, add: bool, mut out: tw.Out) {
+    let .Some((chat, id)) = message_place(a, message) else { return }
+    let w = request(if add { "addMessageReaction" } else { "removeMessageReaction" })
+    message_fields(mut w, chat, id)
+    begin(mut w, "reaction_type", "reactionTypeEmoji")
+    w.field_str("emoji", emoji)
+    w.end_object()
+    if add {
+        w.field_bool("is_big", false)
+        w.field_bool("update_recent_reactions", true)
+    }
+    send(mut a, w, .React { chat }, mut out)
+}
+
+/// Telegram says first whether the message can change.
+priv fn edit(mut a: Adapter, message: str, body: str, mut out: tw.Out) {
+    let .Some((chat, id)) = message_place(a, message) else { return }
+    let text = body.trim()
+    if text.is_empty() { return failed(mut out, chat, "Telegram does not save an empty message.") }
+    let w = request("getMessageProperties")
+    message_fields(mut w, chat, id)
+    send(mut a, w, .EditCheck { chat, message: id, body: text }, mut out)
+}
+
+priv fn edit_checked(mut a: Adapter, chat: i64, message: i64, body: str, answer: std.json.DocNode, mut out: tw.Out) {
+    if !flag_of(answer, "can_be_edited") { return failed(mut out, chat, "Telegram does not let you edit this message.") }
+    let w = request("editMessageText")
+    message_fields(mut w, chat, message)
+    begin(mut w, "input_message_content", "inputMessageText")
+    put_text(a, mut w, "text", chat, body)
+    w.field_bool("clear_draft", false)
+    w.end_object()
+    send(mut a, w, .EditSave { chat }, mut out)
+}
+
+/// The answer is the changed message.
+priv fn edited(mut a: Adapter, chat: i64, answer: std.json.DocNode, mut out: tw.Out) {
+    let id = number_of(answer, "id")
+    if id == 0 { return }
+    let mapped = map_content(answer, "content")
+    drop_links(mut a, chat, id)
+    out.tell(.Content { conversation: conversation_id(chat), message: message_id(chat, id), content: mapped.content.clone() })
+    out.tell(.Edited { conversation: conversation_id(chat), message: message_id(chat, id) })
+    if mapped.scan { find_links(mut a, chat, id, mapped.content, mut out) }
+}
+
+priv fn forward(mut a: Adapter, from: str, messages: Vec<str>, to: str, topic: tw.ForwardTo, mut out: tw.Out) {
+    let source = parse_chat(from) ?? 0
+    let target = parse_chat(to) ?? 0
+    if !a.authorized || source == 0 || target == 0 {
+        out.tell(.Failed { conversation: .Some(from.clone()), detail: NOT_FORWARDED })
+        return
+    }
+    let ids: Vec<i64> = []
+    for message in messages {
+        if parse_message(message) is .Some(place) { if place.0 == source { ids.push(place.1) } }
+    }
+    // Telegram takes the ids of a forward in their order, each one time.
+    ids.sort()
+    ids.dedup()
+    if ids.is_empty() { return failed(mut out, source, "Select a message to forward.") }
+    let job = Forwarding { from: source, to: target, ids }
+    match topic {
+        .Chat => {}
+        .Topic(.Forum(id)) => {
+            if !good_topic(.Some(.Forum(id))) { return failed(mut out, source, "Telegram cannot forward into this topic.") }
+            job.topic = .Some(.Forum(id))
+        }
+        .Topic(.Thread(_)) => return failed(mut out, source, "Telegram cannot forward into this topic.")
+        .New(name) => return new_topic(mut a, move job, name, mut out)
+    }
+    forward_batch(mut a, move job, mut out)
+}
+
+priv fn new_topic(mut a: Adapter, move job: Forwarding, name: str, mut out: tw.Out) {
+    let short = first_chars(name.trim(), TOPIC_NAME)
+    if short.is_empty() { return topic_refused(job, mut out) }
+    let w = request("createForumTopic")
+    w.field_i64("chat_id", job.to)
+    w.field_str("name", short)
+    w.field_bool("is_name_implicit", false)
+    begin(mut w, "icon", "forumTopicIcon")
+    w.field_i64("color", TOPIC_COLOR)
+    w.field_str("custom_emoji_id", "0")
+    w.end_object()
+    send(mut a, w, .NewTopic { job: move job }, mut out)
+}
+
+priv fn topic_refused(job: Forwarding, mut out: tw.Out) {
+    failed(mut out, job.from, "Telegram did not make the topic. You may not have the right to make topics in this chat.")
+}
+
+priv fn topic_made(mut a: Adapter, move job: Forwarding, answer: std.json.DocNode, mut out: tw.Out) {
+    let job = move job
+    let topic: tw.Topic = .Forum(number_of(answer, "forum_topic_id"))
+    if !good_topic(.Some(topic)) { return topic_refused(job, mut out) }
+    job.topic = .Some(topic)
+    forward_batch(mut a, move job, mut out)
+}
+
+priv fn forward_batch(mut a: Adapter, move job: Forwarding, mut out: tw.Out) {
+    let job = move job
+    let end = job.asked + FORWARD_BATCH
+    if end > job.ids.len() { end = job.ids.len() }
+    let w = request("forwardMessages")
+    w.field_i64("chat_id", job.to)
+    put_topic(mut w, job.topic)
+    w.field_i64("from_chat_id", job.from)
+    let part: Vec<i64> = [job.ids[at] for at in job.asked..end]
+    numbers(mut w, "message_ids", part)
+    w.field_bool("send_copy", false)
+    w.field_bool("remove_caption", false)
+    job.asked = end
+    send(mut a, w, .Forward { job: move job }, mut out)
+}
+
+/// `count` is how many messages of the batch went out. A message that cannot go is null in the answer.
+priv fn forwarded(mut a: Adapter, move job: Forwarding, count: u64, mut out: tw.Out) {
+    let job = move job
+    job.done += count
+    if job.asked < job.ids.len() { return forward_batch(mut a, move job, mut out) }
+    let total = job.ids.len()
+    if job.done == 0 { return failed(mut out, job.from, NOT_FORWARDED) }
+    let text = if job.done < total {
+        "${job.done} of $total messages forwarded. Telegram does not let you forward the others."
+    } else if total == 1 {
+        "Message forwarded."
+    } else {
+        "$total messages forwarded."
+    }
+    out.tell(.Notice(text))
+}
+
+/// A state for a topic that TDLib does not know goes to no chat.
+priv fn set_typing(mut a: Adapter, conversation: str, topic: Option<tw.Topic>, typing: bool, mut out: tw.Out) {
+    let chat = parse_chat(conversation) ?? 0
+    if !a.authorized || chat == 0 || !good_topic(topic) { return }
+    let w = request("sendChatAction")
+    w.field_i64("chat_id", chat)
+    put_topic(mut w, topic)
+    w.field_str("business_connection_id", "")
+    tag(mut w, "action", if typing { "chatActionTyping" } else { "chatActionCancel" })
+    send(mut a, w, .Nothing, mut out)
+}
+
+/// The data of the button is base64, as TDLib gave it.
+priv fn press(mut a: Adapter, conversation: str, message: str, data: str, mut out: tw.Out) {
+    let .Some((chat, id)) = message_place(a, message) else { return press_empty(conversation, message, mut out) }
+    let w = request("getCallbackQueryAnswer")
+    message_fields(mut w, chat, id)
+    begin(mut w, "payload", "callbackQueryPayloadData")
+    w.field_str("data", data)
+    w.end_object()
+    send(mut a, w, .Press { chat, message: id }, mut out)
+}
+
+/// A bot that does not answer is no error for the user: the answer is empty.
+priv fn press_empty(conversation: str, message: str, mut out: tw.Out) {
+    out.tell(.ButtonAnswer { conversation: conversation.clone(), message: message.clone(), text: "", alert: false, url: .None })
+}
+
+priv fn pressed(chat: i64, message: i64, answer: std.json.DocNode, mut out: tw.Out) {
+    let url = text_of(answer, "url")
+    out.tell(.ButtonAnswer {
+        conversation: conversation_id(chat)
+        message: message_id(chat, message)
+        text: text_of(answer, "text")
+        alert: flag_of(answer, "show_alert")
+        url: if url.is_empty() { .None } else { .Some(url) }
+    })
+}
+
+/// Marks a chat as read with no view of it. TDLib then sends the new count.
+priv fn mark_read(mut a: Adapter, conversation: str, mut out: tw.Out) {
+    let chat = parse_chat(conversation) ?? 0
+    if !a.authorized || chat == 0 { return }
+    let w = request("getChat")
+    w.field_i64("chat_id", chat)
+    send(mut a, w, .ReadAll { chat }, mut out)
+}
+
+priv fn read_all(mut a: Adapter, chat: i64, answer: std.json.DocNode, mut out: tw.Out) {
+    if field(answer, "last_message") is .Some(message) {
+        let w = request("viewMessages")
+        w.field_i64("chat_id", chat)
+        numbers(mut w, "message_ids", [number_of(message, "id")])
+        w.field_bool("force_read", true)
+        send(mut a, w, .Nothing, mut out)
+    }
+    if flag_of(answer, "is_marked_as_unread") {
+        let w = request("toggleChatIsMarkedAsUnread")
+        w.field_i64("chat_id", chat)
+        w.field_bool("is_marked_as_unread", false)
+        send(mut a, w, .Nothing, mut out)
+    }
+    if number_of(answer, "unread_mention_count") > 0 {
+        let w = request("readAllChatMentions")
+        w.field_i64("chat_id", chat)
+        send(mut a, w, .Nothing, mut out)
+    }
+}

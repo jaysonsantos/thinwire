@@ -1,0 +1,111 @@
+/// Fixed texts that more than one part uses. The words are the words of the Rust program.
+namespace core
+
+pub const SESSION_ENDED: str = "Your Telegram session ended. Sign in again."
+pub const CONNECTING: str = "Connecting to Telegram…"
+pub const SIGN_IN_AGAIN: str = "Signed out. Click Link to sign in again."
+pub const KEYCHAIN_FAILED: str = "The keychain could not be read. Your saved sign-in did not load. Unlock the keychain, then press Try again."
+pub const OLDER_FAILED: str = "Could not load older messages. Try again later."
+const KEY_DENIED: str = "Can't read the session key from Keychain. Allow access, then retry."
+const SIGNAL_REMOVED: str = "Signal removed this device. Link again"
+const SIGNAL_CHECK: str = "Checking Signal link…"
+const SIGNAL_RESET: str = "Signal is loading previous history."
+const SIGNAL_SETTLED: str = "Signal finished loading previous history."
+const WHATSAPP_EXPIRED: str = "WhatsApp QR codes expired. Click Get new code."
+const WHATSAPP_REQUESTED: str = "WhatsApp pairing requested."
+const WHATSAPP_ACCEPTED: str = "WhatsApp ban gate accepted. Pairing has not started."
+const WHATSAPP_LINKED: str = "WhatsApp is linked."
+const PHONE_TOO_LONG: str = "This phone number is too long. Type the country code and the number, digits only."
+
+/// The three risk texts. The gate, the README, and the review show them with no change.
+pub const RISKS: [str; 3] = [
+    "WhatsApp (unofficial Web/linked-device) and Discord (user-account / self-bot) can get the user’s personal account banned or terminated. License-clean crates do not grant Meta or Discord permission.",
+    "Do not call WhatsApp or Discord “reliable.” Unofficial WhatsApp clients and Discord user-account / self-bot paths can break or violate ToS.",
+    "“Fast and reliable” applies only to Telegram via official TDLib and Slack via official OAuth (workspace app, not a personal desktop clone). WhatsApp is experimental and Discord is bot/OAuth inbox only. The app must not market them as production messaging.",
+]
+
+pub const SIGNAL_HEADING: str = "Signal experimental client"
+pub const SIGNAL_RISK: str = "Signal: no supported third-party API, expect breakage. thinwire links as a secondary device with an unofficial client."
+pub const SIGNAL_HELPER: str = "The Signal client is AGPL-3.0 code. It runs in a separate program, thinwire-signal-helper, which starts after you accept this notice."
+pub const SIGNAL_NO_URL: str = "No provisioning URL is shown on this screen."
+pub const SIGNAL_ACCEPT: str = "I understand — Signal can break at any time"
+
+/// A number that changes when a text of a gate changes. FNV-1a, and never 0.
+fn notice_version(parts: Vec<str>) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for part in parts {
+        for i in 0..part.len() { hash = (hash ^ part.byte(i).to_u64()).wrapping_mul(0x0100_0000_01b3) }
+        hash = (hash ^ 0xff).wrapping_mul(0x0100_0000_01b3)
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+/// The version of the gate text of WhatsApp or Signal. A new text asks again.
+pub fn gate_version(kind: tw.Kind) -> u64 {
+    if kind is .Signal { notice_version([SIGNAL_HEADING, SIGNAL_RISK, SIGNAL_HELPER, SIGNAL_NO_URL, SIGNAL_ACCEPT]) }
+    else { notice_version([r.clone() for r in RISKS]) }
+}
+
+/// What happens when the user unlinks an account.
+pub fn unlink_notice(kind: tw.Kind) -> str {
+    match kind {
+        .Telegram => "thinwire logs this computer out of Telegram. Telegram deletes its data on this computer. Your Telegram account and your other devices stay."
+        .WhatsApp => "thinwire asks WhatsApp to remove this linked device. It deletes the session and the saved chats on this computer. Your WhatsApp account stays."
+        .Signal => "thinwire asks Signal to remove this linked device. It deletes the session on this computer. If your phone still shows the device, remove it there: Settings > Linked devices."
+        .Discord => "thinwire removes the bot token from the keychain. The bot stays in its servers."
+        .Slack => "thinwire removes the workspace tokens from the keychain. The Slack app stays installed in the workspace."
+    }
+}
+
+/// The text of a store that does not open.
+fn store_text(kind: tw.Kind, fault: tw.StoreFault, saved: bool) -> str {
+    let name = kind.name()
+    match fault {
+        .KeychainDenied => if saved { KEY_DENIED } else { "The keychain cannot be read. $name did not link." }
+        .WrongKey => "Can't open the saved $name session. Your old data is kept. Link again"
+        .MoveFailed => kept_text(kind)
+    }
+}
+
+fn kept_text(kind: tw.Kind) -> str {
+    "The saved ${kind.name()} session could not be moved aside. It was left in place. Nothing was deleted."
+}
+
+/// Why a helper stopped, and what the user can do.
+fn helper_error(account: tw.Account, fault: tw.HelperFault) -> UserError {
+    let name = account.label()
+    let (why, next) = match fault {
+        .Crashed => ("It stopped again each time thinwire started it.", "Click Restart on the $name account. If it stops again, reinstall thinwire.")
+        .StartFailed => ("The system did not start the helper program.", "Reinstall thinwire, then click Restart on the $name account.")
+        .VersionMismatch => ("The helper is from another thinwire version than this app.", "Reinstall thinwire, so the app and the helper have the same version.")
+        .SessionInUse => ("Another thinwire uses the $name session on this computer.", "Close the other thinwire, then click Restart on the $name account.")
+        .StillRunning => ("The last helper process did not end.", "Wait a moment, then click Restart on the $name account. If it stays, restart thinwire.")
+        .NoClient => ("This helper program has no $name client.", "Reinstall thinwire. In a local build, build the helper with its client feature.")
+    }
+    UserError { happened: "The $name helper stopped.", why, next }
+}
+
+/// Why Telegram did not take a login step.
+fn login_error(reason: Option<tw.LoginError>) -> UserError {
+    let number = "Telegram did not accept the phone number."
+    let code = "Telegram did not accept the code."
+    let stuck = "Telegram login did not advance."
+    let correct = "Correct the field, or press Cancel."
+    match reason {
+        .Some(.PhoneInvalid) => UserError { happened: number, why: "The number format is not valid.", next: "Check the number. Use + and the country code." }
+        .Some(.CodeInvalid) => UserError { happened: code, why: "The code is wrong.", next: "Type it again." }
+        .Some(.CodeExpired) => UserError { happened: code, why: "The code expired.", next: "Press Send a new code." }
+        .Some(.PasswordInvalid) => UserError { happened: "Telegram did not accept the password.", why: "The password is wrong.", next: "Type it again." }
+        .Some(.FloodWait { secs }) => {
+            let minutes = secs / 60 + if secs % 60 == 0 && secs > 0 { 0 } else { 1 }
+            let unit = if minutes == 1 { "minute" } else { "minutes" }
+            UserError { happened: "Telegram paused the login.", why: "Too many tries.", next: "Wait $minutes $unit, then try again." }
+        }
+        .Some(.Setup { code: n }) => UserError {
+            happened: "Telegram could not start.", why: "The local Telegram data could not be opened (error $n).",
+            next: "Press Add Telegram to try again. If it fails again, restart thinwire.",
+        }
+        .Some(.Other { code: n }) => UserError { happened: stuck, why: "Telegram did not accept this step (error $n).", next: correct }
+        .None => UserError { happened: stuck, why: "Telegram did not accept this step.", next: correct }
+    }
+}

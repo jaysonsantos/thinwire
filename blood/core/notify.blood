@@ -1,0 +1,246 @@
+/// The desktop notifications: which messages show, with which text, and when they go away.
+namespace core
+
+/// What a notification is about.
+@derive(Eq)
+pub struct NoteKey {
+    pub account: tw.Account
+    pub chat: str
+    pub topic: Option<tw.Topic> = .None
+}
+
+@derive(Eq)
+pub struct Note {
+    pub key: NoteKey
+    pub title: str
+    pub sender: str = ""
+    pub preview: str
+    pub count: u32 = 1
+}
+
+/// The text under the title.
+pub fn Note.body(n: Note) -> str {
+    let text = if n.sender.is_empty() { n.preview.clone() } else { "${n.sender}: ${n.preview}" }
+    if n.count > 1 { "$text (${n.count} new)" } else { text }
+}
+
+/// What the desktop does next.
+@derive(Eq)
+pub enum NoteCommand {
+    Show(Note)
+    /// New text, with no new sound.
+    Update(Note)
+    Dismiss(NoteKey)
+}
+
+struct Shown {
+    note: Note
+    saw_unread: bool = false
+}
+
+/// A message of a topic whose name is not known yet.
+struct Held {
+    account: tw.Account
+    message: tw.Message
+    earlier: u32 = 0
+    at: i64
+}
+
+pub struct Notices {
+    shown: Vec<Shown> = []
+    held: Vec<Held> = []
+    queue: Vec<NoteCommand> = []
+}
+
+const STALE_SECS: i64 = 300
+const QUEUE_LIMIT: u64 = 64
+const PREVIEW_CHARS: u64 = 120
+const HIDDEN: str = "New message"
+const HELD_LIMIT: u64 = 32
+const HELD_COUNT: u32 = 99
+const HELD_WAIT_MS: i64 = 4_000
+
+/// Takes the work for the desktop.
+pub fn Core.take_notes(mut c: Core) -> Vec<NoteCommand> { std.mem.replace(mut c.notices.queue, []) }
+
+fn content_key(n: NoteCommand) -> Option<view NoteKey> {
+    match n {
+        .Show(note) => .Some(note.key)
+        .Update(note) => .Some(note.key)
+        .Dismiss(_) => .None
+    }
+}
+
+fn Notices.push(mut n: Notices, move command: NoteCommand) {
+    n.queue.push(move command)
+    while n.queue.len() > QUEUE_LIMIT {
+        let at = n.queue.find_index { q => !(content_key(q) is .None) }
+        let .Some(i) = at else { return }
+        let _ = n.queue.try_remove(i)
+    }
+}
+
+fn Notices.drop_content(mut n: Notices, key: NoteKey) {
+    n.queue.retain { q => if content_key(q) is .Some(k) { k != key } else { true } }
+}
+
+fn Notices.dismiss(mut n: Notices, key: NoteKey) {
+    let there = n.shown.any { s => s.note.key == key }
+    if !there { return }
+    n.shown.retain { s => s.note.key != key }
+    n.drop_content(key)
+    n.push(.Dismiss(key.clone()))
+}
+
+fn Notices.keys(n: Notices) -> Vec<NoteKey> { [s.note.key.clone() for s in n.shown] }
+
+fn Notices.clear(mut n: Notices) {
+    for key in n.keys() { n.dismiss(key) }
+}
+
+fn Notices.dismiss_muted(mut n: Notices, account: tw.Account, id: str) {
+    for key in n.keys() {
+        if key.account != account { continue }
+        let topic = if key.topic is .Some(t) { tw.topic_mute_id(key.chat, t) == id } else { false }
+        if topic || key.chat == id { n.dismiss(key) }
+    }
+}
+
+/// Takes the text out of each notification that shows.
+fn Notices.hide_previews(mut n: Notices) {
+    let changed: Vec<Note> = []
+    for i in 0..n.shown.len() {
+        if n.shown[i].note.preview == HIDDEN && n.shown[i].note.sender.is_empty() { continue }
+        n.shown[i].note.preview = HIDDEN
+        n.shown[i].note.sender = ""
+        changed.push(n.shown[i].note.clone())
+    }
+    for note in changed {
+        let fresh = n.queue.any { q => if q is .Show(old) { old.key == note.key } else { false } }
+        n.drop_content(note.key)
+        n.push(if fresh { .Show(note.clone()) } else { .Update(note.clone()) })
+    }
+}
+
+/// Whether a message notifies.
+fn Core.notifies(c: Core, account: tw.Account, m: tw.Message, now: i64) -> bool {
+    if !c.prefs.notifications || c.closing || !(m.arrival is .Live) || m.outbound { return false }
+    let .Some(r) = c.find_chat(account, m.conversation) else { return false }
+    if !c.inboxes[r.inbox].session || c.mute(r).is_muted() { return false }
+    if m.topic is .Some(topic) {
+        let muted = if c.inboxes[r.inbox].topic_at(m.conversation, topic) is .Some(t) { c.inboxes[r.inbox].topics[t].muted } else { false }
+        if muted || c.mutes.contains(account, tw.topic_mute_id(m.conversation, topic)) { return false }
+    }
+    if c.window_focused {
+        if c.is_viewed(account, m.conversation, m.topic) { return false }
+        if c.other is .Some(p) && p.account == account && p.topic == m.topic {
+            let shown = if p.chat is .Some(chat) { chat == m.conversation } else { false }
+            if shown { return false }
+        }
+    }
+    m.sent_at == 0 || now / 1000 - m.sent_at <= STALE_SECS
+}
+
+fn preview_of(m: tw.Message) -> str {
+    let text = if !m.body.is_empty() { m.body.clone() }
+        else if m.photo is .Some(_) { "Photo" }
+        else if m.file is .Some(f) { f.name.clone() }
+        else { "" }
+    first_chars(text, PREVIEW_CHARS)
+}
+
+fn first_chars(text: str, limit: u64) -> str {
+    let n: u64 = 0
+    for (at, _) in text.char_indices() {
+        if n == limit { return text[0..at].clone() }
+        n += 1
+    }
+    text.clone()
+}
+
+/// A new message of a chat.
+fn Core.notify(mut c: Core, account: tw.Account, m: tw.Message, now: i64) {
+    if m.arrival is .Live && !m.outbound && m.topic is .Some(topic) && topic is .Forum(_) {
+        let waits = if c.find_chat(account, m.conversation) is .Some(r) { c.inboxes[r.inbox].topic_at(m.conversation, topic) is .None } else { false }
+        if waits {
+            c.hold(account, m, now)
+            return
+        }
+    }
+    c.show_note(account, m, now)
+}
+
+fn Core.hold(mut c: Core, account: tw.Account, m: tw.Message, now: i64) {
+    for h in mut c.notices.held {
+        if h.account == account && h.message.conversation == m.conversation && h.message.topic == m.topic {
+            h.message = m.clone()
+            if h.earlier + 1 < HELD_COUNT { h.earlier += 1 }
+            return
+        }
+    }
+    if c.notices.held.len() >= HELD_LIMIT { let _ = c.notices.held.try_remove(0) }
+    c.notices.held.push(Held { account, message: m.clone(), at: now })
+}
+
+/// Shows the held messages whose topic has a name now, or that waited long enough.
+fn Core.release_held(mut c: Core, now: i64) {
+    if c.notices.held.is_empty() { return }
+    let all = std.mem.replace(mut c.notices.held, [])
+    for h in all {
+        let .Some(topic) = h.message.topic else { continue }
+        let .Some(r) = c.find_chat(h.account, h.message.conversation) else { continue }
+        if !c.inboxes[r.inbox].session { continue }
+        let named = c.inboxes[r.inbox].topic_at(h.message.conversation, topic) is .Some(_)
+        if named || now - h.at >= HELD_WAIT_MS {
+            for _ in 0..h.earlier + 1 { c.show_note(h.account, h.message, now) }
+        } else {
+            c.notices.held.push(Held { account: h.account, message: h.message.clone(), earlier: h.earlier, at: h.at })
+        }
+    }
+}
+
+fn Core.show_note(mut c: Core, account: tw.Account, m: tw.Message, now: i64) {
+    if !c.notifies(account, m, now) { return }
+    let .Some(r) = c.find_chat(account, m.conversation) else { return }
+    let title = c.chat(r).title.clone()
+    if m.topic is .Some(topic) && c.inboxes[r.inbox].topic_at(m.conversation, topic) is .Some(t) {
+        title.push(" › ${c.inboxes[r.inbox].topics[t].name}")
+    }
+    let key = NoteKey { account, chat: m.conversation.clone(), topic: m.topic }
+    let count: u32 = 1
+    for s in c.notices.shown {
+        if s.note.key == key { count = s.note.count.saturating_add(1) }
+    }
+    let open = c.prefs.notification_preview
+    let note = Note {
+        key: key.clone(), title,
+        sender: if open && c.chat(r).group { m.sender.clone() } else { "" },
+        preview: if open { preview_of(m) } else { HIDDEN },
+        count,
+    }
+    c.notices.shown.retain { s => s.note.key != key }
+    c.notices.shown.push(Shown { note: note.clone() })
+    c.notices.drop_content(key)
+    c.notices.push(.Show(move note))
+}
+
+/// Dismisses the notifications of threads that the user read, here or on another device.
+fn Core.sync_notes(mut c: Core) {
+    let gone: Vec<NoteKey> = []
+    for i in 0..c.notices.shown.len() {
+        let key = c.notices.shown[i].note.key.clone()
+        if c.is_viewed(key.account, key.chat, key.topic) {
+            gone.push(key)
+            continue
+        }
+        let .Some(r) = c.find_chat(key.account, key.chat) else {
+            gone.push(key)
+            continue
+        }
+        let unread = c.chat(r).unread
+        if key.topic is .Some(topic) && c.inboxes[r.inbox].topic_at(key.chat, topic) is .Some(t) { unread = c.inboxes[r.inbox].topics[t].unread }
+        if !c.inboxes[r.inbox].session || (unread == 0 && c.notices.shown[i].saw_unread) { gone.push(key) }
+        else if unread > 0 { c.notices.shown[i].saw_unread = true }
+    }
+    for key in gone { c.notices.dismiss(key) }
+}

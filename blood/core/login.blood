@@ -1,0 +1,518 @@
+/// The Telegram login, and the gates and pairings of WhatsApp and Signal.
+namespace core
+
+/// The step of the Telegram login that shows.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Idle
+    NeedCredentials
+    Api
+    Connecting
+    Phone
+    Code
+    Password
+}
+
+/// The start of the saved Telegram session.
+@derive(Copy, Eq, Show)
+pub enum Resume {
+    Waiting
+    Connecting
+    Settled
+}
+
+pub struct Login {
+    pub account: tw.Account = tw.first(.Telegram)
+    pub step: Step = .Idle
+    pub busy: bool = false
+    pub notice: str = ""
+    pub via: Option<tw.CodeVia> = .None
+    pub rejection: Option<tw.LoginError> = .None
+    pub resume: Resume = .Waiting
+    pub keychain_failed: bool = false
+}
+
+/// The screen of a gate.
+@derive(Copy, Eq, Show)
+pub enum Gate {
+    Hidden
+    /// The risk text, before anything starts.
+    Notice
+    Pair
+}
+
+/// The pairing of WhatsApp or Signal. One account of each at a time.
+pub struct Linker {
+    pub account: tw.Account
+    pub gate: Gate = .Hidden
+    pub accepted: bool = false
+    pub started: bool = false
+    pub qr: str = ""
+    pub code: str = ""
+    /// The service gave no more QR codes.
+    pub exhausted: bool = false
+    pub inbox_open: bool = false
+    pub checking: bool = false
+    /// The service removed this device.
+    pub removed: bool = false
+    pub phone_note: str = ""
+    /// The running pairing, or 0. A code of another pairing does not show.
+    pub generation: u64 = 0
+    pub last: u64 = 0
+}
+
+const PHONE_MAX: u64 = 32
+
+fn place_of(kind: tw.Kind) -> u64 { if kind is .Signal { 1 } else { 0 } }
+
+/// The pairing of WhatsApp or Signal.
+pub fn Core.linker(c: Core, kind: tw.Kind) -> view Linker from { c } { c.linkers[place_of(kind)] }
+
+/// The gate that shows over the window, or none.
+pub fn Core.open_gate_kind(c: Core) -> Option<tw.Kind> {
+    if !(c.linkers[0].gate is .Hidden) { .Some(.WhatsApp) } else if !(c.linkers[1].gate is .Hidden) { .Some(.Signal) } else { .None }
+}
+
+fn Core.login_open(c: Core, kind: tw.Kind) -> bool {
+    match kind {
+        .Telegram => !(c.login.step is .Idle)
+        .WhatsApp => !(c.linkers[0].gate is .Hidden)
+        .Signal => !(c.linkers[1].gate is .Hidden)
+        _ => false
+    }
+}
+
+fn Core.missing(c: Core, account: tw.Account) -> bool {
+    if c.at(account) is .Some(i) { c.inboxes[i].helper_missing() } else { true }
+}
+
+/// Starts what the settings and the disk know: the extra accounts, the saved sessions, and the
+/// accepted gates. `saved` has the Telegram accounts with a session.
+pub fn Core.start(mut c: Core, move saved: Vec<tw.Account>) {
+    c.saved = move saved
+    for account in c.prefs.accounts.clone() { c.register(account) }
+    c.apply_order()
+    c.pane.all = c.prefs.inbox_all
+    c.linkers[0].accepted = c.prefs.whatsapp_gate_version == gate_version(.WhatsApp)
+    c.linkers[1].accepted = c.prefs.signal_notice_version == gate_version(.Signal)
+    for i in 0..c.inboxes.len() {
+        let account = c.inboxes[i].account
+        match account.kind {
+            .Telegram => {
+                let known = c.saved.contains(account)
+                if known { c.ask(account, .Connect) }
+                if account == c.login.account {
+                    c.login.resume = if known { .Connecting } else { .Settled }
+                    if known { c.status = CONNECTING }
+                }
+            }
+            .WhatsApp | .Signal => if c.linkers[place_of(account.kind)].accepted { c.ask(account, .AcceptGate) }
+            .Discord => c.ask(account, .Connect)
+            // The Slack adapter looks for its saved token by itself. A request opens the browser.
+            .Slack => ()
+        }
+    }
+}
+
+/// Opens the sign-in of an account.
+fn Core.link_account(mut c: Core, account: tw.Account) {
+    if c.at(account) is .None { return }
+    match account.kind {
+        .Telegram => {
+            c.begin_telegram(account)
+            return
+        }
+        .WhatsApp | .Signal => {
+            if c.login_open(account.kind) {
+                c.status = "Finish or cancel the open ${account.kind.name()} link first."
+            } else {
+                c.linkers[place_of(account.kind)].account = account
+                c.open_gate(account.kind)
+            }
+        }
+        .Discord => c.status = "Put the bot token of ${account.label()} in the keychain as ${account.scoped("discord.bot_token")}, then restart thinwire."
+        .Slack => c.status = "Install the Slack app in the workspace of ${account.label()} with Add Slack workspace."
+    }
+    c.select_account(account)
+}
+
+fn Core.begin_telegram(mut c: Core, account: tw.Account) {
+    if c.is_linked(account) { return }
+    if !(c.login.step is .Idle) && c.login.account != account {
+        c.status = "Finish or cancel the open Telegram sign-in first."
+        return
+    }
+    c.login = Login { account, resume: .Settled, step: .Connecting }
+    c.error = .None
+    c.ask(account, .Connect)
+    c.login_busy(CONNECTING)
+}
+
+fn Core.login_busy(mut c: Core, status: str) {
+    c.login.busy = true
+    c.login.rejection = .None
+    c.error = .None
+    c.status = status.clone()
+}
+
+/// The next login is for the first account again.
+fn Core.reset_login(mut c: Core) { c.login = Login { resume: .Settled } }
+
+fn Core.cancel_login(mut c: Core) {
+    if c.login.step is .Idle { return }
+    let account = c.login.account
+    c.reset_login()
+    c.error = .None
+    c.status = "Account linking cancelled."
+    c.ask(account, .Disconnect)
+}
+
+fn Core.open_api_keys(mut c: Core) {
+    if c.is_linked(c.login.account) { return }
+    c.login.step = .Api
+    c.login.busy = false
+    c.error = .None
+    c.status = "Advanced: custom Telegram API credentials. The keychain override wins over the publisher pair. Values are not logged."
+}
+
+fn Core.needs(mut c: Core, name: str, value: str) -> bool {
+    if !value.trim().is_empty() { return true }
+    c.set_error("Telegram login did not advance.", "The $name field is empty.", "Fill the field, or press Cancel. Values are not logged.")
+    false
+}
+
+fn Core.submit_keys(mut c: Core, id: str, hash: str) {
+    if c.login.busy || !(c.login.step is .Api) { return }
+    if !c.needs("api_id", id) || !c.needs("api_hash", hash) { return }
+    c.api_keys = .Some((id.trim().clone(), hash.trim().clone()))
+    c.ask(c.login.account, .Connect)
+    c.login_busy("Telegram: api credentials stored. Waiting for the next login step.")
+}
+
+fn Core.submit_phone(mut c: Core, phone: str) {
+    if c.login.busy || !(c.login.step is .Phone) || !c.needs("phone number", phone) { return }
+    c.ask(c.login.account, .SubmitPhone { phone: phone.trim().clone() })
+    c.login_busy("Telegram: phone stored. Waiting for a login code.")
+}
+
+fn Core.submit_code(mut c: Core, code: str) {
+    if c.login.busy || !(c.login.step is .Code) || !c.needs("login code", code) { return }
+    c.ask(c.login.account, .SubmitCode { code: code.trim().clone() })
+    c.login_busy("Telegram: login code stored. Waiting for the next step.")
+}
+
+fn Core.submit_password(mut c: Core, password: str) {
+    if c.login.busy || !(c.login.step is .Password) || password.is_empty() { return }
+    c.ask(c.login.account, .SubmitPassword { password: password.clone() })
+    c.login_busy("Telegram: password sent. Waiting for Telegram.")
+}
+
+fn Core.resend_code(mut c: Core) {
+    if c.login.busy || !(c.login.step is .Code) { return }
+    c.ask(c.login.account, .ResendCode)
+    c.login_busy("Telegram: asking for a new code.")
+}
+
+fn Core.change_number(mut c: Core) {
+    if !(c.login.step is .Code) { return }
+    c.login.step = .Phone
+    c.login.busy = false
+    c.login.via = .None
+    c.login.rejection = .None
+    c.error = .None
+    c.status = "Telegram: enter a phone number."
+}
+
+/// Try again: on the connecting step, and when the keychain did not answer.
+fn Core.reconnect_login(mut c: Core) {
+    if !(c.login.step is .Connecting) && !c.login.keychain_failed { return }
+    c.login.keychain_failed = false
+    c.ask(c.login.account, .Disconnect)
+    c.ask(c.login.account, .Connect)
+    c.login_busy(CONNECTING)
+}
+
+/// A step of Telegram for the account of the login screen.
+fn Core.login_phase(mut c: Core, i: u64, phase: tw.LoginPhase) {
+    let account = c.inboxes[i].account
+    c.login.busy = false
+    c.login.keychain_failed = false
+    if !(phase is .Failed) {
+        c.error = .None
+        c.login.rejection = .None
+    }
+    let resuming = c.login.resume is .Connecting
+    c.login.resume = .Settled
+    c.login.notice = ""
+    match phase {
+        .NeedPhone => {
+            c.login.step = .Phone
+            if resuming {
+                c.login.notice = SESSION_ENDED
+                c.status = SESSION_ENDED
+                c.forget_saved(account)
+            } else {
+                c.status = "Telegram: enter a phone number. It stays in the secret store."
+            }
+        }
+        .NeedCode => {
+            c.login.step = .Code
+            c.status = "Telegram: enter the login code. It stays in the secret store."
+        }
+        .NeedPassword => {
+            c.login.step = .Password
+            c.status = "Telegram: enter your Telegram password."
+        }
+        .Ready => {
+            c.telegram_ready(i)
+            let there = if c.at(c.pane.account) is .Some(p) { c.inboxes[p].session && !(c.pane.account.kind is .Telegram) } else { false }
+            if !there { c.show_account(account) }
+            c.error = .None
+            c.status = "Telegram is ready. Loading the chat list."
+            c.reset_login()
+        }
+        .Unavailable => {
+            c.inboxes[i].link = .Unlinked
+            c.inboxes[i].session = false
+            c.login.step = .NeedCredentials
+            c.status = "Credentials missing. Official binaries inject TELEGRAM_API_ID / TELEGRAM_API_HASH at release time. Dev: rebuild with those env vars, or set a keychain override in Advanced."
+        }
+        .Failed => {
+            c.error = .Some(login_error(c.login.rejection))
+            if c.login.rejection is .Some(.Setup { .. }) {
+                c.login.step = .Idle
+                c.ask(account, .Disconnect)
+            }
+        }
+    }
+}
+
+fn Core.telegram_ready(mut c: Core, i: u64) {
+    let account = c.inboxes[i].account
+    c.inboxes[i].link = .Linked
+    c.inboxes[i].status = .Ready
+    c.inboxes[i].session = true
+    c.inboxes[i].list_loading = true
+    if !c.saved.contains(account) { c.saved.push(account) }
+}
+
+/// A step of Telegram for an account with no login screen.
+fn Core.background_phase(mut c: Core, i: u64, phase: tw.LoginPhase) {
+    match phase {
+        .Ready => if !c.inboxes[i].session { c.telegram_ready(i) }
+        .Failed | .Unavailable => c.inboxes[i].status = .Error
+        _ => {
+            c.sign_out_telegram(i)
+            c.ask(c.inboxes[i].account, .Disconnect)
+        }
+    }
+}
+
+fn Core.sign_out_telegram(mut c: Core, i: u64) {
+    let account = c.inboxes[i].account
+    if c.inboxes[i].session { c.end_session(i) }
+    c.inboxes[i].link = .Unlinked
+    c.inboxes[i].status = .NotSetUp
+    c.inboxes[i].detail = SIGN_IN_AGAIN
+    c.forget_saved(account)
+}
+
+/// Telegram ended the session.
+fn Core.telegram_ended(mut c: Core, i: u64) {
+    let account = c.inboxes[i].account
+    if account != c.login.account || !c.inboxes[i].session {
+        c.sign_out_telegram(i)
+        return
+    }
+    c.sign_out_telegram(i)
+    if c.unlinking.any({ u => u.0 == account }) { return }
+    c.login = Login { account, resume: .Connecting }
+    c.error = .None
+    c.ask(account, .Connect)
+    c.status = SESSION_ENDED
+}
+
+/// The session of an account is gone: its saved mark and its mutes go too.
+fn Core.forget_saved(mut c: Core, account: tw.Account) {
+    c.saved.retain { a => a != account }
+    c.forget_mutes(account)
+}
+
+fn Core.forget_mutes(mut c: Core, account: tw.Account) {
+    let _ = c.mutes.forget(account)
+    c.notices.held.retain { h => h.account != account }
+}
+
+fn Core.end_pairing(mut c: Core, k: u64) {
+    c.linkers[k].generation = 0
+    c.linkers[k].qr = ""
+    c.linkers[k].code = ""
+    c.linkers[k].exhausted = false
+}
+
+/// Opens the gate of WhatsApp or Signal. An accepted Signal notice does not show again.
+fn Core.open_gate(mut c: Core, kind: tw.Kind) {
+    let k = place_of(kind)
+    let account = c.linkers[k].account
+    if c.missing(account) { return }
+    if kind is .Signal {
+        if c.is_linked(account) {
+            c.linkers[k].gate = .Notice
+            c.linkers[k].qr = ""
+            return
+        }
+        if c.linkers[k].accepted && c.linkers[k].gate is .Hidden && account.slot == 0 {
+            c.linkers[k].qr = ""
+            c.linkers[k].gate = .Pair
+            return
+        }
+    }
+    if c.linkers[k].started { c.ask(account, .CancelLink) }
+    c.end_pairing(k)
+    c.linkers[k].gate = .Notice
+    c.linkers[k].started = false
+    c.linkers[k].inbox_open = false
+    c.linkers[k].accepted = false
+    c.linkers[k].phone_note = ""
+}
+
+fn Core.accept_gate(mut c: Core, kind: tw.Kind) {
+    let k = place_of(kind)
+    if !(c.linkers[k].gate is .Notice) { return }
+    let account = c.linkers[k].account
+    if kind is .Signal && c.is_linked(account) {
+        c.linkers[k].gate = .Hidden
+        return
+    }
+    c.linkers[k].accepted = true
+    c.linkers[k].gate = .Pair
+    c.error = .None
+    c.status = if kind is .Signal { "Signal notice accepted. Linking has not started." } else { WHATSAPP_ACCEPTED }
+    c.save_gate(kind, gate_version(kind))
+    c.ask(account, .AcceptGate)
+}
+
+fn Core.save_gate(mut c: Core, kind: tw.Kind, version: u64) {
+    if kind is .Signal { c.prefs.signal_notice_version = version } else { c.prefs.whatsapp_gate_version = version }
+}
+
+fn Core.close_gate(mut c: Core, kind: tw.Kind) {
+    let k = place_of(kind)
+    if c.linkers[k].gate is .Hidden { return }
+    let account = c.linkers[k].account
+    if kind is .Signal && c.is_linked(account) {
+        c.linkers[k].gate = .Hidden
+        c.linkers[k].qr = ""
+        return
+    }
+    let begun = c.linkers[k].gate is .Pair || c.linkers[k].accepted || c.linkers[k].started
+    c.linkers[k].gate = .Hidden
+    c.linkers[k].phone_note = ""
+    if !begun {
+        c.linkers[k].account = tw.first(kind)
+        return
+    }
+    c.end_pairing(k)
+    c.linkers[k].started = false
+    c.linkers[k].inbox_open = false
+    c.linkers[k].accepted = false
+    c.linkers[k].account = tw.first(kind)
+    c.status = if kind is .Signal { "Signal linking cancelled." } else { "WhatsApp pairing cancelled." }
+    c.ask(account, .CancelLink)
+    if account.slot == 0 { c.save_gate(kind, 0) }
+}
+
+/// Asks for a code. An empty phone asks for a QR code.
+fn Core.begin_link(mut c: Core, kind: tw.Kind, phone: str) {
+    let k = place_of(kind)
+    let account = c.linkers[k].account
+    if !(c.linkers[k].gate is .Pair) || !c.linkers[k].accepted { return }
+    if (c.linkers[k].started && !c.linkers[k].exhausted) || c.missing(account) { return }
+    if std.text.char_count(phone) > PHONE_MAX {
+        c.linkers[k].phone_note = PHONE_TOO_LONG
+        return
+    }
+    c.end_pairing(k)
+    c.linkers[k].phone_note = ""
+    c.linkers[k].started = true
+    c.linkers[k].inbox_open = false
+    c.linkers[k].last += 1
+    c.linkers[k].generation = c.linkers[k].last
+    c.error = .None
+    c.status = if kind is .Signal { "Signal linking requested." } else { WHATSAPP_REQUESTED }
+    c.ask(account, .BeginLink { generation: c.linkers[k].last, phone: phone.trim().clone() })
+}
+
+/// Back to the phone field of WhatsApp.
+fn Core.link_with_phone(mut c: Core) {
+    if !(c.linkers[0].gate is .Pair) || !c.linkers[0].accepted || c.missing(c.linkers[0].account) { return }
+    if c.linkers[0].started { c.ask(c.linkers[0].account, .CancelLink) }
+    c.end_pairing(0)
+    c.linkers[0].started = false
+    c.linkers[0].phone_note = ""
+}
+
+/// Links the removed Signal device again.
+fn Core.relink(mut c: Core) {
+    let account = c.linkers[1].account
+    let .Some(i) = c.at(account) else { return }
+    let wrong = c.inboxes[i].fault is .Some(.WrongKey) && !c.inboxes[i].linked()
+    if (!c.linkers[1].removed && !wrong) || c.missing(account) { return }
+    if !c.linkers[1].accepted {
+        c.open_gate(.Signal)
+        return
+    }
+    c.linkers[1].gate = .Pair
+    c.linkers[1].started = false
+    c.error = .None
+    c.begin_link(.Signal, "")
+}
+
+fn Core.finish_link(mut c: Core, kind: tw.Kind) {
+    let k = place_of(kind)
+    let account = c.linkers[k].account
+    if kind is .Signal {
+        c.linkers[k].removed = false
+        c.linkers[k].checking = false
+    } else if c.status == WHATSAPP_REQUESTED || c.status == WHATSAPP_ACCEPTED {
+        c.status = WHATSAPP_LINKED
+    }
+    let waited = if kind is .Signal { !(c.linkers[k].gate is .Hidden) } else { c.linkers[k].gate is .Pair }
+    if !waited { return }
+    c.linkers[k].gate = .Hidden
+    c.linkers[k].started = false
+    c.end_pairing(k)
+    c.status = if kind is .Signal { "Signal is linked." } else { WHATSAPP_LINKED }
+    c.linkers[k].account = tw.first(kind)
+    if kind is .Signal { c.show_account(account) }
+}
+
+/// The helper of a pairing changed its state.
+fn Core.pairing_helper(mut c: Core, kind: tw.Kind, state: tw.HelperState) {
+    let k = place_of(kind)
+    match state {
+        .Restarting => {
+            c.linkers[k].qr = ""
+            c.linkers[k].code = ""
+        }
+        .Stopped(_) | .Missing => c.stop_pairing(k)
+        _ => ()
+    }
+}
+
+fn Core.stop_pairing(mut c: Core, k: u64) {
+    let keep = k == 0 && c.linkers[k].exhausted
+    c.end_pairing(k)
+    c.linkers[k].inbox_open = false
+    if keep { c.linkers[k].exhausted = true } else { c.linkers[k].started = false }
+}
+
+fn Core.show_code(mut c: Core, account: tw.Account, qr: str, code: str, generation: u64) {
+    let k = place_of(account.kind)
+    if !account.kind.has_helper() || c.linkers[k].account != account || generation == 0 || c.linkers[k].generation != generation { return }
+    if !qr.is_empty() {
+        c.linkers[k].qr = qr.clone()
+        c.linkers[k].exhausted = false
+    }
+    if !code.is_empty() { c.linkers[k].code = code.clone() }
+}

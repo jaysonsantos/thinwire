@@ -1,0 +1,326 @@
+/// The first screens: the start, the Telegram login, and the gates of WhatsApp and Signal.
+namespace desk
+
+const CARD_W: f32 = 400.0
+const STUB: str = "Telegram is not signed in on this computer yet."
+
+/// The middle of the window, when no thread shows there.
+fn center_screen(c: core.Core, mut u: Ui, mut p: Painter, at: ui.Rect) needs { ui.WindowHost } {
+    p.pane = 0
+    p.group(at)
+    p.fill(at, p.pal.bg, 0.0)
+    let mid = at.x + at.w / 2.0
+    match c.center() {
+        .Resuming => {
+            let y = at.y + std.f32.clamp(at.h * 0.30, 24.0, 160.0)
+            p.icon(ui.Rect.new(mid - 10.0, y, 20.0, 20.0), .Spinner, 20.0, p.pal.text2)
+            let line = if c.login.resume is .Connecting { core.CONNECTING } else { "Opening the keychain…" }
+            p.text(ui.Rect.new(at.x, y + 20.0 + M + 6.0, at.w, 18.0), line, BODY, REGULAR, p.pal.text2, .Center)
+        }
+        .KeychainFailed => {
+            let y = at.y + std.f32.clamp(at.h * 0.25, 24.0, 140.0)
+            let w = std.f32.clamp(at.w - 2.0 * L, LEAST_W, CARD_W)
+            y += note_box(mut p, mid - w / 2.0, y, w, core.KEYCHAIN_FAILED, p.pal.warn) + M
+            let bw = p.label_w("Try again", BUTTON, REGULAR) + 28.0
+            let _ = text_button(mut p, mid - bw / 2.0, y, "Try again", .Do(.ReconnectLogin), true)
+        }
+        .FirstRun => card_box(mut u, mut p, at, 0.5) { mut u, mut p, x, y, w => first_run(c, mut u, mut p, x, y, w) }
+        _ => card_box(mut u, mut p, at, 0.4) { mut u, mut p, x, y, w => login_card(c, mut u, mut p, x, y, w) }
+    }
+}
+
+/// A card in the middle of `at`, with `share` of the free height over it.
+/// A narrower column cuts its card.
+const LEAST_W: f32 = 160.0
+
+fn card_box(mut u: Ui, mut p: Painter, at: ui.Rect, share: f32, body: (mut Ui, mut Painter, f32, f32, f32) -> f32) needs { ui.WindowHost } {
+    let whole = std.f32.clamp(at.w - 2.0 * L, LEAST_W, CARD_W)
+    let w = whole - 2.0 * XL
+    p.quiet = true
+    let inner = body(mut u, mut p, 0.0, 0.0, w)
+    p.quiet = false
+    let h = inner + 2.0 * XL
+    let from = u.scroll(mut p, .Center, at, h + 2.0 * L)
+    let top = at.y + L + std.f32.round(std.f32.max(at.h - 2.0 * L - h, 0.0) * share) - from
+    let card = ui.Rect.new(std.f32.round(at.x + (at.w - whole) / 2.0), top, whole, h)
+    shadow(mut p, card, R_CARD)
+    p.frame(card, if p.pal.dark { p.pal.surface } else { p.pal.bg }, R_CARD, 1.0, p.pal.border)
+    p.lift()
+    let _ = body(mut u, mut p, card.x + XL, card.y + XL, w)
+}
+
+fn first_run(c: core.Core, mut u: Ui, mut p: Painter, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let top = y
+    protocol_tile(mut p, ui.Rect.new(x, top, 52.0, 52.0), .Telegram, .None)
+    top += 52.0 + 6.0 + M + 6.0
+    let _ = p.label(x, top, w, "Start with Telegram", DISPLAY, SEMIBOLD, p.pal.text)
+    top += 29.0 + 6.0 + S
+    let line = if u.has_keys { "Sign in with your phone number, then the login code, then optional 2FA." } else { "This build has no Telegram credentials. Open Advanced to set a keychain override." }
+    top += wrapped(mut p, x, top, w, line, SECONDARY, REGULAR, p.pal.text2) + 6.0 + L
+    wide_button(mut p, ui.Rect.new(x, top, w, 44.0), "Add Telegram", .Do(.AddTelegram), true, true)
+    top += 44.0
+    let slack = c.inboxes.find_index { b => b.account.kind is .Slack }
+    if slack is .Some(i) && !c.inboxes[i].linked() {
+        top += 6.0
+        let account = c.inboxes[i].account
+        if c.inboxes[i].status is .Connecting { let _ = text_button(mut p, x, top, "Cancel", .Do(.CancelAuthorize(account)), true) }
+        else { let _ = text_button(mut p, x, top, "Add Slack workspace", .Do(.Authorize(account)), true) }
+        top += BUTTON_H
+    }
+    top - y
+}
+
+fn code_hint(via: Option<tw.CodeVia>) -> str {
+    match via {
+        .Some(.TelegramApp) => "Telegram sent the code to your Telegram app on another device."
+        .Some(.Sms) => "Telegram sent the code by SMS."
+        .Some(.SmsWord) => "Telegram sent a word or a phrase by SMS. Type it here."
+        .Some(.Call) => "Telegram will call you with the code."
+        _ => "Enter the code Telegram sent you."
+    }
+}
+
+/// The fields of the login step that shows.
+fn login_fields(step: core.Step) -> Vec<Field> {
+    match step {
+        .Api => [.ApiId, .ApiHash]
+        .Phone => [.Phone]
+        .Code => [.Code]
+        .Password => [.Password]
+        _ => []
+    }
+}
+
+fn login_ready(c: core.Core, mut u: Ui) -> bool {
+    if c.login.busy { return false }
+    if c.login.step is .Connecting { return true }
+    for f in login_fields(c.login.step) { if u.text_of(f).trim().is_empty() { return false } }
+    true
+}
+
+fn login_card(c: core.Core, mut u: Ui, mut p: Painter, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let top = y
+    let step = c.login.step
+    protocol_tile(mut p, ui.Rect.new(x, top, 44.0, 44.0), .Telegram, .None)
+    top += 44.0 + 6.0 + M + 6.0
+    let title = match step {
+        .NeedCredentials => "Telegram API credentials missing"
+        .Api => "Advanced: custom Telegram API credentials"
+        .Password => "Two-step verification"
+        _ => "Add Telegram account"
+    }
+    top += wrapped(mut p, x, top, w, title, DISPLAY, SEMIBOLD, p.pal.text) + 6.0
+    let (number, caption): (u64, str) = match step {
+        .Phone => (1, "Step 1 of 3 · Phone")
+        .Code => (2, "Step 2 of 3 · Code")
+        .Password => (3, "Step 3 of 3 · Password")
+        _ => (0, "")
+    }
+    if number > 0 {
+        top += S
+        let card = if p.pal.dark { p.pal.surface } else { p.pal.bg }
+        for i in 0..3u64 { p.fill(ui.Rect.new(x + i.to_f32() * 26.0, top + 6.0, 22.0, 4.0), if i < number { p.pal.accent } else { mix(card, p.pal.text3, 0.35) }, 2.0) }
+        let _ = p.label(x + 3.0 * 26.0 + XS, top, w, caption, CAPTION, REGULAR, p.pal.text3)
+        top += 15.0 + 6.0
+    }
+    if !c.login.notice.is_empty() { top += M + note_box(mut p, x, top + M, w, c.login.notice, p.pal.warn) }
+    top += S
+    top += wrapped(mut p, x, top, w, "Your number and code stay on this device. They are never logged.", CAPTION, REGULAR, p.pal.text3) + 6.0 + M
+    match step {
+        .NeedCredentials => {
+            top += wrapped(mut p, x, top, w, "Credentials missing. This build has no Telegram API credentials.", BODY, REGULAR, p.pal.text) + 6.0
+            top += wrapped(mut p, x, top, w, "Rebuild it with TELEGRAM_API_ID and TELEGRAM_API_HASH in the environment, or set a keychain override in Advanced. Never commit Telegram credentials.", BODY, REGULAR, p.pal.text) + 12.0
+            let _ = text_button(mut p, x, top, "Advanced: set custom api_id / api_hash", .Do(.OpenApiKeys), true)
+            top += BUTTON_H + 6.0
+        }
+        .Api => {
+            top += wrapped(mut p, x, top, w, "Power-user override. This pair wins over a publisher inject. Help: https://my.telegram.org — API development tools.", BODY, REGULAR, p.pal.text) + 6.0
+            top += wrapped(mut p, x, top, w, "Values stay in the OS keychain or memory. They are not logged.", BODY, REGULAR, p.pal.text) + 6.0
+            top += login_field(mut u, mut p, .ApiId, "api_id", "numeric id from my.telegram.org", "API ID", false, x, top, w)
+            top += login_field(mut u, mut p, .ApiHash, "api_hash", "from my.telegram.org", "API hash", true, x, top, w)
+            top += submit(c, mut u, mut p, "Save override", .ApiHash, x, top, w)
+        }
+        .Connecting => top += submit(c, mut u, mut p, "Try again", .Phone, x, top, w)
+        .Phone => {
+            top += login_field(mut u, mut p, .Phone, "Your phone number, with + and the country code.", "+15551234567", "Phone number", false, x, top, w)
+            top += submit(c, mut u, mut p, "Send code", .Phone, x, top, w)
+        }
+        .Code => {
+            let word = c.login.via is .Some(.SmsWord)
+            top += login_field(mut u, mut p, .Code, code_hint(c.login.via), if word { "word or phrase" } else { "12345" }, "Login code", false, x, top, w)
+            top += submit(c, mut u, mut p, "Continue", .Code, x, top, w)
+            let used = link_button(mut p, x, top, "Change number", p.pal.link, .Do(.ChangeNumber))
+            if c.login.rejection is .Some(.CodeExpired) { let _ = link_button(mut p, x + used + L, top, "Send a new code", p.pal.link, .Do(.ResendCode)) }
+            top += 17.0 + 12.0
+        }
+        .Password => {
+            top += login_field(mut u, mut p, .Password, "Enter your Telegram password.", "password", "Telegram password", true, x, top, w)
+            top += submit(c, mut u, mut p, "Finish", .Password, x, top, w)
+        }
+        .Idle => ()
+    }
+    if c.error is .Some(e) {
+        top += S
+        let inner = w - 2.0 * M
+        let quiet = p.quiet
+        p.quiet = true
+        let h = error_words(mut p, e, x, top, inner)
+        p.quiet = quiet
+        p.fill(ui.Rect.new(x, top, w, h + 2.0 * S), mix(p.pal.bg, p.pal.error, 0.12), R_ROW)
+        let _ = error_words(mut p, e, x + M, top + S, inner)
+        top += h + 2.0 * S + 6.0
+    }
+    top += S
+    let _ = link_button(mut p, x, top + 7.0, "Cancel", p.pal.text2, .Do(.CancelLogin))
+    top + BUTTON_H - y
+}
+
+fn error_words(mut p: Painter, e: core.UserError, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let top = y
+    top += wrapped(mut p, x, top, w, e.happened, SECONDARY, SEMIBOLD, p.pal.error) + 6.0
+    top += wrapped(mut p, x, top, w, e.why, SECONDARY, REGULAR, p.pal.text2) + 6.0
+    top += wrapped(mut p, x, top, w, "What to do: ${e.next}", SECONDARY, REGULAR, p.pal.text2)
+    top - y
+}
+
+fn login_field(mut u: Ui, mut p: Painter, f: Field, label: str, hint: str, name: str, secret: bool, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let top = y + wrapped(mut p, x, y, w, label, SECONDARY, REGULAR, p.pal.text2) + 6.0
+    field(mut u, mut p, f, ui.Rect.new(x, top, w, 42.0), FieldLook { hint: hint.clone(), name: name.clone(), secret, pad_y: 12.0 })
+    top + 42.0 + 6.0 - y
+}
+
+/// The button that sends a step, or the wait for its answer.
+fn submit(c: core.Core, mut u: Ui, mut p: Painter, name: str, f: Field, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let top = y + S
+    if c.login.busy {
+        let at = ui.Rect.new(x, top, w, 56.0)
+        p.fill(at, p.pal.surface, R_CONTROL)
+        p.icon(ui.Rect.new(x + M, top + 20.0, 16.0, 16.0), .Spinner, 16.0, p.pal.text2)
+        let _ = p.label(x + M + 24.0, top + 20.0, w, if c.login.step is .Connecting { core.CONNECTING } else { "Waiting for Telegram…" }, SECONDARY, REGULAR, p.pal.text2)
+        return S + 56.0 + 6.0
+    }
+    wide_button(mut p, ui.Rect.new(x, top, w, 40.0), name, .Submit(f), login_ready(c, mut u), true)
+    S + 40.0 + 6.0
+}
+
+const BAN_HEADING: str = "WhatsApp: unofficial, ban risk"
+const BAN_WARN: str = "Unofficial linked-device pairing can get a personal account banned. This is not a supported messenger."
+
+/// The full window before a pairing of WhatsApp or Signal: first the risk, then the code.
+fn gate_screen(c: core.Core, mut u: Ui, mut p: Painter, kind: tw.Kind) needs { ui.WindowHost } {
+    let all = ui.Rect.new(0.0, 0.0, u.w, u.h)
+    p.pane = 0
+    p.group(all)
+    p.fill(all, p.pal.bg, 0.0)
+    let x: f32 = 8.0
+    let w = u.w - 24.0
+    p.quiet = true
+    let whole = gate_body(c, mut u, mut p, kind, x, 0.0, w)
+    p.quiet = false
+    let from = u.scroll(mut p, .Center, all, whole + 16.0)
+    let _ = gate_body(c, mut u, mut p, kind, x, 8.0 - from, w)
+    u.bar(mut p, .Center, all)
+}
+
+fn gate_body(c: core.Core, mut u: Ui, mut p: Painter, kind: tw.Kind, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let g = c.linker(kind)
+    let signal = kind is .Signal
+    let top = y
+    if g.gate is .Notice {
+        top += wrapped(mut p, x, top, w, if signal { core.SIGNAL_HEADING } else { BAN_HEADING }, HEADING, SEMIBOLD, p.pal.text) + 6.0
+        if signal {
+            top += wrapped(mut p, x, top + S, w, core.SIGNAL_RISK, BODY, REGULAR, p.pal.warn) + S + 14.0
+            top += wrapped(mut p, x, top, w, core.SIGNAL_HELPER, BODY, REGULAR, p.pal.text) + 12.0
+            top += wrapped(mut p, x, top, w, core.SIGNAL_NO_URL, BODY, REGULAR, p.pal.text) + 18.0
+        } else {
+            top += wrapped(mut p, x, top, w, BAN_WARN, BODY, REGULAR, p.pal.warn) + 14.0
+            for risk in core.RISKS { top += wrapped(mut p, x, top, w, risk, BODY, REGULAR, p.pal.text) + 12.0 }
+            top += wrapped(mut p, x, top, w, "No QR code and no pair code are shown on this screen.", BODY, REGULAR, p.pal.text) + 18.0
+        }
+        let _ = text_button(mut p, x, top, if signal { core.SIGNAL_ACCEPT } else { "I understand — this can ban my account" }, .Do(.AcceptGate(kind)), true)
+        top += BUTTON_H + 6.0
+        let _ = text_button(mut p, x, top, "Back", .Do(.CloseGate(kind)), true)
+        return top + BUTTON_H - y
+    }
+    top += wrapped(mut p, x, top, w, if signal { "Link a secondary device" } else { "Experimental pairing" }, HEADING, SEMIBOLD, p.pal.text) + 6.0
+    if signal {
+        top += wrapped(mut p, x, top, w, "The worker stays idle until you start it. The provisioning URL is not placed on the command channel.", BODY, REGULAR, p.pal.text) + 14.0
+        if c.error is .Some(e) {
+            top += wrapped(mut p, x, top, w, e.happened, BODY, REGULAR, p.pal.warn) + 6.0
+            top += wrapped(mut p, x, top, w, e.why, BODY, REGULAR, p.pal.text) + 6.0
+            top += wrapped(mut p, x, top, w, e.next, BODY, REGULAR, p.pal.text) + 14.0
+        }
+    } else {
+        top += wrapped(mut p, x, top, w, "The worker stays idle until you start it. A phone number goes to the helper one time and is not kept.", BODY, REGULAR, p.pal.text) + 14.0
+        top += wrapped(mut p, x, top, w, "Optional phone for a pair code (digits). Leave blank for a QR payload only.", BODY, REGULAR, p.pal.text) + 6.0
+        field(mut u, mut p, .LinkPhone, ui.Rect.new(x, top, 264.0, 36.0), FieldLook { hint: "15551234567", name: "Phone number for a pair code", radius: R_CONTROL, enabled: !g.started })
+        top += 42.0
+        if !g.phone_note.is_empty() { top += wrapped(mut p, x, top, w, g.phone_note, BODY, REGULAR, p.pal.warn) + 6.0 }
+    }
+    let at = c.inboxes.find_index { b => b.account == g.account }
+    let missing = if at is .Some(i) { c.inboxes[i].helper_missing() } else { true }
+    if missing { top += wrapped(mut p, x, top, w, "Needs the ${kind.name()} helper. Reinstall thinwire.", BODY, REGULAR, p.pal.warn) + 6.0 }
+    let _ = text_button(mut p, x, top, if signal { "Start Signal linking" } else { "Start experimental pairing" }, .Submit(.LinkPhone), !g.started && !missing)
+    top += BUTTON_H + 6.0
+    let stopped = if at is .Some(i) { c.inboxes[i].helper_stopped() } else { false }
+    if at is .Some(i) && !stopped && !g.started && c.inboxes[i].status is .Error && c.error is .None {
+        top += S + wrapped(mut p, x, top + S, w, c.inboxes[i].detail, BODY, REGULAR, p.pal.warn) + 6.0
+    }
+    if at is .Some(i) && c.inboxes[i].helper_stopped() {
+        top += S + wrapped(mut p, x, top + S, w, "Helper stopped.", BODY, REGULAR, p.pal.warn) + 6.0
+        if c.inboxes[i].helper_error is .Some(e) {
+            for line in ["What happened: ${e.happened}", "Why: ${e.why}", "What to do: ${e.next}", "You can also start the pairing again here."] { top += wrapped(mut p, x, top, w, line, BODY, REGULAR, p.pal.text) + 6.0 }
+        }
+    }
+    if g.exhausted {
+        top += S + wrapped(mut p, x, top + S, w, "This code expired.", BODY, REGULAR, p.pal.text) + 6.0
+        let _ = text_button(mut p, x, top, "Get new code", .Do(.BeginLink { kind, phone: "" }), true)
+        top += BUTTON_H + 6.0
+    } else if !g.qr.is_empty() {
+        let step = if signal { "Provisioning URL. Do not commit it, log it, or paste it into a ticket." } else { "On your phone, open WhatsApp > Linked devices > Link a device, then scan this code." }
+        top += S + wrapped(mut p, x, top + S, w, step, BODY, REGULAR, if signal { p.pal.warn } else { p.pal.text }) + 6.0
+        top += qr_picture(mut p, g.qr, x + std.f32.max((w - 240.0) / 2.0, 0.0), top) + 14.0
+        if signal {
+            top += wrapped(mut p, x, top, w, g.qr, CAPTION, REGULAR, p.pal.text) + 6.0
+        } else {
+            top += wrapped(mut p, x, top, w, "Scan this code only with your own phone. It links this app to the WhatsApp account that scans it.", BODY, REGULAR, p.pal.warn) + 6.0
+            top += wrapped(mut p, x, top, w, BAN_HEADING, HEADING, SEMIBOLD, p.pal.text) + 6.0
+            top += wrapped(mut p, x, top, w, BAN_WARN, BODY, REGULAR, p.pal.warn) + 6.0
+            let _ = link_button(mut p, x, top, "Link with phone number instead", p.pal.text2, .Do(.LinkWithPhone))
+            top += 23.0
+        }
+    }
+    if !g.code.is_empty() {
+        top += S + wrapped(mut p, x, top + S, w, "Pair code from the worker. Do not commit it or log it.", BODY, REGULAR, p.pal.text) + 6.0
+        top += wrapped(mut p, x, top, w, g.code, DISPLAY, SEMIBOLD, p.pal.text) + 6.0
+    }
+    top += M
+    top += wrapped(mut p, x, top, w, "Cancel returns to the shell and stops the worker task.", CAPTION, REGULAR, p.pal.text3) + 6.0
+    let _ = text_button(mut p, x, top, if signal { "Cancel linking" } else { "Cancel pairing" }, .Do(.CloseGate(kind)), true)
+    top + BUTTON_H - y
+}
+
+/// The code to scan, 240 by 240. Gives its height.
+fn qr_picture(mut p: Painter, text: str, x: f32, y: f32) -> f32 needs { ui.WindowHost } {
+    if p.quiet { return 240.0 }
+    let .Some(m) = qr.encode(text) else { return wrapped(mut p, x, y, 240.0, qr.UNDRAWN, CAPTION, REGULAR, p.pal.text3) }
+    let at = ui.Rect.new(x, y, 240.0, 240.0)
+    p.fill(at, hex(0xFFFFFF), 0.0)
+    let side = 240.0 / (m.size + 2 * qr.QUIET).to_f32()
+    p.lift()
+    for row in 0..m.size {
+        let col: u64 = 0
+        while col < m.size {
+            if !m.dark(col, row) {
+                col += 1
+                continue
+            }
+            let start = col
+            while m.dark(col, row) { col += 1 }
+            let left = x + (start + qr.QUIET).to_f32() * side
+            p.fill(ui.Rect.new(left, y + (row + qr.QUIET).to_f32() * side, (col - start).to_f32() * side, side + 0.4), hex(0x000000), 0.0)
+        }
+    }
+    p.zone(at, .Nothing, qr.LABEL, .Label)
+    240.0
+}

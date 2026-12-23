@@ -1,0 +1,127 @@
+/// The text fields: how they look, and where a letter of them is.
+namespace desk
+
+/// A field of the window and its text.
+struct Typed {
+    field: Field
+    e: Editor = Editor {}
+    /// Where its text was in the last frame.
+    at: ui.Rect = ui.Rect.zero()
+    para: u64 = 0
+    secret: bool = false
+    /// The last layout that had the field.
+    frame: u64 = 0
+}
+
+/// How a field looks.
+struct FieldLook {
+    hint: str = ""
+    name: str
+    size: f32 = BODY
+    radius: f32 = R_ROW
+    pad_x: f32 = M
+    pad_y: f32 = 9.0
+    secret: bool = false
+    lines: bool = false
+    enabled: bool = true
+}
+
+fn Ui.typed(mut u: Ui, f: Field) -> u64 {
+    for i in 0..u.fields.len() { if u.fields[i].field == f { return i } }
+    u.fields.push(Typed { field: f })
+    u.fields.len() - 1
+}
+
+/// The text of a field.
+fn Ui.text_of(mut u: Ui, f: Field) -> str {
+    let i = u.typed(f)
+    u.fields[i].e.text.clone()
+}
+
+fn Ui.set_text(mut u: Ui, f: Field, text: str) {
+    let i = u.typed(f)
+    u.fields[i].e.sync(text)
+}
+
+/// Dots in the place of a secret: one of three bytes for each letter.
+fn dots(text: str) -> str {
+    let out = ""
+    for _ in 0..std.text.char_count(text) { out.push("•") }
+    out
+}
+
+/// The place in `dots` of a byte of the text, and back.
+fn dot_at(text: str, at: u64) -> u64 { std.text.char_count(text[0..at]) * 3 }
+
+fn undot(text: str, at: u64) -> u64 {
+    let want = at / 3
+    let i: u64 = 0
+    while want > 0 && i < text.len() {
+        i += text.decode_char(i).len
+        want -= 1
+    }
+    i
+}
+
+/// Draws a field that fills `at`. Its text is the text of its editor.
+fn field(mut u: Ui, mut p: Painter, f: Field, at: ui.Rect, look: FieldLook) needs { ui.WindowHost } {
+    if p.quiet { return }
+    let on = u.field == .Some(f) && look.enabled
+    p.frame(at, p.pal.input, look.radius, if on { 2.0 } else { 1.0 }, if on { p.pal.accent } else { p.pal.border_strong })
+    p.zone_with(at, .Focus(f), .Nothing, look.name, .Field, look.enabled)
+    let i = u.typed(f)
+    u.fields[i].e.lines = look.lines
+    u.fields[i].secret = look.secret
+    u.fields[i].frame = u.frame
+    let inner = shrink(at, look.pad_x, look.pad_y)
+    let text = if look.secret { dots(u.fields[i].e.text) } else { u.fields[i].e.text.clone() }
+    let h = line_h(look.size)
+    let outer = p.clip
+    p.group(meet(ui.Rect.new(inner.x - 1.0, at.y + 2.0, inner.w + 3.0, at.h - 4.0), outer))
+    if text.is_empty() { let _ = p.label(inner.x, inner.y, inner.w, look.hint, look.size, REGULAR, p.pal.text3) }
+    let para = p.ink.lines(text, look.size, REGULAR, if look.lines { inner.w } else { 100_000.0 })
+    let at_byte = if look.secret { dot_at(u.fields[i].e.text, u.fields[i].e.at) } else { u.fields[i].e.at }
+    let (line, caret_x) = p.ink.caret(para, text, at_byte)
+    let top = inner.y
+    let left = inner.x
+    let area: Area = .Typed(f)
+    if look.lines {
+        let whole = p.ink.paras[para].h()
+        let s = u.scroll_of(area)
+        let caret_y = line.to_f32() * h
+        if u.caret_moved && on {
+            if caret_y < u.scrolls[s].at { u.scrolls[s].at = caret_y }
+            if caret_y + h > u.scrolls[s].at + inner.h { u.scrolls[s].at = caret_y + h - inner.h }
+        }
+        top -= u.scroll(mut p, area, ui.Rect.new(at.x, inner.y, at.w, inner.h), whole)
+    } else {
+        let s = u.scroll_of(area)
+        let shift = u.scrolls[s].at
+        if caret_x - shift > inner.w - 2.0 { shift = caret_x - inner.w + 2.0 }
+        if caret_x < shift { shift = caret_x }
+        u.scrolls[s].at = std.f32.clamp(shift, 0.0, std.f32.max(p.ink.paras[para].w - inner.w + 4.0, 0.0))
+        left -= u.scrolls[s].at
+    }
+    if on && u.fields[i].e.has_span() {
+        let (from, to) = u.fields[i].e.span()
+        let (a, b) = if look.secret { (dot_at(u.fields[i].e.text, from), dot_at(u.fields[i].e.text, to)) } else { (from, to) }
+        mark_span(mut p, para, text, left, top, a, b, p.pal.accent.with_alpha(0.35))
+    }
+    p.para(left, top, para, text, if look.enabled { p.pal.text } else { p.pal.text3 }, p.pal.text)
+    if on && (u.ms - u.typed_at) / 530 % 2 == 0 { p.fill(ui.Rect.new(left + caret_x - 0.5, top + line.to_f32() * h, 1.5, h), p.pal.text, 0.0) }
+    u.fields[i].at = ui.Rect.new(left, top, inner.w, inner.h)
+    u.fields[i].para = para
+    p.group(outer)
+}
+
+/// The letter of a field under the pointer.
+fn App.letter_in(mut a: App, f: Field, x: f32, y: f32) -> u64 needs { ui.WindowHost } {
+    let i = a.ui.typed(f)
+    let own = a.ui.fields[i].e.text.clone()
+    let secret = a.ui.fields[i].secret
+    let text = if secret { dots(own) } else { own.clone() }
+    let para = a.ui.fields[i].para
+    if para >= a.p.ink.paras.len() { return 0 }
+    let at = a.p.ink.letter_at(para, text, x - a.ui.fields[i].at.x, y - a.ui.fields[i].at.y)
+    if secret { undot(own, at) } else { at }
+}

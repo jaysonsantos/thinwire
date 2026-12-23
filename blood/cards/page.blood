@@ -1,0 +1,205 @@
+/// A tolerant reader of what a page or an oEmbed answer says about itself. It builds no tree.
+namespace cards
+
+const TITLE_CHARS: u64 = 300
+const DESCRIPTION_CHARS: u64 = 600
+
+/// Each value is the first one of the page, with its entities decoded.
+@derive(Eq)
+struct Said {
+    title: str = ""
+    description: str = ""
+    site: str = ""
+    /// The address of the picture, maybe relative to the page.
+    image: str = ""
+    video: bool = false
+}
+
+fn first(mut slot: str, value: str) {
+    if slot.is_empty() { slot = value.clone() }
+}
+
+/// The `og:*` and `twitter:*` tags, the plain description, and the title of a page.
+fn page(html: str) -> Said {
+    let og = Said {}
+    let twitter = Said {}
+    let description = ""
+    let kind = ""
+    let lower = html.ascii_lower_str()
+    let at: u64 = 0
+    loop {
+        let from = (lower.find_from("<meta", at) ?? break) + 5
+        let end = tag_end(html, from) ?? break
+        at = end
+        let (key, content) = meta_tag(html[from..end])
+        if content.is_empty() { continue }
+        match key {
+            "og:title" => first(mut og.title, content)
+            "og:description" => first(mut og.description, content)
+            "og:site_name" => first(mut og.site, content)
+            "og:image" | "og:image:url" | "og:image:secure_url" => first(mut og.image, content)
+            "og:type" => first(mut kind, content.ascii_lower_str())
+            "og:video" | "og:video:url" | "og:video:secure_url" => og.video = true
+            "twitter:title" => first(mut twitter.title, content)
+            "twitter:description" => first(mut twitter.description, content)
+            "twitter:image" | "twitter:image:src" => first(mut twitter.image, content)
+            "twitter:card" => if content.eq_ignore_ascii_case("player") { og.video = true }
+            "description" => first(mut description, content)
+            _ => ()
+        }
+    }
+    first(mut og.title, twitter.title)
+    if og.title.is_empty() { og.title = title_tag(html, lower) }
+    first(mut og.description, twitter.description)
+    first(mut og.description, description)
+    first(mut og.image, twitter.image)
+    if kind.starts_with("video") { og.video = true }
+    og
+}
+
+/// The text of the first `<title>` element.
+fn title_tag(html: str, lower: str) -> str {
+    let open = lower.find("<title") ?? return ""
+    let start = (tag_end(html, open + 6) ?? return "") + 1
+    let end = lower.find_from("</title", start) ?? return ""
+    decode(html[start..end].trim())
+}
+
+/// The place of the `>` that ends a tag. One inside quotes does not end it.
+fn tag_end(html: str, from: u64) -> Option<u64> {
+    let quote: u8 = 0
+    for i in from..html.len() {
+        let b = html.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' { return .Some(i) }
+    }
+    .None
+}
+
+fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13 && b != 11) }
+
+/// The name in lower case and the decoded content of a `<meta>` tag. The content is empty when the
+/// tag lacks one of them.
+fn meta_tag(tag: str) -> (str, str) {
+    let key: Option<str> = .None
+    let content: Option<str> = .None
+    let n = tag.len()
+    let at: u64 = 0
+    while at < n {
+        while at < n && (is_space(tag.byte(at)) || tag.byte(at) == '/') { at += 1 }
+        let start = at
+        while at < n && !is_space(tag.byte(at)) && tag.byte(at) != '=' && tag.byte(at) != '/' { at += 1 }
+        if start == at {
+            at += 1
+            continue
+        }
+        let name = tag[start..at].clone().ascii_lower_str()
+        while at < n && is_space(tag.byte(at)) { at += 1 }
+        let from = at
+        let to = at
+        if at < n && tag.byte(at) == '=' {
+            at += 1
+            while at < n && is_space(tag.byte(at)) { at += 1 }
+            let quote: u8 = if at < n { tag.byte(at) } else { 0 }
+            if quote == '"' || quote == '\'' {
+                at += 1
+                from = at
+                while at < n && tag.byte(at) != quote { at += 1 }
+                to = at
+                at += 1
+            } else {
+                from = at
+                while at < n && !is_space(tag.byte(at)) { at += 1 }
+                to = at
+            }
+        }
+        if key is .None && (name == "property" || name == "name" || name == "itemprop") {
+            key = .Some(tag[from..to].trim().clone().ascii_lower_str())
+        }
+        if content is .None && name == "content" { content = .Some(decode(tag[from..to].trim())) }
+    }
+    if key is .None { return ("", "") }
+    (key ?? "", content ?? "")
+}
+
+/// Decodes the entities that pages use in tags, and each numeric one. Another one stays as it is.
+fn decode(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let amp = text.find_from("&", at) ?? break
+        out.push(text[at..amp])
+        at = amp + 1
+        let end = text.find_from(";", at) ?? text.len()
+        let code: u32 = if end < text.len() && end - amp < 12 { entity(text[at..end]) } else { 0 }
+        if code == 0 {
+            out.push("&")
+        } else {
+            out.push_scalar(code)
+            at = end + 1
+        }
+    }
+    out.push(text[at..])
+    out
+}
+
+/// The character of an entity, or 0.
+fn entity(name: str) -> u32 {
+    match name {
+        "amp" => return '&'
+        "lt" => return '<'
+        "gt" => return '>'
+        "quot" => return '"'
+        "apos" => return '\''
+        "nbsp" => return 0xA0
+        _ => ()
+    }
+    let digits = name.strip_prefix("#") ?? return 0
+    let hex = digits.starts_with("x") || digits.starts_with("X")
+    if hex { digits = digits[1..].clone() }
+    let base: u32 = if hex { 16 } else { 10 }
+    let code: u32 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let digit: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() } else { ((b | 32).to_u32() + 10).saturating_sub(97) }
+        if !std.text.is_ascii_hexdigit(b) || digit >= base { return 0 }
+        code = code * base + digit
+        if code > 0x10FFFF { return 0 }
+    }
+    if code >= 0xD800 && code <= 0xDFFF { 0 } else { code }
+}
+
+/// An oEmbed answer, or none when it is not JSON.
+fn oembed(json: str) -> Option<Said> {
+    let doc = std.json.Doc.parse(json) ?? return .None
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    .Some(Said {
+        title: word(root, "title")
+        description: word(root, "author_name")
+        site: word(root, "provider_name")
+        image: word(root, "thumbnail_url")
+        video: word(root, "type") == "video"
+    })
+}
+
+fn word(node: std.json.DocNode, key: str) -> str { (node.get(key) ?? return "").as_str() ?? "" }
+
+/// White space, line breaks included, is one space, and the text has `most` characters at most.
+fn one_line(text: str, most: u64) -> str { clip(std.text.join(text.split_whitespace(), " "), most) }
+
+fn clip(text: str, most: u64) -> str {
+    if text.char_count() <= most { return text.clone() }
+    let out = ""
+    let left = most
+    for c in text.chars() {
+        if left <= 1 { break }
+        out.push_char(c)
+        left -= 1
+    }
+    out.push("…")
+    out
+}

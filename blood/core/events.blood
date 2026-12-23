@@ -1,0 +1,580 @@
+/// What the adapters tell.
+namespace core
+
+/// Takes one event of an adapter. `now` is in Unix milliseconds.
+pub fn Core.apply(mut c: Core, move tell: tw.Tell, now: i64) {
+    let account = tell.account
+    let .Some(i) = c.at(account) else { return }
+    if of_session(tell.event) && !c.inboxes[i].session && !(account == tw.first(.Signal) && of_retained(tell.event)) { return }
+    let live: Option<tw.Message> = if tell.event is .Message { message } && message.arrival is .Live { .Some(message.clone()) } else { .None }
+    c.take(i, move tell.event, now)
+    if live is .Some(m) { c.notify(account, m, now) }
+}
+
+/// Runs what depends on the time, and what follows from the events before it.
+/// The app calls it after a group of events, and when `next_wake` is over.
+pub fn Core.tick(mut c: Core, now: i64) {
+    c.expire_sends(now)
+    for b in mut c.inboxes {
+        keep(mut b.typing) { t => now - t.at < TYPING_SHOW_MS }
+        if !b.notice.is_empty() && b.linked() && now - b.notice_at >= NOTICE_MS { b.notice = "" }
+    }
+    if c.button_notice is .Some(n) && !n.alert && now - n.at >= BUTTON_NOTICE_MS { c.button_notice = .None }
+    c.finish_unlinks(now)
+    c.release_held(now)
+    if c.jump is .Some(_) { c.continue_jump(now) }
+    c.settle(now)
+    c.send_due_searches(now)
+}
+
+/// A note of a linked account shows this long.
+pub const NOTICE_MS: i64 = 6_000
+/// The text of a bot button shows this long.
+const BUTTON_NOTICE_MS: i64 = 5_000
+
+/// Brings the parts that follow from the rest up to date.
+fn Core.settle(mut c: Core, now: i64) {
+    c.check_split()
+    c.sync_viewed()
+    c.sync_timeouts()
+    c.sync_notes()
+    c.sync_search(now)
+}
+
+fn sooner(mut best: Option<i64>, at: i64) {
+    best = if best is .Some(b) && b <= at { .Some(b) } else { .Some(at) }
+}
+
+/// The time of the next `tick` that changes something, or none.
+pub fn Core.next_wake(c: Core) -> Option<i64> {
+    let best: Option<i64> = .None
+    for b in c.inboxes {
+        for s in b.sends {
+            if s.expired is .Some(at) { sooner(mut best, at + EXPIRED_KEEP_MS) } else { sooner(mut best, s.since + SEND_TIMEOUT_MS) }
+        }
+        for u in b.unconfirmed { sooner(mut best, u.at + SEND_TIMEOUT_MS) }
+        for t in b.typing { sooner(mut best, t.at + TYPING_SHOW_MS) }
+        if !b.notice.is_empty() && b.linked() { sooner(mut best, b.notice_at + NOTICE_MS) }
+    }
+    if c.button_notice is .Some(n) && !n.alert { sooner(mut best, n.at + BUTTON_NOTICE_MS) }
+    for u in c.unlinking { sooner(mut best, u.1 + UNLINK_WAIT_MS) }
+    for h in c.notices.held { sooner(mut best, h.at + HELD_WAIT_MS) }
+    if c.pane.found.due is .Some(at) { sooner(mut best, at) }
+    if c.pane.chat_found.due is .Some(at) { sooner(mut best, at) }
+    if c.other is .Some(p) {
+        if p.found.due is .Some(at) { sooner(mut best, at) }
+        if p.chat_found.due is .Some(at) { sooner(mut best, at) }
+    }
+    if c.jump is .Some(_) && c.open_thread(c.pane) is .Some(at) {
+        let page = c.inboxes[at.0].threads[at.1].page
+        if !page.loading && page.retry_at > 0 { sooner(mut best, page.retry_at) }
+    }
+    best
+}
+
+/// An event that has no meaning when the account has no session.
+fn of_session(e: tw.Event) -> bool {
+    match e {
+        .Status { .. } | .Link { .. } | .SessionEnded | .Stopped | .Helper { .. } | .StoreAccess { .. } => false
+        .LoginPhase { .. } | .LoginRejected { .. } | .CodeSent { .. } | .Qr { .. } | .PairCode { .. } => false
+        .Failed { .. } | .Notice { .. } => false
+        _ => true
+    }
+}
+
+/// An event of a chat of a previous Signal number.
+fn of_retained(e: tw.Event) -> bool {
+    match e {
+        .Chat { chat } => retained_slot(chat.id) is .Some(_)
+        .Message { message } => retained_slot(message.conversation) is .Some(_)
+        .ChatRemoved { conversation } => retained_slot(conversation) is .Some(_)
+        .ChatAvatar { conversation, .. } => retained_slot(conversation) is .Some(_)
+        .HistoryLoaded { conversation, .. } => retained_slot(conversation) is .Some(_)
+        .PhotoReady { .. } | .PhotoFailed { .. } => true
+        _ => false
+    }
+}
+
+fn Core.take(mut c: Core, i: u64, move event: tw.Event, now: i64) {
+    let account = c.inboxes[i].account
+    match move event {
+        .Status { status, detail } => c.set_status(i, status, detail)
+        .Link { state } => c.set_link(i, state, now)
+        .SessionEnded => {
+            if account.kind is .Telegram { c.telegram_ended(i) } else {
+                c.forget_mutes(account)
+                if account == tw.first(.Signal) { c.publish = .None }
+                if account.kind is .Signal && c.linkers[1].account == account {
+                    c.linkers[1].removed = true
+                    c.linkers[1].checking = false
+                }
+            }
+        }
+        .Stopped => c.inboxes[i].stopped = true
+        .Helper { state } => c.set_helper(i, state)
+        .StoreAccess { fault } => c.set_fault(i, fault, now)
+        .LoginPhase { phase } => if account == c.login.account && !(c.login.step is .Idle && c.login.resume is .Settled) { c.login_phase(i, phase) } else { c.background_phase(i, phase) }
+        .LoginRejected { error } => c.login.rejection = .Some(error)
+        .CodeSent { via } => c.login.via = .Some(via)
+        .Qr { code, generation } => c.show_code(account, code, "", generation)
+        .PairCode { code, generation } => c.show_code(account, "", code, generation)
+        .ChatListLoaded => c.inboxes[i].list_loading = false
+        .Chat { chat } => c.upsert_chat(i, move chat)
+        .ChatRemoved { conversation } => c.drop_chat(i, conversation)
+        .ChatAvatar { conversation, avatar } => {
+            if c.inboxes[i].chat_at(conversation) is .Some(j) {
+                if !avatar.bytes.is_empty() { c.inboxes[i].chats[j].avatar.bytes = avatar.bytes.clone() }
+                if !avatar.path.is_empty() { c.inboxes[i].chats[j].avatar.path = avatar.path.clone() }
+            }
+        }
+        .ChatStatus { conversation, status } => {
+            let n = c.inboxes[i].ensure_note(conversation)
+            c.inboxes[i].notes[n].status = status
+        }
+        .Members { conversation, members } => {
+            let n = c.inboxes[i].ensure_note(conversation)
+            c.inboxes[i].notes[n].members = .Some(move members)
+        }
+        .SenderAvatar { conversation, sender, avatar } => c.note_sender(i, conversation, sender, move avatar)
+        .Topic { topic } => c.upsert_topic(i, move topic)
+        .Message { message } => c.receive(i, move message, now)
+        .Replaced { conversation, old, message } => {
+            let before = c.delivery_of(i, conversation, old)
+            c.note_failure(i, before, message, now)
+            c.observe_send(i, message, old, now)
+            c.remove_rows(i, conversation, [old.clone()])
+            c.upsert_row(i, move message)
+        }
+        .Content { conversation, message, content } => c.set_content(i, conversation, message, move content)
+        .Edited { conversation, message } => {
+            if c.inboxes[i].message_at(conversation, message) is .Some(at) { c.inboxes[i].threads[at.0].rows[at.1].edited = true }
+        }
+        .Buttons { conversation, message, keyboard } => {
+            if c.inboxes[i].message_at(conversation, message) is .Some(at) { c.inboxes[i].threads[at.0].rows[at.1].keyboard = move keyboard }
+        }
+        .ButtonAnswer { conversation, message, text, alert, url } => c.button_answer(account, conversation, message, text, alert, url, now)
+        .ReplyButtons { conversation, keyboard } => {
+            let n = c.inboxes[i].ensure_note(conversation)
+            c.inboxes[i].notes[n].keyboard = move keyboard
+        }
+        .Reactions { conversation, message, reactions } => {
+            if c.inboxes[i].message_at(conversation, message) is .Some(at) { c.inboxes[i].threads[at.0].rows[at.1].reactions = move reactions }
+        }
+        .Removed { conversation, messages } => c.remove_rows(i, conversation, messages)
+        .Delivery { conversation, message, delivery } => {
+            c.set_delivery(i, conversation, message, delivery, now)
+            if !(delivery is .Pending) { c.confirm(i, message) }
+        }
+        .OutboxRead { conversation, last } => c.note_read(i, conversation, last)
+        .Typing { conversation, topic, who, sender, typing } => {
+            keep(mut c.inboxes[i].typing) { t => !(t.chat == conversation && t.topic == topic && t.who == who) }
+            if typing { c.inboxes[i].typing.push(Typist { chat: conversation, topic, who, name: sender, at: now }) }
+        }
+        .SendAccepted { conversation, request } => c.send_accepted(i, conversation, request, now)
+        .SendRejected { conversation, request } => c.send_rejected(i, conversation, request, now)
+        .HistoryLoaded { conversation, cursor } => {
+            keep(mut c.inboxes[i].opening) { o => o != conversation }
+            if cursor is .Some(_) {
+                let t = c.inboxes[i].ensure_thread(conversation, .None)
+                c.inboxes[i].threads[t].page.cursor = cursor
+            }
+            c.continue_jump(now)
+        }
+        .OlderLoaded { conversation, topic, before, more, note, cursor } => {
+            if c.inboxes[i].thread_at(conversation, topic) is .Some(t) {
+                let oldest = if c.inboxes[i].threads[t].rows.is_empty() { "" } else { c.inboxes[i].threads[t].rows[0].id.clone() }
+                c.inboxes[i].threads[t].page.settle(before, oldest, more, note is .Some(_), cursor, now)
+            }
+            c.continue_jump(now)
+        }
+        .PhotoReady { file, path, bytes } => c.inboxes[i].photo_ready(file, path, bytes)
+        .PhotoFailed { file } => c.inboxes[i].photo_failed(file)
+        .VoiceReady { file, path } => c.inboxes[i].voice_done(file, path, .None)
+        .VoiceFailed { file, stop } => c.inboxes[i].voice_done(file, "", .Some(stop))
+        .VideoReady { file, path } => c.inboxes[i].video_done(file, path)
+        .VideoFailed { file } => c.inboxes[i].video_done(file, "")
+        .FileReady { file, path } => c.inboxes[i].file_done(file, path)
+        .FileFailed { file } => c.inboxes[i].file_done(file, "")
+        .Found { request, results } => c.note_found(account, request, results)
+        .Failed { conversation, detail } => c.command_failed(i, conversation, detail)
+        .Notice { text } => {
+            c.notice_serial += 1
+            c.inboxes[i].notice = text
+            c.inboxes[i].notice_serial = c.notice_serial
+            c.inboxes[i].notice_at = now
+        }
+    }
+}
+
+fn Core.command_failed(mut c: Core, i: u64, chat: Option<str>, detail: str) {
+    c.stop_spinners(i, chat)
+    c.set_error("${c.inboxes[i].account.label()}: the last action did not finish.", detail, "Try again. The inbox stays open.")
+}
+
+/// A line that is about the chats of previous Signal numbers, not about the account.
+fn Core.retained_line(mut c: Core, i: u64, detail: str) -> bool {
+    if !(c.inboxes[i].account.kind is .Signal) { return false }
+    let first = c.inboxes[i].account.slot == 0
+    if detail == PREVIOUS_ACCOUNT {
+        if first {
+            let live: Vec<str> = [row.id.clone() for row in c.inboxes[i].chats if retained_slot(row.id) is .None]
+            for id in live { c.drop_chat(i, id) }
+        }
+        return true
+    }
+    if detail == SIGNAL_RESET {
+        if first { c.publish = .Some([]) }
+        return true
+    }
+    if detail == SIGNAL_SETTLED {
+        if first { c.settle_retained(i) }
+        return true
+    }
+    if !detail.starts_with(RETAINED_UNREADABLE) || detail.len() <= RETAINED_UNREADABLE.len() + 1 { return false }
+    let .Some(slot) = count_of(detail[RETAINED_UNREADABLE.len() + 1..]) else { return false }
+    if first { c.note_slot(slot, false) }
+    true
+}
+
+fn Core.settle_retained(mut c: Core, i: u64) {
+    let old = std.mem.replace(mut c.publish, .None)
+    if old is .Some(published) {
+        let stale: Vec<u32> = [r.slot for r in c.retained if !published.contains(r.slot)]
+        for slot in stale {
+            let ids: Vec<str> = [row.id.clone() for row in c.inboxes[i].chats if retained_slot(row.id) == .Some(slot)]
+            for id in ids { c.drop_chat(i, id) }
+            c.retained.retain { r => r.slot != slot }
+        }
+    }
+    if c.pane.retained is .Some(slot) && !c.retained.any({ r => r.slot == slot }) {
+        c.pane.retained = .None
+        c.pane.chat = .None
+        c.ensure_selection()
+    }
+}
+
+/// The highest slot is the newest previous number. It shows first.
+fn Core.note_slot(mut c: Core, slot: u32, readable: bool) {
+    edit(mut c.publish) { seen => if !seen.contains(slot) { seen.push(slot) } }
+    for r in mut c.retained {
+        if r.slot == slot {
+            r.readable = readable
+            return
+        }
+    }
+    c.retained.push(Retained { slot, readable })
+    c.retained.sort_by { a, b => b.slot.cmp(a.slot) }
+}
+
+fn Core.set_status(mut c: Core, i: u64, status: tw.Status, detail: str) {
+    if c.retained_line(i, detail) { return }
+    let account = c.inboxes[i].account
+    let saved = c.inboxes[i].session
+    let bad = status is .Error | .Refused
+    let text = if saved && detail.contains("did not link") { detail.replace(" ${account.kind.name()} did not link.", "") } else { detail.clone() }
+    c.inboxes[i].status = status
+    c.inboxes[i].detail = text.clone()
+    c.inboxes[i].fault = .None
+    if saved && account.kind.has_helper() && text == kept_text(account.kind) {
+        c.inboxes[i].link = .Linked
+        c.inboxes[i].fault = .Some(.MoveFailed)
+    }
+    if bad { c.stop_spinners(i, .None) }
+    if account.kind.has_helper() && c.linker(account.kind).account == account { c.pairing_status(i, status, text) }
+    if account.kind is .Telegram && (bad || status is .Ready) {
+        c.ready_line = if bad { "" } else { text.clone() }
+        c.status = text
+        c.status_failed = bad
+        if bad {
+            c.login.busy = false
+            if account == c.login.account { c.login.resume = .Settled }
+        }
+    }
+}
+
+fn Core.pairing_status(mut c: Core, i: u64, status: tw.Status, detail: str) {
+    let bad = status is .Error | .Refused
+    if c.inboxes[i].account.kind is .WhatsApp {
+        if status is .Error && detail == WHATSAPP_EXPIRED && c.linkers[0].started {
+            c.linkers[0].exhausted = true
+            c.linkers[0].qr = ""
+        }
+        return
+    }
+    if status is .Ready { c.linkers[1].inbox_open = true }
+    c.linkers[1].checking = detail == SIGNAL_CHECK
+    if !bad { return }
+    if detail == SIGNAL_REMOVED {
+        c.linkers[1].removed = true
+        return
+    }
+    if !c.linkers[1].started { return }
+    if !c.linkers[1].inbox_open {
+        let happened = if c.inboxes[i].linked() { "Signal did not finish opening the inbox." } else { "Signal linking failed." }
+        c.set_error(happened, detail, "Start linking again.")
+        return
+    }
+    let shown = if c.error is .Some(e) { detail.starts_with("Signal send failed") && e.happened == "Message not sent." } else { false }
+    if !shown { c.command_failed(i, .None, detail) }
+}
+
+fn Core.set_helper(mut c: Core, i: u64, state: tw.HelperState) {
+    let account = c.inboxes[i].account
+    c.inboxes[i].helper = .Some(state)
+    c.inboxes[i].helper_error = .None
+    let down = state is .Idle | .Restarting | .Stopped(_) | .Missing
+    if down {
+        c.stop_spinners(i, .None)
+        if account == tw.first(.Signal) { c.publish = .None }
+    }
+    if account.kind.has_helper() && c.linker(account.kind).account == account { c.pairing_helper(account.kind, state) }
+    if state is .Stopped(fault) {
+        let error = helper_error(account, fault)
+        c.error = .Some(error.clone())
+        c.timeout_shown = false
+        c.inboxes[i].helper_error = .Some(move error)
+    }
+}
+
+fn Core.set_fault(mut c: Core, i: u64, fault: tw.StoreFault, now: i64) {
+    let account = c.inboxes[i].account
+    let saved = c.inboxes[i].session
+    if account.kind is .Telegram {
+        if account == c.login.account {
+            c.login.keychain_failed = true
+            c.login.resume = .Settled
+            c.login.step = .Idle
+            c.login.busy = false
+        }
+        c.status = KEYCHAIN_FAILED
+        return
+    }
+    let leave = match fault {
+        .WrongKey => saved || !(c.inboxes[i].link is .Unlinked)
+        .KeychainDenied => !saved
+        .MoveFailed => false
+    }
+    if leave { c.set_link(i, .Unlinked, now) } else if saved { c.inboxes[i].link = .Linked }
+    c.inboxes[i].status = .Error
+    c.inboxes[i].detail = store_text(account.kind, fault, saved)
+    c.inboxes[i].fault = .Some(fault)
+}
+
+fn Core.retry_store_key(mut c: Core, account: tw.Account) {
+    let .Some(i) = c.at(account) else { return }
+    if !(c.inboxes[i].fault is .Some(.KeychainDenied) | .Some(.MoveFailed)) { return }
+    c.inboxes[i].fault = .None
+    c.inboxes[i].status = .Connecting
+    c.inboxes[i].detail = "Opening the saved session."
+    c.ask(account, .RetryStoreKey)
+}
+
+fn Core.upsert_chat(mut c: Core, i: u64, move chat: tw.Conversation) {
+    let account = c.inboxes[i].account
+    if account.kind is .Signal && retained_slot(chat.id) is .Some(slot) {
+        if account.slot != 0 { return }
+        chat.writable = false
+        c.note_slot(slot, true)
+    }
+    if !chat.topics && c.is_viewed(account, chat.id, .None) { chat.unread = 0 }
+    if c.inboxes[i].chat_at(chat.id) is .Some(j) {
+        let old = c.inboxes[i].chats[j].avatar.clone()
+        if old.file == chat.avatar.file || chat.avatar.file is .None {
+            if chat.avatar.path.is_empty() { chat.avatar.path = old.path }
+            if chat.avatar.bytes.is_empty() { chat.avatar.bytes = old.bytes }
+        }
+        c.inboxes[i].chats[j] = move chat
+    } else {
+        c.inboxes[i].chats.push(move chat)
+    }
+    c.inboxes[i].chats.sort_by { a, b => if a.order != b.order { b.order.cmp(a.order) } else { a.id.cmp(b.id) } }
+    c.ensure_selection()
+}
+
+/// Removes a chat and everything that belongs to it.
+fn Core.drop_chat(mut c: Core, i: u64, id: str) {
+    let account = c.inboxes[i].account
+    keep(mut c.inboxes[i].chats) { row => row.id != id }
+    keep(mut c.inboxes[i].threads) { t => t.chat != id }
+    keep(mut c.inboxes[i].topics) { t => t.conversation != id }
+    keep(mut c.inboxes[i].notes) { n => n.chat != id }
+    keep(mut c.inboxes[i].senders) { s => s.chat != id }
+    keep(mut c.inboxes[i].drafts) { d => d.chat != id }
+    keep(mut c.inboxes[i].opening) { o => o != id }
+    keep(mut c.inboxes[i].typing) { t => t.chat != id }
+    if c.pane.account == account && c.pane.chat == .Some(id.clone()) {
+        c.pane.editing = .None
+        c.pane.reply = .None
+        c.pane.selected = []
+        c.pane.compose = ""
+        c.pane.chat = .None
+        c.pane.topic = .None
+        c.jump = .None
+        c.ensure_selection()
+    }
+    c.sync_focused()
+}
+
+fn Core.upsert_topic(mut c: Core, i: u64, move topic: tw.ChatTopic) {
+    if c.is_viewed(c.inboxes[i].account, topic.conversation, .Some(topic.topic)) { topic.unread = 0 }
+    if c.inboxes[i].topic_at(topic.conversation, topic.topic) is .Some(t) { c.inboxes[i].topics[t] = move topic }
+    else { c.inboxes[i].topics.push(move topic) }
+}
+
+fn Core.receive(mut c: Core, i: u64, move m: tw.Message, now: i64) {
+    let account = c.inboxes[i].account
+    if m.arrival is .Live && !m.outbound {
+        keep(mut c.inboxes[i].typing) { t => !(t.chat == m.conversation && t.topic == m.topic && t.name == m.sender) }
+        if m.topic is .Some(topic) && !c.is_viewed(account, m.conversation, m.topic) && c.inboxes[i].topic_at(m.conversation, topic) is .Some(t) {
+            c.inboxes[i].topics[t].unread = c.inboxes[i].topics[t].unread.saturating_add(1)
+            if m.sent_at > c.inboxes[i].topics[t].last_at { c.inboxes[i].topics[t].last_at = m.sent_at }
+        }
+    }
+    let before = c.delivery_of(i, m.conversation, m.id)
+    c.note_failure(i, before, m, now)
+    c.observe_send(i, m, "", now)
+    c.note_unseen(account, m)
+    c.auto_fetch(i, m)
+    c.upsert_row(i, move m)
+}
+
+/// The key that sorts the messages of a thread.
+fn message_order(kind: tw.Kind, m: tw.Message) -> (i64, i64) {
+    if kind is .Signal {
+        // A Signal id has its store time in the middle: "signal:<millis>:<sender>".
+        let parts = m.id.split(":")
+        for part in parts {
+            if part.len() == 13 && message_number(part) is .Some(n) { return (m.sent_at, n) }
+        }
+    }
+    (m.sent_at, message_number(m.id) ?? 0)
+}
+
+fn Core.upsert_row(mut c: Core, i: u64, move m: tw.Message) {
+    let kind = c.inboxes[i].account.kind
+    if m.outbound && message_number(m.id) is .Some(n) && c.inboxes[i].note_at(m.conversation) is .Some(k) {
+        m.delivery = m.delivery.with_read(n, c.inboxes[i].notes[k].outbox_read)
+    }
+    let t = c.inboxes[i].ensure_thread(m.conversation, m.topic)
+    let old = c.inboxes[i].threads[t].rows.find_index { row => row.id == m.id }
+    if old is .Some(r) {
+        keep_files(mut m, c.inboxes[i].threads[t].rows[r])
+        let _ = c.inboxes[i].threads[t].rows.try_remove(r)
+    }
+    // Most messages go to the end or to the start, so the search starts at the end.
+    let key = message_order(kind, m)
+    let at = c.inboxes[i].threads[t].rows.len()
+    while at > 0 {
+        let prior = message_order(kind, c.inboxes[i].threads[t].rows[at - 1])
+        if prior.0 < key.0 || (prior.0 == key.0 && prior.1 <= key.1) { break }
+        at -= 1
+    }
+    let _ = try c.inboxes[i].threads[t].rows.insert(at, move m)
+}
+
+fn Core.remove_rows(mut c: Core, i: u64, chat: str, ids: Vec<str>) {
+    for t in mut c.inboxes[i].threads {
+        if t.chat == chat { keep(mut t.rows) { m => !ids.contains(m.id) } }
+    }
+    if c.pane.account != c.inboxes[i].account || c.pane.chat != .Some(chat.clone()) { return }
+    c.pane.selected.retain { id => !ids.contains(id) }
+    if c.pane.reply is .Some(id) && ids.contains(id) { c.pane.reply = .None }
+    if c.pane.editing is .Some(_) && c.edited(c.pane) is .None { c.cancel_edit() }
+}
+
+fn Core.set_content(mut c: Core, i: u64, chat: str, id: str, move content: tw.Content) {
+    let .Some(at) = c.inboxes[i].message_at(chat, id) else { return }
+    let old = c.inboxes[i].threads[at.0].rows[at.1].clone()
+    let m = old.clone()
+    m.body = content.body.clone()
+    m.links = content.links.clone()
+    m.photo = content.photo.clone()
+    m.audio = content.audio.clone()
+    m.video = content.video.clone()
+    m.file = content.file.clone()
+    m.preview = content.preview.clone()
+    keep_files(mut m, old)
+    c.inboxes[i].threads[at.0].rows[at.1] = move m
+}
+
+fn Core.delivery_of(c: Core, i: u64, chat: str, id: str) -> Option<tw.Delivery> {
+    let at = c.inboxes[i].message_at(chat, id)?
+    .Some(c.inboxes[i].threads[at.0].rows[at.1].delivery)
+}
+
+fn Core.set_delivery(mut c: Core, i: u64, chat: str, id: str, delivery: tw.Delivery, now: i64) {
+    let .Some(at) = c.inboxes[i].message_at(chat, id) else { return }
+    let before = c.inboxes[i].threads[at.0].rows[at.1].delivery
+    let next = delivery
+    if c.inboxes[i].threads[at.0].rows[at.1].outbound && message_number(id) is .Some(n) && c.inboxes[i].note_at(chat) is .Some(k) {
+        next = delivery.with_read(n, c.inboxes[i].notes[k].outbox_read)
+    }
+    c.inboxes[i].threads[at.0].rows[at.1].delivery = next
+    let row = c.inboxes[i].threads[at.0].rows[at.1].clone()
+    c.note_failure(i, .Some(before), row, now)
+}
+
+/// A message that was on its way failed: its text comes back.
+fn Core.note_failure(mut c: Core, i: u64, before: Option<tw.Delivery>, m: tw.Message, now: i64) {
+    let _ = now
+    if !m.outbound || !(m.delivery is .Failed) || !(before is .Some(.Pending)) { return }
+    let account = c.inboxes[i].account
+    // A retry that the user started has its own answer.
+    let retry = c.inboxes[i].sends.any { s => if s.kind is .Retry { message } { message == m.id } else { false } }
+    c.confirm(i, m.id)
+    if retry { return }
+    if c.is_open_thread(account, m.conversation, m.topic) {
+        if c.pane.compose.trim().is_empty() && c.pane.editing is .None { c.pane.compose = m.body.clone() }
+    } else {
+        let d = c.inboxes[i].ensure_draft(m.conversation, m.topic)
+        if c.inboxes[i].drafts[d].text.is_empty() { c.inboxes[i].drafts[d].text = m.body.clone() }
+    }
+    c.set_error("Message not sent.", "${account.kind.name()} did not accept the message.", "Press Retry on the message, or edit the text and send it again.")
+}
+
+/// Telegram shows an own message before its server has it. The status line waits for the server.
+fn Core.observe_send(mut c: Core, i: u64, m: tw.Message, old: str, now: i64) {
+    if !(c.inboxes[i].account.kind is .Telegram) || !m.outbound { return }
+    if !old.is_empty() { c.confirm(i, old) }
+    if m.delivery is .Pending && m.arrival is .Live {
+        c.confirm(i, m.id)
+        c.inboxes[i].unconfirmed.push(Unconfirmed { message: m.id.clone(), at: now })
+    } else if !(m.delivery is .Pending) {
+        c.confirm(i, m.id)
+    }
+}
+
+fn Core.confirm(mut c: Core, i: u64, id: str) { keep(mut c.inboxes[i].unconfirmed) { u => u.message != id } }
+
+fn Core.note_read(mut c: Core, i: u64, chat: str, last: i64) {
+    let n = c.inboxes[i].ensure_note(chat)
+    if last > c.inboxes[i].notes[n].outbox_read { c.inboxes[i].notes[n].outbox_read = last }
+    let top = c.inboxes[i].notes[n].outbox_read
+    let read: Vec<str> = []
+    for t in mut c.inboxes[i].threads {
+        if t.chat != chat { continue }
+        for m in mut t.rows {
+            if !m.outbound { continue }
+            let next = m.delivery.with_read(message_number(m.id) ?? 0, top)
+            if next != m.delivery {
+                m.delivery = next
+                read.push(m.id.clone())
+            }
+        }
+    }
+    for id in read { c.confirm(i, id) }
+}
+
+fn Core.button_answer(mut c: Core, account: tw.Account, chat: str, message: str, text: str, alert: bool, url: Option<str>, now: i64) {
+    if c.pressed is .Some(p) && p.account == account && p.message == message { c.pressed = .None }
+    let line = text.trim().clone()
+    if !line.is_empty() { c.button_notice = .Some(ButtonNotice { account, chat: chat.clone(), text: line, alert, at: now }) }
+    if url is .Some(raw) && tw.openable_url(raw) is .Some(clean) { c.open_url = .Some(clean) }
+}
+
+fn Core.mark_read(mut c: Core, account: tw.Account, chat: str) {
+    let .Some(r) = c.find_chat(account, chat) else { return }
+    if !c.can_mark_read(r) { return }
+    c.inboxes[r.inbox].chats[r.chat].unread = 0
+    c.ask(account, .MarkRead { conversation: chat.clone() })
+}

@@ -1,0 +1,242 @@
+/// What the core asks an adapter, and what an adapter tells the core.
+/// The account is on the envelope (`Ask`, `Tell`), so no variant repeats it.
+namespace tw
+
+/// The state of an account.
+@derive(Copy, Eq, Show)
+pub enum LinkState {
+    Unlinked
+    Linking
+    Linked
+}
+
+/// The state of the connection of an account.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    NotSetUp
+    Connecting
+    Ready
+    Refused
+    Error
+}
+
+/// The words for the user.
+pub fn Status.words(s: Status) -> str {
+    match s {
+        .NotSetUp => "Not set up"
+        .Connecting => "Connecting"
+        .Ready => "Signed in"
+        .Refused => "Sign-in refused"
+        .Error => "Connection problem"
+    }
+}
+
+/// Why a helper process stopped.
+@derive(Copy, Eq, Show)
+pub enum HelperFault {
+    Crashed
+    StartFailed
+    VersionMismatch
+    SessionInUse
+    StillRunning
+    NoClient
+}
+
+/// The state of a helper process.
+@derive(Copy, Eq, Show)
+pub enum HelperState {
+    Idle
+    Busy
+    Running
+    Restarting
+    Stopped(HelperFault)
+    Missing
+}
+
+/// Why the saved session of a helper does not open.
+@derive(Copy, Eq, Show)
+pub enum StoreFault {
+    KeychainDenied
+    WrongKey
+    MoveFailed
+}
+
+/// How Telegram sent the login code.
+@derive(Copy, Eq, Show)
+pub enum CodeVia {
+    TelegramApp
+    Sms
+    SmsWord
+    Call
+    Other
+}
+
+/// What the Telegram login needs next.
+@derive(Copy, Eq, Show)
+pub enum LoginPhase {
+    NeedPhone
+    NeedCode
+    NeedPassword
+    Ready
+    Unavailable
+    Failed
+}
+
+/// Why Telegram refused a login step.
+@derive(Copy, Eq, Show)
+pub enum LoginError {
+    PhoneInvalid
+    CodeInvalid
+    CodeExpired
+    PasswordInvalid
+    FloodWait { secs: u32 }
+    Setup { code: i32 }
+    Other { code: i32 }
+}
+
+/// Where a forward goes in a chat.
+@derive(Eq)
+pub enum ForwardTo {
+    Chat
+    Topic(Topic)
+    /// A new forum topic with this name.
+    New(str)
+}
+
+/// A request of the core to the adapter of one account.
+@derive(Eq)
+pub enum Command {
+    /// Opens the saved session, or starts a login.
+    Connect
+    /// Closes the connection. The session stays saved.
+    Disconnect
+    /// Removes this device at the service and deletes the session.
+    Unlink
+    /// The app closes. The adapter answers `Stopped`.
+    Shutdown
+    LoadChats
+    OpenChat { conversation: str }
+    OpenTopic { conversation: str, topic: Topic }
+    LoadOlder { conversation: str, topic: Option<Topic>, before: str, cursor: Option<u64> }
+    /// The thread that the user looks at, or none.
+    View { conversation: Option<str>, topic: Option<Topic> }
+    SendText { conversation: str, topic: Option<Topic>, body: str, request: u64, reply_to: Option<str> }
+    SendMedia { conversation: str, topic: Option<Topic>, files: Vec<Outgoing>, caption: str, request: u64 }
+    Resend { conversation: str, message: str, request: u64 }
+    Delete { conversation: str, message: str, for_everyone: bool }
+    React { conversation: str, message: str, emoji: str, add: bool }
+    Edit { conversation: str, message: str, body: str }
+    Forward { from: str, messages: Vec<str>, to: str, topic: ForwardTo }
+    MarkRead { conversation: str }
+    SetTyping { conversation: str, topic: Option<Topic>, typing: bool }
+    LoadMembers { conversation: str }
+    PressButton { conversation: str, message: str, data: str }
+    /// With no conversation, the search is over every chat of the account.
+    Search { conversation: Option<str>, query: str, request: u64 }
+    DownloadPhoto { file: i64, secret: bool }
+    DownloadVoice { file: i64 }
+    DownloadVideo { file: i64 }
+    DownloadDocument { file: i64 }
+    /// The user lets the app download media by itself on this network.
+    SetAutoDownload { on: bool }
+    /// Telegram login. The text is a secret: it goes to the adapter only and never to a log.
+    SubmitPhone { phone: str }
+    SubmitCode { code: str }
+    ResendCode
+    SubmitPassword { password: str }
+    /// The user accepted the WhatsApp ban gate, or the Signal notice.
+    AcceptGate
+    /// Starts a pairing. An empty phone asks for a QR code.
+    BeginLink { generation: u64, phone: str }
+    CancelLink
+    RestartHelper
+    RetryStoreKey
+    /// Reads the bot token (Discord), or starts the browser install (Slack).
+    Authorize
+}
+
+/// What an adapter tells the core about one account.
+@derive(Eq)
+pub enum Event {
+    Status { status: Status, detail: str }
+    Link { state: LinkState }
+    /// The service ended the session.
+    SessionEnded
+    /// The adapter closed.
+    Stopped
+    Helper { state: HelperState }
+    StoreAccess { fault: StoreFault }
+    LoginPhase { phase: LoginPhase }
+    LoginRejected { error: LoginError }
+    CodeSent { via: CodeVia }
+    /// A code for the phone to scan.
+    Qr { code: str, generation: u64 }
+    /// A code for the user to type into the phone.
+    PairCode { code: str, generation: u64 }
+    ChatListLoaded
+    Chat { chat: Conversation }
+    ChatRemoved { conversation: str }
+    ChatAvatar { conversation: str, avatar: Avatar }
+    ChatStatus { conversation: str, status: Option<ChatStatus> }
+    Members { conversation: str, members: Vec<Member> }
+    SenderAvatar { conversation: str, sender: str, avatar: Avatar }
+    Topic { topic: ChatTopic }
+    Message { message: Message }
+    /// The server gave an own message its final id.
+    Replaced { conversation: str, old: str, message: Message }
+    /// New text and media of a message. The rest of the row stays.
+    Content { conversation: str, message: str, content: Content }
+    Edited { conversation: str, message: str }
+    Buttons { conversation: str, message: str, keyboard: Option<Keyboard> }
+    ButtonAnswer { conversation: str, message: str, text: str, alert: bool, url: Option<str> }
+    ReplyButtons { conversation: str, keyboard: Option<ReplyKeyboard> }
+    Reactions { conversation: str, message: str, reactions: Vec<Reaction> }
+    Removed { conversation: str, messages: Vec<str> }
+    Delivery { conversation: str, message: str, delivery: Delivery }
+    OutboxRead { conversation: str, last: i64 }
+    Typing { conversation: str, topic: Option<Topic>, who: str, sender: str, typing: bool }
+    SendAccepted { conversation: str, request: u64 }
+    SendRejected { conversation: str, request: u64 }
+    /// The first page of a chat is complete.
+    HistoryLoaded { conversation: str, cursor: Option<u64> }
+    OlderLoaded { conversation: str, topic: Option<Topic>, before: str, more: bool, note: Option<str>, cursor: Option<u64> }
+    PhotoReady { file: i64, path: str, bytes: Vec<u8> }
+    PhotoFailed { file: i64 }
+    VoiceReady { file: i64, path: str }
+    VoiceFailed { file: i64, stop: VoiceStop }
+    VideoReady { file: i64, path: str }
+    VideoFailed { file: i64 }
+    FileReady { file: i64, path: str }
+    FileFailed { file: i64 }
+    Found { request: u64, results: Vec<Found> }
+    /// A request of the user failed. The text is for the user.
+    Failed { conversation: Option<str>, detail: str }
+    /// A short note for the user.
+    Notice { text: str }
+}
+
+/// The text and media of a message.
+@derive(Eq)
+pub struct Content {
+    pub body: str
+    pub links: Vec<Link> = []
+    pub photo: Option<Photo> = .None
+    pub audio: Option<Audio> = .None
+    pub video: Option<Video> = .None
+    pub file: Option<File> = .None
+    pub preview: Option<Preview> = .None
+}
+
+/// A command for one account.
+@derive(Eq)
+pub struct Ask {
+    pub account: Account
+    pub command: Command
+}
+
+/// An event of one account.
+@derive(Eq)
+pub struct Tell {
+    pub account: Account
+    pub event: Event
+}

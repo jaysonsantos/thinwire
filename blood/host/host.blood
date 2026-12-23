@@ -1,0 +1,282 @@
+/// The outside world of the app: TDLib, HTTP, web sockets, helper programs, timers, the keychain,
+/// files, the desktop, and media players. The work runs on threads in C, and everything that happens
+/// goes into one ordered queue. `fd` is readable while that queue has something, `next` takes one
+/// packet and never blocks, and `run` never blocks. Use a `Host` from one thread only.
+namespace host
+
+/// Where the app keeps its files. An empty folder is the XDG folder with `thinwire-blood` below it.
+pub struct Options {
+    pub data_dir: str = ""
+    pub cache_dir: str = ""
+    pub config_dir: str = ""
+    /// The folder of the helper programs. Empty is `THINWIRE_HELPER_DIR`, then the folder of this program,
+    /// then `/usr/lib/thinwire`.
+    pub helper_dir: str = ""
+    /// Keeps the secrets in memory and never asks the keychain, as `THINWIRE_KEYRING=memory` does.
+    pub memory_keys: bool = false
+    /// The most packets that wait. Then the threads wait too.
+    pub capacity: u64 = 4096
+}
+
+/// The host did not open.
+@derive(Copy, Eq, Show)
+pub enum OpenError {
+    /// A folder of the app does not exist and cannot be made, or it belongs to another user.
+    Folders
+    /// The system refused a thread or a descriptor.
+    System
+}
+
+/// The threads and the queue of the app. Close it at the end of `main`.
+pub struct Host { priv raw: u64 }
+
+/// Something that happened outside.
+@derive(Eq)
+pub enum Packet {
+    /// For the adapter of one account.
+    Account { account: tw.Account, event: tw.HostEvent }
+    /// The answer to an effect of `run_app`.
+    App(tw.HostEvent)
+    Desktop(Desktop)
+}
+
+/// Makes the folders (mode 0700) and starts the threads.
+pub fn Host.open(options: Options) -> Host needs { Native } fails { OpenError } {
+    let texts = joined([
+        options.data_dir.clone()
+        options.cache_dir.clone()
+        options.config_dir.clone()
+        options.helper_dir.clone()
+        if options.memory_keys { "memory" } else { "" }
+    ])
+    let error: i32 = 0
+    let raw = Native.open(texts, options.capacity, mut error)
+    if raw == 0 { fail if error == 1 { OpenError.Folders } else { OpenError.System } }
+    Host { raw }
+}
+
+/// Ends every helper, connection, player, and thread, in 5 seconds at most. A second call does nothing.
+/// Send `Shutdown` to the adapters first and wait for their answers: this does not ask them.
+pub fn Host.close(mut h: Host) needs { Native } {
+    if h.raw != 0 { Native.close(h.raw) }
+    h.raw = 0
+}
+
+/// Readable while `next` has a packet. Watch it, and never read or close it.
+pub fn Host.fd(h: Host) -> i32 needs { Native } { Native.fd(h.raw) }
+
+/// Waits until `next` has a packet, for programs with no window loop. `false` when the time ended first.
+pub fn Host.wait(h: Host, limit_ms: u32) -> bool needs { Native } { Native.wait(h.raw, limit_ms) != 0 }
+
+/// The number of the account in C.
+priv fn account_word(account: tw.Account) -> u32 {
+    let kind: u32 = match account.kind { .Telegram => 0, .WhatsApp => 1, .Discord => 2, .Slack => 3, .Signal => 4 }
+    kind * 256 + account.slot.to_u32()
+}
+
+priv fn account_of(word: u32) -> Option<tw.Account> {
+    let kind = word / 256
+    if kind >= 5 { return .None }
+    tw.Account.at(tw.KINDS[kind.to_u64()], (word % 256).to_u64())
+}
+
+priv fn send(h: Host, op: u32, word: u32, id: u64, n: u64, a: str, b: str) needs { Native } {
+    let _ = Native.run(h.raw, op, word, id, n, a, b)
+}
+
+/// Makes the folders of an account and sends `HostEvent.Start` for it. Call it one time for each adapter,
+/// before its first effect.
+pub fn Host.start(h: Host, account: tw.Account) needs { Native } { send(h, OP_START, account_word(account), 0, 0, "", "") }
+
+/// Ends the helper, the requests, the sockets, the timers, and TDLib of an account, with no more packets
+/// for it. Its files and secrets stay.
+pub fn Host.stop(h: Host, account: tw.Account) needs { Native } { send(h, OP_STOP, account_word(account), 0, 0, "", "") }
+
+/// Runs an effect of an adapter. The answer comes as a packet of the same account.
+pub fn Host.run(h: Host, account: tw.Account, move effect: tw.Effect) needs { Native } {
+    run_for(h, account_word(account), effect)
+}
+
+/// Runs an effect of the app itself, for example `Http` for a link card. The answer is `Packet.App`.
+/// TDLib and helpers belong to accounts: here their effects do nothing.
+pub fn Host.run_app(h: Host, move effect: tw.Effect) needs { Native } { run_for(h, NO_ACCOUNT, effect) }
+
+priv fn run_for(h: Host, word: u32, effect: tw.Effect) needs { Native } {
+    match effect {
+        .TdOpen => send(h, OP_TD_OPEN, word, 0, 0, "", "")
+        .TdSend(json) => send(h, OP_TD_SEND, word, 0, 0, json, "")
+        .Http(request) => {
+            let _ = Native.run(h.raw, OP_HTTP, word, request.id, 0, pack_request(request).view_of(), request.body.view_of())
+        }
+        .WsOpen { id, url } => send(h, OP_WS_OPEN, word, id, 0, url, "")
+        .WsSend { id, text } => send(h, OP_WS_SEND, word, id, 0, text, "")
+        .WsClose(id) => send(h, OP_WS_CLOSE, word, id, 0, "", "")
+        .HelperStart => send(h, OP_HELPER_START, word, 0, 0, "", "")
+        .HelperLine(line) => send(h, OP_HELPER_LINE, word, 0, 0, line, "")
+        .HelperClose => send(h, OP_HELPER_CLOSE, word, 0, 0, "", "")
+        .HelperKill => send(h, OP_HELPER_KILL, word, 0, 0, "", "")
+        .Timer { id, after_ms } => send(h, OP_TIMER, word, id, after_ms, "", "")
+        .SecretGet(name) => send(h, OP_SECRET_GET, word, 0, 0, name, "")
+        .SecretSet { name, value } => send(h, OP_SECRET_SET, word, 0, 0, name, value)
+        .SecretDelete(name) => send(h, OP_SECRET_DELETE, word, 0, 0, name, "")
+        .SecretMake(name) => send(h, OP_SECRET_MAKE, word, 0, 0, name, "")
+        .LoopbackOpen(port) => send(h, OP_LOOPBACK_OPEN, word, 0, port.to_u64(), "", "")
+        .LoopbackClose => send(h, OP_LOOPBACK_CLOSE, word, 0, 0, "", "")
+        .OpenUrl(url) => send(h, OP_OPEN_URL, word, 0, 0, url, "")
+        .Delete(paths) => send(h, OP_DELETE, word, 0, 0, joined(paths), "")
+        .Rename { from, to } => send(h, OP_RENAME, word, 0, 0, from, to)
+        .TakeFile(path) => send(h, OP_TAKE_FILE, word, 0, 0, path, "")
+    }
+}
+
+/// Every text with a NUL after it. A text that has a NUL inside is not a path: it goes out empty.
+priv fn joined(parts: Vec<str>) -> str {
+    let out = ""
+    for part in parts {
+        if !part.contains("\0") { out.push(part) }
+        out.push("\0")
+    }
+    out
+}
+
+/// The parts of a request in the order that `net.c` reads them. Each text has its length before it.
+priv fn pack_request(r: tw.Request) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(r.max_bytes)
+    out.push_u32_le(r.timeout_ms)
+    out.push_u32_le(r.redirects)
+    out.push_u32_le(if r.public_only { 1 } else { 0 })
+    out.push_u32_le(r.headers.len().to_u32())
+    out.push_u32_le(r.form.len().to_u32())
+    for text in [r.method.clone(), r.url.clone(), r.save_as.clone()] { put_text(mut out, text) }
+    for header in r.headers {
+        put_text(mut out, header.name)
+        put_text(mut out, header.value)
+    }
+    for part in r.form {
+        put_text(mut out, part.name)
+        put_text(mut out, part.text)
+        put_text(mut out, part.path)
+        put_text(mut out, part.filename)
+    }
+    out
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+/// The next packet, or none. Call it until it gives none, or until the time for one frame is over:
+/// `fd` stays readable while packets wait.
+pub fn Host.next(h: Host) -> Option<Packet> needs { Native } {
+    loop {
+        let head = Head {}
+        if Native.next(h.raw, mut head) == 0 { return .None }
+        let data = std.bytes.Bytes.zeroed(head.len)
+        Native.take(h.raw, mut data.slice_mut(0, head.len))
+        if packet_of(head, move data) is .Some(packet) { return .Some(packet.clone()) }
+    }
+}
+
+/// The two parts of the data, as text. Bytes that are not UTF-8 become U+FFFD.
+priv fn two_texts(data: std.bytes.Bytes, split: u64) -> (str, str) {
+    let first = std.bytes.Bytes.new()
+    first.push_bytes(data.view_range(0, split))
+    let second = std.bytes.Bytes.new()
+    second.push_bytes(data.view_range(split, data.len()))
+    (std.bytes.Bytes.into_str_lossy(move first), std.bytes.Bytes.into_str_lossy(move second))
+}
+
+priv fn text_of(move data: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(move data) }
+
+priv fn bytes_of(part: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(part)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The header lines of an answer, each "name: value".
+priv fn headers_of(text: str) -> Vec<tw.Header> {
+    let out: Vec<tw.Header> = []
+    for line in text.split("\n") {
+        let at = line.find(":") catch { std.NotFound {} => continue }
+        out.push(tw.Header { name: line[0..at].trim(), value: line[at + 1..].trim() })
+    }
+    out
+}
+
+priv fn packet_of(head: Head, move data: std.bytes.Bytes) -> Option<Packet> {
+    if desktop_of(head, data) is .Some(event) { return .Some(.Desktop(event.clone())) }
+    let split = if head.split > data.len() { data.len() } else { head.split }
+    let event: tw.HostEvent = match head.kind {
+        EV_START => {
+            let (data_dir, cache_dir) = two_texts(data, split)
+            .Start { data_dir, cache_dir }
+        }
+        EV_TD => .Td(text_of(move data))
+        EV_HTTP => {
+            let (headers, _) = two_texts(data, split)
+            let body = bytes_of(data.view_range(split, data.len()))
+            .Http { id: head.id, status: head.a.to_u32(), headers: headers_of(headers), body }
+        }
+        EV_HTTP_FAILED => .HttpFailed { id: head.id, error: text_of(move data) }
+        EV_WS_OPENED => .WsOpened(head.id)
+        EV_WS_TEXT => .WsText { id: head.id, text: text_of(move data) }
+        EV_WS_CLOSED => .WsClosed(head.id)
+        EV_HELPER_STARTED => .HelperStarted
+        EV_HELPER_MISSING => .HelperMissing
+        EV_HELPER_LINE => .HelperLine(text_of(move data))
+        EV_HELPER_EXITED => .HelperExited(head.a.to_i32())
+        EV_TIMER => .Timer(head.id)
+        EV_SECRET => {
+            let (name, value) = two_texts(data, split)
+            .Secret { name, value: if head.a == 1 { .Some(value) } else { .None }, denied: head.a == 2 }
+        }
+        EV_SECRET_STORED => .SecretStored { name: text_of(move data), ok: head.a == 1 }
+        EV_LOOPBACK => .Loopback(text_of(move data))
+        EV_LOOPBACK_FAILED => .LoopbackFailed
+        EV_RENAMED => .Renamed(head.a == 1)
+        EV_FILE_TAKEN => {
+            let (path, _) = two_texts(data, split)
+            .FileTaken { path, bytes: bytes_of(data.view_range(split, data.len())) }
+        }
+        _ => return .None
+    }
+    if head.account == NO_ACCOUNT { return .Some(.App(event)) }
+    match account_of(head.account) {
+        .Some(account) => .Some(.Account { account, event })
+        .None => .None
+    }
+}
+
+/// The folders of the app.
+@derive(Eq, Show)
+pub struct Folders {
+    pub data: str
+    pub cache: str
+    pub config: str
+}
+
+priv fn folder_of(h: Host, word: u32, which: u32) -> str needs { Native } {
+    let out = std.bytes.Bytes.zeroed(4096)
+    let len = Native.folder(h.raw, word, which, mut out.slice_mut(0, 4096))
+    out.truncate(len)
+    text_of(move out)
+}
+
+/// The folders of the app. They exist and have the mode 0700.
+pub fn Host.folders(h: Host) -> Folders needs { Native } {
+    Folders { data: folder_of(h, NO_ACCOUNT, 0), cache: folder_of(h, NO_ACCOUNT, 1), config: folder_of(h, NO_ACCOUNT, 2) }
+}
+
+/// The data and cache folder of an account, as `HostEvent.Start` names them. The second is inside the first.
+pub fn Host.account_folders(h: Host, account: tw.Account) -> (str, str) needs { Native } {
+    (folder_of(h, account_word(account), 0), folder_of(h, account_word(account), 1))
+}
+
+/// Milliseconds since 1970, from the clock of the computer.
+pub fn wall_ms() -> i64 needs { Native } { Native.clock(0) }
+
+/// Milliseconds of a clock that never goes back. Use it for time spans.
+pub fn mono_ms() -> i64 needs { Native } { Native.clock(1) }

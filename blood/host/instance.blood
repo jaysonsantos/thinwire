@@ -1,0 +1,75 @@
+/// One app at a time, and the local endpoints beside its lock file.
+namespace host
+
+/// The result of `Host.lock`.
+@derive(Copy, Eq, Show)
+pub enum Lock {
+    /// This process is the app now. The lock ends with `Host.close` or with the process.
+    Taken
+    /// Another process is the app.
+    Held
+    /// The lock file does not open.
+    Failed
+}
+
+/// What the running app said to a second launch.
+@derive(Copy, Eq, Show)
+pub enum ShowReply {
+    Shown
+    /// It closes now: wait for the lock.
+    Closing
+    Unanswered
+}
+
+/// Why `ask_control` has no reply.
+@derive(Copy, Eq, Show)
+pub enum AskError {
+    /// No app listens there.
+    NotRunning
+    /// The connection ended, or the time did, before the reply was complete.
+    NoReply
+}
+
+/// Tries to take `instance.lock` in the data folder, one time.
+pub fn Host.lock(h: Host) -> Lock needs { Native } {
+    match Native.lock(h.raw) { 0 => .Taken, 1 => .Held, _ => .Failed }
+}
+
+/// Answers second launches on `instance.show`, with `Desktop.ShowRequested`. Only after `Lock.Taken`.
+/// `false` when the socket does not open, also for a path of more than 107 bytes: Linux has that limit.
+pub fn Host.serve_show(h: Host) -> bool needs { Native } { Native.serve(h.raw, 0) != 0 }
+
+/// Answers requests on `instance.control`, with `Desktop.Control`. Only after `Lock.Taken`.
+/// Only the user of this process can connect.
+pub fn Host.serve_control(h: Host) -> bool needs { Native } { Native.serve(h.raw, 1) != 0 }
+
+/// From now on a second launch hears that the app closes.
+pub fn Host.mark_closing(h: Host) needs { Native } { send(h, OP_CLOSING, NO_ACCOUNT, 0, 0, "", "") }
+
+/// Answers a `Desktop.Control` with one line, with no line end in it.
+pub fn Host.reply(h: Host, id: u64, line: str) needs { Native } { send(h, OP_REPLY, NO_ACCOUNT, id, 0, line, "") }
+
+/// Asks the app with this data folder to show its window. It takes 200 ms at most.
+pub fn ask_show(data_dir: str) -> ShowReply needs { Native } {
+    let answer = ask_line(std.path.join(data_dir, "instance.show"), "show", 200) catch { AskError.NotRunning => return .Unanswered, AskError.NoReply => return .Unanswered }
+    if answer == "shown" { .Shown } else if answer == "closing" { .Closing } else { .Unanswered }
+}
+
+/// Sends one request line to the control endpoint beside the lock file `lock_path` and gives the reply line.
+pub fn ask_control(lock_path: str, line: str) -> str needs { Native } fails { AskError } {
+    let dir = std.path.parent(lock_path) catch { std.NotFound {} => "." }
+    ask_line(std.path.join(dir, "instance.control"), line, 22000)?
+}
+
+priv fn ask_line(path: str, line: str, limit_ms: u32) -> str needs { Native } fails { AskError } {
+    let token: u64 = 0
+    let len: u64 = 0
+    match Native.ask(path, line, limit_ms, mut token, mut len) {
+        0 => {}
+        1 => fail AskError.NotRunning
+        _ => fail AskError.NoReply
+    }
+    let out = std.bytes.Bytes.zeroed(len)
+    Native.answer(token, mut out.slice_mut(0, len))
+    text_of(move out)
+}

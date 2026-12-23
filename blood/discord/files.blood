@@ -1,0 +1,234 @@
+/// Downloads: photos of the rows, and the files that the user opens. Only from the Discord CDN.
+namespace discord
+
+const HOSTS: [str; 2] = ["cdn.discordapp.com", "media.discordapp.net"]
+const PHOTO_DOWNLOADS: u64 = 4
+/// Files that the adapter remembers.
+const MEDIA_KEPT: u64 = 4096
+const DOWNLOAD_MS: u32 = 60000
+const STEM_MAX: u64 = 100
+const EXTENSION_MAX: u64 = 10
+
+@derive(Copy, Eq)
+enum Progress {
+    Idle
+    /// A photo that waits for its turn.
+    Queued
+    Loading
+    Ready
+    Failed
+}
+
+@derive(Eq)
+struct Stored {
+    media: Media
+    progress: Progress = .Idle
+    path: str = ""
+}
+
+/// Whether a file of this address may download: HTTPS, on a host of the Discord CDN.
+pub fn on_cdn(url: str) -> bool {
+    let rest = url.strip_prefix("https://") catch { std.NotFound {} => return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b <= 32 || b >= 127 || b == '\\' { return false }
+    }
+    for host in HOSTS {
+        if rest.starts_with(host) && rest.len() > host.len() && rest.byte(host.len()) == '/' { return true }
+    }
+    false
+}
+
+/// A name for a downloaded document. The name comes from another person, so it has no folder and
+/// no leading dot, and it keeps its extension.
+pub fn clean_name(name: str) -> str {
+    let last = name.clone()
+    for sep in ["/", "\\"] {
+        if split_last(last, sep) is .Some(parts) { last = parts.1.clone() }
+    }
+    let safe = ""
+    for c in last.chars() {
+        let keep = std.text.is_alphanumeric(c) || c == ' ' || c == '-' || c == '_' || c == '.' || c == '(' || c == ')'
+        if keep { safe.push_char(c) } else { safe.push("_") }
+    }
+    let whole = safe.trim_bytes({ b => is_edge(b) }).clone()
+    let stem = whole.clone()
+    let extension = ""
+    if split_last(whole, ".") is .Some(parts) {
+        let word = parts.1.clone()
+        let plain = !parts.0.is_empty() && !word.is_empty() && word.len() <= EXTENSION_MAX
+        for i in 0..word.len() { if !is_ascii_word(word.byte(i)) { plain = false } }
+        if plain {
+            stem = parts.0.clone()
+            extension = word
+        }
+    }
+    let most = if stem.len() > STEM_MAX { STEM_MAX } else { stem.len() }
+    let cut = stem[0..stem.floor_char_boundary(most)].clone().trim_bytes({ b => is_edge(b) }).clone()
+    if cut.is_empty() { cut = "file" }
+    if extension.is_empty() { cut } else { "$cut.$extension" }
+}
+
+fn split_last(s: str, sep: str) -> Option<(str, str)> {
+    let pair = s.rsplit_once(sep) catch { std.NotFound {} => return .None }
+    .Some((pair.before.clone(), pair.after.clone()))
+}
+
+fn is_edge(b: u8) -> bool { b == '.' || b == ' ' }
+
+fn is_ascii_word(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+fn file_name(media: Media) -> str {
+    match media.kind {
+        .Photo => "${media.file}.photo"
+        .Voice => "${media.file}.audio"
+        .Video => "${media.file}.video"
+        .Document => "${media.file}-${clean_name(media.name)}"
+    }
+}
+
+fn size_limit(kind: FileKind) -> u64 {
+    match kind {
+        .Photo => PHOTO_MAX
+        .Voice => VOICE_MAX
+        .Video | .Document => FILE_MAX
+    }
+}
+
+fn tell_failed(kind: FileKind, file: i64, mut out: tw.Out) {
+    out.tell(match kind {
+        .Photo => tw.Event.PhotoFailed { file }
+        .Voice => tw.Event.VoiceFailed { file, stop: .Unplayable }
+        .Video => tw.Event.VideoFailed { file }
+        .Document => tw.Event.FileFailed { file }
+    })
+}
+
+fn tell_ready(kind: FileKind, file: i64, path: str, mut out: tw.Out) {
+    out.tell(match kind {
+        .Photo => tw.Event.PhotoReady { file, path: path.clone(), bytes: [] }
+        .Voice => tw.Event.VoiceReady { file, path: path.clone() }
+        .Video => tw.Event.VideoReady { file, path: path.clone() }
+        .Document => tw.Event.FileReady { file, path: path.clone() }
+    })
+}
+
+fn Adapter.find_media(a: Adapter, file: i64, kind: FileKind) -> Option<u64> {
+    a.media.find_index({ m => m.media.file == file && m.media.kind == kind })
+}
+
+/// Remembers the files of a row and puts what is on this computer into it. A new photo gets into the line.
+fn Adapter.dress(mut a: Adapter, move message: Parsed) -> tw.Message {
+    let row = message.row.clone()
+    row.links = tw.with_web_links(row.body, [])
+    for media in message.media {
+        let at = a.find_media(media.file, media.kind)
+        if at is .None {
+            if a.media.len() >= MEDIA_KEPT { a.media.drop_front(MEDIA_KEPT / 4) }
+            let progress: Progress = if media.kind is .Photo { .Queued } else { .Idle }
+            a.media.push(Stored { media: media.clone(), progress })
+            continue
+        }
+        let i = at ?? continue
+        // A new page has a new signed address.
+        a.media[i].media.url = media.url.clone()
+        let progress = a.media[i].progress
+        let path = a.media[i].path.clone()
+        match media.kind {
+            .Photo => if row.photo is .Some(p) {
+                let photo = p.clone()
+                if progress is .Failed { photo.failed = true }
+                if progress is .Ready { for size in mut photo.sizes { size.path = path.clone() } }
+                row.photo = .Some(photo)
+            }
+            .Voice => if row.audio is .Some(v) { row.audio = .Some(tw.Audio { path, ..v.clone() }) }
+            .Video => if row.video is .Some(v) { row.video = .Some(tw.Video { path, ..v.clone() }) }
+            .Document => if row.file is .Some(v) { row.file = .Some(tw.File { path, ..v.clone() }) }
+        }
+    }
+    row
+}
+
+/// The user asks for a file.
+fn Adapter.download(mut a: Adapter, file: i64, kind: FileKind, mut out: tw.Out) {
+    let at = a.find_media(file, kind)
+    if at is .Some(i) && a.is_open() {
+        match a.media[i].progress {
+            .Loading => {}
+            .Ready => tell_ready(kind, file, a.media[i].path, mut out)
+            _ => a.fetch(i, mut out)
+        }
+        return
+    }
+    tell_failed(kind, file, mut out)
+}
+
+fn Adapter.fetch(mut a: Adapter, i: u64, mut out: tw.Out) {
+    let media = a.media[i].media.clone()
+    if !on_cdn(media.url) || a.dir.is_empty() {
+        a.media[i].progress = .Failed
+        tell_failed(media.kind, media.file, mut out)
+        return
+    }
+    let path = "${a.dir}/${file_name(media)}"
+    a.media[i].progress = .Loading
+    a.media[i].path = path.clone()
+    let id = a.new_id()
+    a.downloads.push(Download { id, file: media.file, kind: media.kind })
+    // The CDN never gets the token.
+    out.run(.Http { request: tw.Request {
+        id,
+        url: media.url.clone(),
+        headers: [tw.Header { name: "User-Agent", value: "thinwire" }],
+        save_as: path,
+        max_bytes: size_limit(media.kind),
+        public_only: true,
+        timeout_ms: DOWNLOAD_MS,
+    } })
+}
+
+/// Starts the photos that wait, some at a time.
+fn Adapter.fetch_photos(mut a: Adapter, mut out: tw.Out) {
+    let running: u64 = 0
+    for d in a.downloads { if d.kind is .Photo { running += 1 } }
+    let i: u64 = 0
+    while i < a.media.len() && running < PHOTO_DOWNLOADS {
+        if a.media[i].progress is .Queued {
+            a.fetch(i, mut out)
+            running += 1
+        }
+        i += 1
+    }
+}
+
+/// Remembers the downloads that still run when the access ends.
+fn Adapter.leave_downloads(mut a: Adapter) {
+    for d in a.downloads {
+        if a.find_media(d.file, d.kind) is .Some(i) { a.late.push(Late { id: d.id, path: a.media[i].path.clone() }) }
+    }
+}
+
+/// Takes the end of a download. False when `id` is not a download.
+fn Adapter.downloaded(mut a: Adapter, id: u64, ok: bool, mut out: tw.Out) -> bool {
+    if a.late.find_index({ l => l.id == id }) is .Some(i) {
+        let gone = a.late.remove(i) catch { std.NotFound {} => return true }
+        out.run(.Delete { paths: [gone.path.clone()] })
+        return true
+    }
+    let at = a.downloads.find_index({ d => d.id == id }) ?? return false
+    let done = a.downloads.remove(at) catch { std.NotFound {} => return false }
+    let i = a.find_media(done.file, done.kind) ?? {
+        tell_failed(done.kind, done.file, mut out)
+        return true
+    }
+    if !(a.media[i].progress is .Loading) { return true }
+    if ok {
+        a.media[i].progress = .Ready
+        tell_ready(done.kind, done.file, a.media[i].path, mut out)
+    } else {
+        a.media[i].progress = .Failed
+        a.media[i].path = ""
+        tell_failed(done.kind, done.file, mut out)
+    }
+    true
+}

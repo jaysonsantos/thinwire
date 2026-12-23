@@ -1,0 +1,133 @@
+/// The lines between the app and a helper program: one JSON object for each line. The contract is the
+/// Rust crate `thinwire-ipc`. The helper refuses a field that it does not know, and so does this side.
+/// Every value here can hold message text, names, and codes: never write one to a log.
+namespace helper
+
+/// The version of the lines. The app refuses a helper with another version.
+pub const PROTOCOL_VERSION: u32 = 17
+
+/// The longest line in bytes, with no line end.
+pub const MAX_LINE_BYTES: u64 = 1048576
+
+/// A line that is not in the protocol, or too long. It has no detail: a detail could quote the line.
+@derive(Copy, Eq, Show)
+struct BadLine {}
+
+@derive(Eq)
+struct WireFile {
+    path: str
+    kind: tw.OutKind
+}
+
+/// The commands that a helper knows.
+@derive(Eq)
+enum WireCommand {
+    Connect
+    Disconnect
+    Unlink
+    LoadChats
+    OpenChat { conversation: str }
+    LoadOlder { conversation: str, before: str, cursor: Option<u64> }
+    SendText { conversation: str, body: str, request: u64, reply_to: Option<str> }
+    Delete { conversation: str, message: str, for_everyone: bool }
+    React { conversation: str, message: str, emoji: str, add: bool }
+    Resend { conversation: str, message: str, request: u64 }
+    SendMedia { conversation: str, files: Vec<WireFile>, caption: str, request: u64 }
+    View { conversation: Option<str> }
+    MarkRead { conversation: str }
+    Forward { from: str, messages: Vec<str>, to: str }
+    SetAutoDownload { on: bool }
+    DownloadVoice { file: i32 }
+    DownloadVideo { file: i32 }
+    DownloadDocument { file: i32 }
+    AcceptGate
+    /// The only place where a phone number crosses.
+    BeginLink { generation: u64, phone: Option<str> }
+    CancelLink
+    RetryStoreKey
+}
+
+/// One line from a helper to the app.
+@derive(Eq)
+enum HelperLine {
+    Hello { version: u32, helper: str, kinds: Vec<tw.Kind> }
+    /// The helper cannot run. It sends no `Hello`, and it ends.
+    Refused { reason: Refusal }
+    /// The helper took the request `id`.
+    Ack { id: u64 }
+    Event { kind: tw.Kind, event: WireEvent }
+    /// Every session closed after `Shutdown`.
+    Stopped { kind: tw.Kind }
+}
+
+@derive(Copy, Eq, Show)
+enum Refusal {
+    SessionInUse
+    NoDataDir
+    NoClient
+}
+
+/// A mention on the bytes `start..end` of a body, as the helper sent it.
+@derive(Eq)
+struct WireMention {
+    start: u32
+    end: u32
+    conversation: Option<str>
+}
+
+/// A message as the helper sent it. `convert.blood` checks its parts and makes its links.
+@derive(Eq)
+struct WireMessage {
+    message: tw.Message
+    mentions: Vec<WireMention> = []
+}
+
+/// Rows of the store that the helper could not read. They are older than `after`.
+@derive(Eq)
+struct Skip {
+    after: Option<str>
+    skipped: u32
+}
+
+/// Where the next page of the history starts in the store of the helper.
+@derive(Eq)
+struct Cursor {
+    before_ms: u64
+    skipped: u32
+    /// With `false`, the next page still starts at the message id.
+    resume: bool
+    runs: Vec<Skip> = []
+}
+
+/// The events that a helper sends.
+@derive(Eq)
+enum WireEvent {
+    Status { status: tw.Status, detail: str }
+    Link { state: tw.LinkState }
+    SessionEnded
+    Chat { chat: tw.Conversation }
+    ChatRemoved { conversation: str }
+    Message { row: WireMessage }
+    Replaced { conversation: str, old: str, row: WireMessage }
+    Body { conversation: str, message: str, body: str }
+    Removed { conversation: str, messages: Vec<str> }
+    Delivery { conversation: str, message: str, delivery: tw.Delivery }
+    SendAccepted { conversation: str, request: u64 }
+    SendRejected { conversation: str, request: u64 }
+    Failed { conversation: Option<str>, detail: str }
+    Notice { text: str }
+    ChatListLoaded
+    HistoryLoaded { conversation: str, cursor: Option<Cursor> }
+    OlderLoaded { conversation: str, before: str, more: bool, note: Option<str>, cursor: Option<Cursor> }
+    Qr { code: str, generation: u64 }
+    PairCode { code: str, generation: u64 }
+    StoreAccess { fault: tw.StoreFault }
+    VoiceReady { file: i32, path: str }
+    VoiceFailed { file: i32 }
+    VideoReady { file: i32, path: str }
+    VideoFailed { file: i32 }
+    FileReady { file: i32, path: str }
+    FileFailed { file: i32 }
+    Avatar { conversation: str, photo: tw.Photo }
+    Reactions { conversation: str, message: str, reactions: Vec<tw.Reaction> }
+}

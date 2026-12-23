@@ -1,0 +1,110 @@
+namespace core
+
+fn test_kinds() -> Vec<(tw.Kind, tw.Capabilities)> {
+    let all = tw.Actions { reply: true, react: true, delete_for_me: true, delete_for_everyone: true, one_reaction: true, edit: true, forward: true }
+    let full = tw.Capabilities { support: .Supported, sends_media: true, actions: all, typing: true, mentions: true, message_search: true }
+    [(tw.Kind.Telegram, full), (tw.Kind.WhatsApp, full), (tw.Kind.Discord, full), (tw.Kind.Slack, full), (tw.Kind.Signal, full)]
+}
+
+const T0: i64 = DEMO_NOW * 1000
+
+fn show(s: Scenario) -> (Core, Demo) { demo(s, test_kinds(), "assets") }
+
+fn opened(c: Core) -> ChatRef { c.open_chat(c.pane) ?? c.list(c.pane)[0] }
+
+test "every demo reaches its screen" {
+    for s in SCENARIOS {
+        assert Scenario.parse(s.name()) == .Some(s)
+        let (c, d) = show(s)
+        let _ = d
+        let rows = c.rows(c.pane)
+        match s {
+            .FirstRun => assert c.center() is .FirstRun
+            .KeychainFailed => assert c.center() is .KeychainFailed
+            .EmptyInbox => assert c.list(c.pane).is_empty() && c.list_line(c.pane) == .Some("No chats yet.")
+            .LongChat | .SeveralProtocols | .CollapsedRail => assert rows.len() == PAGE
+            .LoadingOlder => assert c.older_state(c.pane) is .Loading
+            .StartOfChat => {
+                assert c.older_state(c.pane) is .StartOfChat
+                assert rows.len() == 40
+            }
+            .GroupChat | .PersonColors => {
+                assert rows.len() == 8
+                assert c.members(c.pane).len() == 5
+            }
+            .FailedSend => {
+                assert rows[rows.len() - 1].delivery is .Failed
+                assert c.error is .Some(_)
+                assert c.pane.compose == "See you at 6?"
+            }
+            .PendingSend => {
+                assert rows[rows.len() - 1].delivery is .Pending
+                assert !c.can_send(c.pane)
+            }
+            .LoginPhone => assert c.login.step is .Phone
+            .LoginCode => assert c.login.step is .Code
+            .LoginPassword => assert c.login.step is .Password
+            .LoginError => {
+                assert c.login.step is .Code
+                assert c.error is .Some(_)
+            }
+            .StatusError => assert c.status_line().0.contains("connection lost")
+            .StatusNotice => assert c.inboxes[0].notice == "Older chats load in the background."
+            .SplitView => {
+                assert c.right && c.other is .Some(_)
+                assert c.pane.account == tw.first(.Slack)
+                let .Some(p) = c.other else { return }
+                assert p.chat == .Some(ADA)
+                assert c.rows(p).len() == PAGE
+            }
+            .MutedInbox => assert c.unread_total() == 1
+            .MutedHere => assert c.mute(opened(c)) is .Here
+            .MutedByProtocol => assert c.mute(opened(c)) is .Protocol
+            .ForumTopics => {
+                assert c.shows_topics(c.pane)
+                let order = c.inboxes[0].topics_of(CAMP)
+                assert order.len() == 4
+                assert c.inboxes[0].topics[order[0]].name == "General"
+                assert c.inboxes[0].topics[order[1]].name == "Trail"
+                assert c.unread(opened(c)) == 3
+            }
+            .OpenTopic => {
+                assert rows.len() == 2
+                assert c.unread(opened(c)) == 1
+            }
+            .ClosedTopic => {
+                assert c.topic_closed(c.pane)
+                assert !c.can_send(c.pane)
+            }
+            .Showcase => {
+                assert rows.len() == 5
+                assert c.chat_status(opened(c)) == .Some(.Members(6))
+            }
+            .AllChats => {
+                let list = c.list(c.pane)
+                assert list.len() == 8
+                for i in 1..list.len() { assert c.chat(list[i - 1]).last_at >= c.chat(list[i]).last_at }
+                assert c.pane.chat == .Some(BOOK_CLUB)
+            }
+            .LinkPreview | .PhotoTall | .PhotoWide | .PhotoSpoiler | .PhotoFailed | .BotButtons => assert rows.len() == 3
+            .WhatsAppGate | .SignalNotice => assert c.open_gate_kind() is .Some(_)
+            .WhatsAppPair => assert !c.linker(.WhatsApp).qr.is_empty()
+        }
+    }
+}
+
+test "the strip has the news and no library name" {
+    let (c, _) = show(.LongChat)
+    assert c.news().line == "" && c.news().busy == ""
+    c.status = "Could not load messages (TDLib 400)."
+    assert c.news().line == "Could not load messages." && c.news().failed
+    c.status = "TDLib client started. Waiting for authorization state."
+    assert c.news().line == ""
+    c.status = "Telegram connection lost."
+    assert c.news().line == "Telegram connection lost." && !c.news().failed
+    // The line of an account that is ready is no news.
+    c.ready_line = "Telegram connection lost."
+    assert c.news().line == ""
+    let (loading, _) = show(.LoadingOlder)
+    assert loading.news().busy == "Loading older messages…" && loading.news().line == ""
+}

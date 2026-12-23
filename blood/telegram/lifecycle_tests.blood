@@ -1,0 +1,392 @@
+/// A model of the life of the TDLib client. The real adapter runs in each step, beside a small TDLib,
+/// a keychain thread, and a file thread that can each be slow. The model looks at every order.
+namespace telegram
+
+@derive(Copy, Eq, Show, Hash)
+enum Td {
+    /// No client.
+    Off
+    /// Started, with no update yet.
+    Fresh
+    /// Waits for its parameters.
+    Params
+    Login
+    Ready
+    /// The session ended, and the client closes.
+    Leaving
+}
+
+@derive(Copy, Eq, Show, Hash)
+enum Act {
+    Start
+    Connect
+    Disconnect
+    Unlink
+    Quit
+    /// The keychain answers its oldest request.
+    Keychain
+    /// The user refuses the oldest read of the keychain.
+    Denied
+    /// The file thread moves the folder.
+    Move
+    /// TDLib sends its next update.
+    Update
+    /// TDLib answers its oldest request.
+    Answer
+    /// TDLib refuses `logOut`.
+    Refuse
+    /// The user completes the login.
+    LogIn
+    /// Another device ends the session.
+    Revoke
+    Timer
+}
+
+@derive(Copy, Eq, Show, Hash)
+enum Fault {
+    None
+    TwoClients
+    /// A request with no client.
+    NoClient
+    /// The folder of an open database moved.
+    MovedOpen
+    /// An effect or an event after `Stopped`.
+    AfterStop
+    /// The account shows as linked while its client closes.
+    LinkedLate
+    /// The setup failed, and nothing outside was wrong.
+    SetupLost
+}
+
+@derive(Eq, Show, Hash)
+struct World {
+    // The adapter.
+    started: bool = false
+    connect_on_start: bool = false
+    stage: Stage = .Off
+    closing: Closing = .Cancel
+    client: bool = false
+    saved: bool = false
+    again: bool = false
+    stopped: bool = false
+    broken: bool = false
+    repaired: bool = false
+    moving: bool = false
+    keys_due: u32 = 0
+    authorized: bool = false
+    new_login: bool = false
+    ended: bool = false
+    // The outside.
+    td: Td = .Off
+    /// The requests that TDLib did not answer: p (parameters), c (close), l (log out).
+    requests: str = ""
+    /// The work of the keychain: s (session mark), k (the three secrets), m (a new key).
+    keychain: str = ""
+    moves: u32 = 0
+    timer: bool = false
+    has_key: bool = true
+    /// The key does not open the database.
+    lost: bool = false
+    session: bool = false
+    quit: bool = false
+    fault: Fault = .None
+}
+
+/// The bugs that the model must find.
+@derive(Copy, Eq)
+enum Bug { None, NoWait, NoTimer, OldAnswer, SecondMove }
+
+@derive(Copy)
+struct Lifecycle { bug: Bug = .None }
+
+fn adapter_of(w: World) -> Adapter {
+    let a = Adapter.new(tw.first(.Telegram))
+    a.now = 1000
+    if w.started { a.folder = "/data/tdlib" }
+    a.connect_on_start = w.connect_on_start
+    a.stage = w.stage
+    a.closing = w.closing
+    a.client = w.client
+    a.saved = w.saved
+    a.again = w.again
+    a.stopped = w.stopped
+    a.broken = w.broken
+    a.repaired = w.repaired
+    a.moving_to = if w.moving { "tdlib.stale-1" } else { "" }
+    a.keys_due = w.keys_due
+    a.authorized = w.authorized
+    a.new_login = w.new_login
+    a.ended = w.ended
+    if !(w.stage is .Secrets) {
+        a.secrets = Secrets { api_id: .Some(.Some("1")), api_hash: .Some(.Some("hash")), db_key: .Some(.Some(KEY)) }
+    }
+    for i in 0..w.requests.len() {
+        let then: Asked = if w.requests.byte(i) == 'p' { .Parameters } else { .LogOut }
+        a.asked.insert(i + 1, then)
+    }
+    a.next_id = w.requests.len() + 1
+    a
+}
+
+fn keep(mut w: World, a: Adapter) {
+    w.connect_on_start = a.connect_on_start
+    w.stage = a.stage
+    w.closing = a.closing
+    w.client = a.client
+    w.saved = a.saved
+    w.again = a.again
+    w.stopped = a.stopped
+    w.broken = a.broken
+    w.repaired = a.repaired
+    w.moving = !a.moving_to.is_empty()
+    w.keys_due = a.keys_due
+    w.authorized = a.authorized
+    w.new_login = a.new_login
+    w.ended = a.ended
+}
+
+/// What the adapter put out changes the outside.
+fn World.take(mut w: World, was_stopped: bool, act: Act, mut out: tw.Out) {
+    for event in out.take_events() {
+        if was_stopped { w.fault = .AfterStop }
+        if w.stage is .Closing && (event == .Link(.Linked) || event == .LoginPhase(.Ready)) { w.fault = .LinkedLate }
+        if event is .LoginRejected(_) && act != .Denied { w.fault = .SetupLost }
+    }
+    for effect in out.take_effects() {
+        if was_stopped { w.fault = .AfterStop }
+        match effect {
+            .TdOpen => {
+                if w.td != .Off { w.fault = .TwoClients }
+                w.td = .Fresh
+            }
+            .TdSend(json) => {
+                if w.td is .Off { w.fault = .NoClient }
+                if json.contains("\"setTdlibParameters\"") { w.requests = "${w.requests}p" }
+                if json.contains("\"close\"") { w.requests = "${w.requests}c" }
+                if json.contains("\"logOut\"") { w.requests = "${w.requests}l" }
+            }
+            .SecretGet(name) => {
+                if name == SESSION { w.keychain = "${w.keychain}s" }
+                if name == DB_KEY { w.keychain = "${w.keychain}k" }
+            }
+            .SecretMake(_) => w.keychain = "${w.keychain}m"
+            .Rename { .. } => w.moves += 1
+            .Timer { id, .. } => if id == TIMER_CLOSE { w.timer = true }
+            _ => {}
+        }
+    }
+}
+
+fn World.wake(mut w: World, act: Act, move event: tw.HostEvent) {
+    let a = adapter_of(w)
+    let out = tw.Out.new()
+    let was_stopped = a.stopped
+    a.wake(move event, 1000, mut out)
+    keep(mut w, a)
+    w.take(was_stopped, act, mut out)
+}
+
+fn World.ask(mut w: World, act: Act, move command: tw.Command) {
+    let a = adapter_of(w)
+    let out = tw.Out.new()
+    let was_stopped = a.stopped
+    a.ask(move command, 1000, mut out)
+    keep(mut w, a)
+    w.take(was_stopped, act, mut out)
+}
+
+fn World.update(mut w: World, act: Act, name: str) {
+    w.wake(act, .Td("{\"@type\":\"updateAuthorizationState\",\"authorization_state\":{\"@type\":\"authorizationState$name\"}}"))
+}
+
+/// The client is gone, with each request that it did not answer.
+fn World.closed(mut w: World, act: Act) {
+    w.td = .Off
+    w.requests = ""
+    w.update(act, "Closed")
+}
+
+/// Answers the oldest request. The numbers of the others go down by one, as `adapter_of` gives them.
+fn World.answer(mut w: World, act: Act, json: str) {
+    // The adapter must see the numbers of now, so the queue changes after the call.
+    let a = adapter_of(w)
+    let out = tw.Out.new()
+    let was_stopped = a.stopped
+    a.wake(.Td(quoted("{'@extra':1,$json}")), 1000, mut out)
+    w.requests = w.requests[1..].clone()
+    keep(mut w, a)
+    w.take(was_stopped, act, mut out)
+}
+
+fn World.secrets(mut w: World, act: Act, denied: bool) {
+    let key = if w.has_key && !denied { KEY } else { "" }
+    // The three answers come one after the other, and nothing else of the model needs the time between them.
+    let a = adapter_of(w)
+    let out = tw.Out.new()
+    let was_stopped = a.stopped
+    for pair in [(API_ID, "1"), (API_HASH, "hash"), (DB_KEY, key)] {
+        let value: Option<str> = if denied || pair.1.is_empty() { .None } else { .Some(pair.1.clone()) }
+        a.wake(.Secret { name: pair.0.clone(), value, denied }, 1000, mut out)
+    }
+    keep(mut w, a)
+    w.take(was_stopped, act, mut out)
+}
+
+impl verify.Model<World, Act> for Lifecycle {
+    fn init(_m: Self, mut out: Vec<World>) {
+        for session in [false, true] {
+            out.push(World { session })
+            out.push(World { session, lost: true })
+            out.push(World { session, lost: true, has_key: false })
+        }
+    }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Act>) {
+        if w.fault != .None || w.stopped && w.td is .Off { return }
+        if !w.started { out.push(.Start) }
+        if w.keychain.len() < 3 { out.push(.Connect) }
+        for act in [Act.Disconnect, .Unlink, .Quit] { out.push(act) }
+        if !w.keychain.is_empty() { out.push(.Keychain) }
+        if w.keychain.starts_with("k") { out.push(.Denied) }
+        if w.moves > 0 { out.push(.Move) }
+        if w.td is .Fresh || w.td is .Leaving { out.push(.Update) }
+        if !w.requests.is_empty() && !(w.td is .Fresh) { out.push(.Answer) }
+        if w.requests.starts_with("l") { out.push(.Refuse) }
+        if w.td is .Login { out.push(.LogIn) }
+        if w.td is .Ready { out.push(.Revoke) }
+        if w.timer { out.push(.Timer) }
+    }
+
+    fn step(m: Self, before: World, act: Act) -> Option<World> {
+        let w = before.clone()
+        match act {
+            .Start => {
+                w.started = true
+                w.wake(act, .Start { data_dir: "/data", cache_dir: "/cache" })
+            }
+            .Connect => {
+                // Bug: the new client does not wait for the old one.
+                if m.bug is .NoWait && w.stage is .Closing { w.stage = .Off }
+                w.ask(act, .Connect)
+            }
+            .Disconnect => w.ask(act, .Disconnect)
+            .Unlink => w.ask(act, .Unlink)
+            .Quit => {
+                w.quit = true
+                w.ask(act, .Shutdown)
+                // Bug: the app waits for a client with no limit.
+                if m.bug is .NoTimer { w.timer = false }
+            }
+            .Keychain => {
+                let work = w.keychain[..1].clone()
+                w.keychain = w.keychain[1..].clone()
+                if work == "s" {
+                    w.wake(act, secret(SESSION, if w.session { SESSION_READY } else { "" }))
+                } else if work == "k" {
+                    // Bug: an answer for an older login counts.
+                    if m.bug is .OldAnswer { w.keys_due = 1 }
+                    w.secrets(act, false)
+                } else {
+                    w.has_key = true
+                    w.wake(act, secret(DB_KEY, KEY))
+                }
+            }
+            .Denied => {
+                w.keychain = w.keychain[1..].clone()
+                w.secrets(act, true)
+            }
+            .Move => {
+                w.moves -= 1
+                if w.td is .Login || w.td is .Ready || w.td is .Leaving { w.fault = .MovedOpen }
+                w.lost = false
+                w.session = false
+                w.wake(act, .Renamed(true))
+            }
+            .Update => {
+                if w.td is .Fresh {
+                    w.td = .Params
+                    w.update(act, "WaitTdlibParameters")
+                } else {
+                    w.closed(act)
+                }
+            }
+            .Answer => {
+                let request = w.requests[..1].clone()
+                if request == "p" {
+                    if w.lost {
+                        w.answer(act, "'@type':'error','code':401,'message':'Wrong database encryption key'")
+                    } else {
+                        w.td = if w.session { .Ready } else { .Login }
+                        w.answer(act, "'@type':'ok'")
+                        w.update(act, if w.session { "Ready" } else { "WaitPhoneNumber" })
+                    }
+                } else if request == "l" && w.td is .Ready {
+                    w.td = .Leaving
+                    w.session = false
+                    w.answer(act, "'@type':'ok'")
+                    w.update(act, "LoggingOut")
+                } else {
+                    w.answer(act, "'@type':'ok'")
+                    w.closed(act)
+                }
+            }
+            .Refuse => w.answer(act, "'@type':'error','code':400,'message':'no'")
+            .LogIn => {
+                w.td = .Ready
+                w.session = true
+                w.update(act, "Ready")
+            }
+            .Revoke => {
+                w.td = .Leaving
+                w.session = false
+                w.update(act, "LoggingOut")
+            }
+            .Timer => {
+                w.timer = false
+                w.wake(act, .Timer(TIMER_CLOSE))
+            }
+        }
+        // Bug: a folder moves again while the first move waits.
+        if m.bug is .SecondMove && w.stage is .Moving && !(before.stage is .Moving) && before.moves > 0 && w.moves == before.moves { w.moves += 1 }
+        .Some(w)
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        if w.fault != .None { broken.push(verify.FailureId.invariant("step", .Custom("${w.fault}"))) }
+        if w.quit && !w.stopped && !w.timer { broken.push(verify.FailureId.invariant("quit", .Custom("no-limit"))) }
+        if w.again && !w.timer { broken.push(verify.FailureId.invariant("again", .Custom("no-limit"))) }
+        if !w.stopped && w.client != (w.td != .Off) { broken.push(verify.FailureId.invariant("client", .Custom("unknown"))) }
+        if w.stage is .Moving && w.moves == 0 { broken.push(verify.FailureId.invariant("move", .Custom("lost"))) }
+        if (w.stage is .Secrets || w.stage is .Making) && w.keychain.is_empty() { broken.push(verify.FailureId.invariant("keychain", .Custom("lost"))) }
+    }
+}
+
+test "every order of the login, the unlink, and the exit keeps one client and one end" {
+    assert outcome(verdict(.None)) == "proved"
+}
+
+/// "proved", or the broken rule and the steps to it.
+fn outcome(proof: verify.Proof<Act>) -> str {
+    match proof {
+        .Proved { .. } => "proved"
+        .Violated { detail, witness: .Trace { steps: acts, .. }, .. } => {
+            let text = "$detail:"
+            for act in acts { text = "$text $act" }
+            text
+        }
+        _ => "not decided"
+    }
+}
+
+fn verdict(bug: Bug) -> verify.Proof<Act> {
+    verify.spec<Lifecycle, World, Act>(Lifecycle { bug }).try_explore(.{ name: "tdlib" }).verdict
+}
+
+test "the lifecycle model finds each planted bug" {
+    verify.assert_all_break([
+        verify.breaks("a new client does not wait", verdict(.NoWait), .{}),
+        verify.breaks("the exit has no limit", verdict(.NoTimer), op: .Some("quit"), kind: .Some(.Custom("no-limit"))),
+        verify.breaks("an old answer of the keychain counts", verdict(.OldAnswer), .{}),
+        verify.breaks("the folder moves two times", verdict(.SecondMove), op: .Some("step"), kind: .Some(.Custom("Fault.MovedOpen"))),
+    ])
+}

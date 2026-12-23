@@ -1,0 +1,146 @@
+/// The text format of Slack as plain text with links. Slack writes `&`, `<`, and `>` of a person as
+/// `&amp;`, `&lt;`, and `&gt;`, and a link, a mention, or a channel as `<target|label>`.
+/// Marks such as `*bold*` stay as they are.
+namespace slack
+
+/// A person of the workspace.
+@derive(Eq)
+pub struct Named {
+    pub user: str
+    pub name: str
+}
+
+/// The name of a person, when it is known.
+pub fn name_in(people: Vec<Named>, user: str) -> Option<str> {
+    let i = people.find_index({ p => p.user == user }) ?? return .None
+    .Some(people[i].name.clone())
+}
+
+/// A text to show, with the links on it.
+@derive(Eq)
+pub struct Plain {
+    pub body: str = ""
+    pub links: Vec<tw.Link> = []
+}
+
+fn entities(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let rest = text[i..]
+        if rest.starts_with("&amp;") { out.push("&"); i += 5 }
+        else if rest.starts_with("&lt;") { out.push("<"); i += 4 }
+        else if rest.starts_with("&gt;") { out.push(">"); i += 4 }
+        else {
+            let next = i + 1
+            while next < text.len() && text.byte(next) != '&' { next += 1 }
+            out.push(text[i..next])
+            i = next
+        }
+    }
+    out
+}
+
+/// The two parts of `target|label`. The label is empty when there is none.
+fn split_label(part: str) -> (str, str) {
+    let at = part.find("|") ?? return (part.clone(), "")
+    (part[0..at].clone(), part[at + 1..].clone())
+}
+
+/// The user id of a mention part (`@U1` or `@U1|ada`), with its label.
+fn mention_of(part: str) -> Option<(str, str)> {
+    let (target, label) = split_label(part)
+    if target.len() < 2 || target.byte(0) != '@' { return .None }
+    .Some((target[1..].clone(), label))
+}
+
+fn Plain.add(mut p: Plain, words: str, target: Option<tw.Target>) {
+    let start = p.body.len()
+    p.body.push(words)
+    if target is .Some(to) && p.body.len() > start {
+        p.links.push(tw.Link { start, end: p.body.len(), target: to.clone() })
+    }
+}
+
+fn Plain.add_words(mut p: Plain, words: str) {
+    let plain = entities(words)
+    p.body.push(plain)
+}
+
+/// Adds the part between `<` and `>`. False when it is not a part of the format.
+fn Plain.add_part(mut p: Plain, part: str, people: Vec<Named>) -> bool {
+    if part.is_empty() { return false }
+    if mention_of(part) is .Some(mention) {
+        let name = if mention.1.is_empty() { name_in(people, mention.0) ?? mention.0.clone() } else { entities(mention.1) }
+        p.add("@$name", .Some(.Mention(.None)))
+        return true
+    }
+    let (target, raw) = split_label(part)
+    let label = entities(raw)
+    let first: u8 = if target.is_empty() { 0 } else { target.byte(0) }
+    match first {
+        '#' => p.add("#${if label.is_empty() { target[1..].clone() } else { label }}", .None)
+        '!' => {
+            let word = target[1..target.find("^") ?? target.len()].clone()
+            // `<!here>`, and `<!subteam^S1|@team>` or `<!date^1^{date}|text>`.
+            p.add(if label.is_empty() { "@$word" } else { label }, .None)
+        }
+        _ => {
+            let address = entities(target)
+            let mail = address.starts_with("mailto:") || address.starts_with("tel:")
+            if !mail && !address.contains("://") { return false }
+            let shown = if !label.is_empty() { label }
+                else if mail { address[(address.find(":") ?? 0) + 1..].clone() }
+                else { address.clone() }
+            let url: Option<tw.Target> = if tw.openable_url(address) is .Some(open) { .Some(.Web(open)) } else { .None }
+            p.add(shown, url)
+        }
+    }
+    true
+}
+
+/// The part that starts after the `<` at `at`, or none when the text has no end for it.
+fn part_at(text: str, at: u64) -> Option<str> {
+    let rest = text[at + 1..]
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '>' { return .Some(rest[0..i].clone()) }
+        if b == '<' || b == '\n' { return .None }
+    }
+    .None
+}
+
+/// The text of a message for the screen. `people` gives the names of the mentions.
+pub fn plain_text(text: str, people: Vec<Named>) -> Plain {
+    let p = Plain {}
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '<' && part_at(text, i) is .Some(part) {
+            p.add_words(text[from..i])
+            from = i
+            if p.add_part(part, people) { from = i + part.len() + 2 }
+            i += part.len() + 2
+        } else {
+            i += 1
+        }
+    }
+    p.add_words(text[from..])
+    p.links = tw.with_web_links(p.body, p.links.clone())
+    p
+}
+
+/// The people that a text mentions with no name in it, `most` at most.
+pub fn mentioned(text: str, most: u64) -> Vec<str> {
+    let users: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() && users.len() < most {
+        if text.byte(i) == '<' && part_at(text, i) is .Some(part) {
+            if mention_of(part) is .Some(mention) && mention.1.is_empty() && !users.contains(mention.0) { users.push(mention.0.clone()) }
+            i += part.len() + 1
+        }
+        i += 1
+    }
+    users
+}

@@ -1,0 +1,769 @@
+/// One message of a thread: its bubble with the quote, the media, the text, the time, and the card,
+/// and under it the bot buttons and the reactions.
+namespace desk
+
+const PAD_X: f32 = 14.0
+const PAD_Y: f32 = 9.0
+const GAP: f32 = 6.0
+const SENDER_PIC: f32 = 30.0
+const GUTTER: f32 = SENDER_PIC + S
+const BUBBLE_MAX: f32 = 540.0
+const PHOTO_MAX: f32 = 360.0
+const PHOTO_MIN: f32 = 64.0
+const EMOJI_SIZE: f32 = 38.0
+const CARD_MAX: f32 = 360.0
+const KEY_H: f32 = 34.0
+
+/// What every message of a thread shares.
+@derive(Copy)
+struct Talk {
+    account: tw.Account
+    chat: core.ChatRef
+    group: bool
+    colors: bool
+    actions: tw.Actions
+    selecting: bool
+    /// The window makes the cards of web pages.
+    cards: bool
+}
+
+/// How the messages beside this one change it.
+struct Look {
+    day: str = ""
+    show_sender: bool = false
+    run_end: bool = false
+    time: str = ""
+}
+
+@derive(Copy)
+struct BubbleInk {
+    fill: ui.Color
+    body: ui.Color
+    link: ui.Color
+    time: ui.Color
+    read: ui.Color
+    error: ui.Color
+    action: ui.Color
+}
+
+fn bubble_ink(pal: Pal, emoji: bool, own: bool, person: Option<ui.Color>) -> BubbleInk {
+    if emoji { return BubbleInk { fill: ui.Color.clear(), body: pal.text, link: pal.link, time: pal.text3, read: pal.accent, error: pal.error, action: pal.accent } }
+    if own { return BubbleInk { fill: pal.out, body: pal.on_out, link: pal.out_link, time: pal.out_meta, read: pal.on_out, error: pal.out_error, action: pal.on_out } }
+    BubbleInk { fill: person ?? pal.surface, body: pal.text, link: pal.link, time: pal.text3, read: pal.text3, error: pal.error, action: pal.accent }
+}
+
+const CLIP_LABELS: [str; 6] = ["[video]", "[video message]", "[GIF]", "Video", "Animation", "Video message"]
+
+/// The text of a row. A video with no caption has only a label, and the player says the same.
+fn shown_body(m: tw.Message) -> str {
+    if m.video is .Some(_) && CLIP_LABELS.any({ l => l == m.body }) { "" } else { m.body.clone() }
+}
+
+fn has_media(m: tw.Message) -> bool { m.photo is .Some(_) || m.audio is .Some(_) || m.video is .Some(_) || m.file is .Some(_) }
+
+/// One to three emoji and nothing else.
+fn only_emoji(m: tw.Message) -> bool {
+    !has_media(m) && m.links.is_empty() && !m.body.is_empty() && emoji.only(m.body.trim(), 3) is .Some(_)
+}
+
+/// The first line of a text, short.
+fn first_line(body: view str) -> str {
+    let own = body.to_owned()
+    for line in own.split("\n") {
+        let one = line.trim()
+        if one.is_empty() { continue }
+        if std.text.char_count(one) <= 80 { return one.clone() }
+        let end = one.len()
+        let n: u64 = 0
+        let at: u64 = 0
+        while at < one.len() {
+            if n == 80 {
+                end = at
+                break
+            }
+            at += one.decode_char(at).len
+            n += 1
+        }
+        return "${one[0..end]}…"
+    }
+    "Media"
+}
+
+/// The box of a photo: it fits in a square, and a small photo grows.
+fn photo_box(width: u32, height: u32, room: f32) -> (f32, f32) {
+    let (w, h) = (std.num.max(width, 1u32).to_f32(), std.num.max(height, 1u32).to_f32())
+    let fit = std.f32.min(std.f32.min(PHOTO_MAX / w, PHOTO_MAX / h), 1.0)
+    w *= fit
+    h *= fit
+    let short = std.f32.min(w, h)
+    if short < PHOTO_MIN {
+        let grow = PHOTO_MIN / short
+        if w * grow <= PHOTO_MAX && h * grow <= PHOTO_MAX {
+            w *= grow
+            h *= grow
+        }
+    }
+    if w > room {
+        h *= room / w
+        w = room
+    }
+    (std.f32.max(std.f32.round(w), 1.0), std.f32.max(std.f32.round(h), 1.0))
+}
+
+fn size_ready(s: tw.PhotoSize) -> bool { !s.path.is_empty() || !s.bytes.is_empty() }
+
+/// The size whose width is nearest to two pixels for each point.
+fn best_size(p: tw.Photo, w: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let off: f32 = 0.0
+    for i in 0..p.sizes.len() {
+        let d = std.f32.abs(p.sizes[i].width.to_f32() - w * 2.0)
+        if best is .None || d < off || (d == off && p.sizes[i].width > p.sizes[best ?? 0].width) {
+            best = .Some(i)
+            off = d
+        }
+    }
+    best
+}
+
+/// The size that can show now: the best one, else the largest that is here.
+fn shown_size(p: tw.Photo, w: f32) -> (Option<u64>, bool) {
+    let best = best_size(p, w)
+    if best is .Some(i) && size_ready(p.sizes[i]) { return (best, true) }
+    let other: Option<u64> = .None
+    for i in 0..p.sizes.len() {
+        if size_ready(p.sizes[i]) && (other is .None || p.sizes[i].width > p.sizes[other ?? 0].width) { other = .Some(i) }
+    }
+    (other, false)
+}
+
+
+/// The pixels of a photo in `at`, and the wish for a better size. `hidden` shows only the blur.
+/// `true` when the size for this box shows.
+fn photo_pixels(mut p: Painter, t: Talk, id: view str, photo: tw.Photo, at: ui.Rect, radius: f32, hidden: bool) -> bool {
+    p.fill(at, black(24.0 / 255.0), radius)
+    if !p.seen(at) { return true }
+    let (size, best) = shown_size(photo, at.w)
+    let shown = false
+    if !hidden && size is .Some(i) {
+        let s = photo.sizes[i].clone()
+        shown = if s.path.is_empty() { p.pic(at, hash_n(bytes_key(s.bytes), 5), radius) { .Bytes(s.bytes.clone()) } }
+            else { p.pic(at, hash_of(6, s.path), radius) { .File(s.path.clone()) } }
+    }
+    if !shown && !photo.mini.is_empty() {
+        let _ = p.pic(at, hash_n(bytes_key(photo.mini), 7), radius) { .Bytes(photo.mini.clone()) }
+    }
+    if hidden { return true }
+    if !best && !photo.failed && best_size(photo, at.w) is .Some(i) && photo.sizes[i].file is .Some(file) {
+        p.wants.push(.LoadPhoto { account: t.account, message: id.to_owned(), file })
+    }
+    shown && best
+}
+
+/// A photo in a bubble. Gives its size.
+fn photo(u: Ui, mut p: Painter, t: Talk, id: view str, photo: tw.Photo, x: f32, y: f32, room: f32, move act: Act) -> (f32, f32) needs { ui.WindowHost } {
+    let (w, h) = photo_box(photo.width, photo.height, room)
+    let at = ui.Rect.new(x, y, w, h)
+    if p.quiet { return (w, h) }
+    let hidden = photo.spoiler && !u.revealed.any { r => r == id }
+    let done = photo_pixels(mut p, t, id, photo, at, 4.0, hidden)
+    if photo.failed {
+        let mid = y + h / 2.0
+        p.lift()
+        p.text(ui.Rect.new(x, mid - 20.0, w, 16.0), "Image didn't load.", SECONDARY, REGULAR, p.pal.text, .Center)
+        if best_size(photo, w) is .Some(i) && photo.sizes[i].file is .Some(file) {
+            let box = ui.Rect.new(x + w / 2.0 - 36.0, mid + 3.0, 72.0, 22.0)
+            plain_button(mut p, box, "Retry", CAPTION, .Do(.LoadPhoto { account: t.account, message: id.to_owned(), file }), true)
+        }
+        return (w, h)
+    }
+    if !done { p.icon(at, .Spinner, 22.0, p.pal.text2) }
+    if hidden { p.zone(at, .Reveal(id.to_owned()), "Show the photo", .Button) }
+    else { p.zone(at, move act, "Photo", .Button) }
+    (w, h)
+}
+
+/// A button with a fill, and a text in its middle.
+fn plain_button(mut p: Painter, at: ui.Rect, name: view str, size: f32, move act: Act, enabled: bool) needs { ui.WindowHost } {
+    p.fill(at, if enabled && p.hot(act) { mix(p.pal.bg, p.pal.text, 0.08) } else { p.pal.bg }, R_CONTROL)
+    let w = std.f32.min(p.label_w(name, size, REGULAR), at.w - 8.0)
+    let _ = p.label(at.x + (at.w - w) / 2.0, at.y + (at.h - line_h(size)) / 2.0, w + 2.0, name, size, REGULAR, if enabled { p.pal.text } else { p.pal.text3 })
+    p.zone_with(at, move act, .Nothing, name, .Button, enabled)
+}
+
+/// A button in a bubble, as wide as its text, with an icon before it. Gives its width.
+fn media_button(mut p: Painter, x: f32, y: f32, icon: Option<Icon>, name: view str, move act: Act) -> f32 needs { ui.WindowHost } {
+    let lead: f32 = if icon is .Some(_) { 14.0 } else { 0.0 }
+    let w = p.ink.width(name, CAPTION, REGULAR) + lead + 28.0
+    let at = ui.Rect.new(x, y, w, 32.0)
+    p.fill(at, if p.hot(act) { mix(p.pal.bg, p.pal.text, 0.08) } else { p.pal.bg }, R_CONTROL)
+    if icon is .Some(i) { p.icon(ui.Rect.new(x + 13.0, y, 12.0, 32.0), i, 16.0, p.pal.text) }
+    p.text(ui.Rect.new(x + 14.0 + lead, y + 8.0, w, 16.0), name, CAPTION, REGULAR, p.pal.text, .Left)
+    p.zone(at, move act, name, .Button)
+    w
+}
+
+/// A spinner and a line, or a line and a button. Give the width.
+fn waiting_line(mut p: Painter, x: f32, y: f32, text: view str) -> f32 needs { ui.WindowHost } {
+    p.icon(ui.Rect.new(x, y + 9.0, 14.0, 14.0), .Spinner, 14.0, p.pal.text2)
+    22.0 + p.label(x + 22.0, y + 8.0, 400.0, text, CAPTION, REGULAR, p.pal.text2)
+}
+
+fn failed_line(mut p: Painter, x: f32, y: f32, text: view str, ink: ui.Color, move act: Act) -> f32 needs { ui.WindowHost } {
+    let w = p.ink.width(text, CAPTION, REGULAR)
+    p.text(ui.Rect.new(x, y + 8.0, w + 2.0, 16.0), text, CAPTION, REGULAR, ink, .Left)
+    w + S + media_button(mut p, x + w + S, y, .None, "Retry", move act)
+}
+
+/// A voice note. Gives its width. It is 32 high.
+fn voice(u: Ui, mut p: Painter, t: Talk, id: view str, a: tw.Audio, x: f32, y: f32) -> f32 needs { ui.WindowHost } {
+    match u.voice.face(t.account, id) {
+        .Waiting => waiting_line(mut p, x, y, "Loading voice message…")
+        .Playing => media_button(mut p, x, y, .Some(.Pause), "Pause", .Voice(id.to_owned()))
+        .Failed => failed_line(mut p, x, y, if a.stop is .Some(.SlackFilesDenied) { SLACK_FILES } else { "Couldn't play this voice message." }, p.pal.error, .Voice(id.to_owned()))
+        .Idle => media_button(mut p, x, y, .Some(.Play), if a.secs == 0 { "Play" } else { "Play ${length(a.secs.to_u64())}" }, .Voice(id.to_owned()))
+    }
+}
+
+const SLACK_FILES: str = "Slack did not let thinwire read this file. Install the Slack app again."
+
+/// The controls of a video. Gives their width.
+fn clip(u: Ui, mut p: Painter, t: Talk, id: view str, v: tw.Video, x: f32, y: f32) -> f32 needs { ui.WindowHost } {
+    match u.clip.face(t.account, id) {
+        .Waiting => waiting_line(mut p, x, y, "Loading video…")
+        .Playing => if u.clip_inline { media_button(mut p, x, y, .None, "Stop", .StopClip) } else { p.label(x, y + 8.0, 400.0, "Playing…", CAPTION, REGULAR, p.pal.text2) }
+        .Failed => failed_line(mut p, x, y, "Couldn't play this video.", p.pal.error, .Clip(id.to_owned()))
+        .Idle => media_button(mut p, x, y, .Some(.Play), if v.secs == 0 { "Play video" } else { "Play video ${length(v.secs.to_u64())}" }, .Clip(id.to_owned()))
+    }
+}
+
+/// A GIF in the place of its thumbnail. Gives its size.
+fn gif(mut u: Ui, mut p: Painter, t: Talk, m: tw.Message, v: tw.Video, x: f32, y: f32, room: f32) -> (f32, f32) needs { ui.WindowHost } {
+    let hidden = if m.photo is .Some(pic) { pic.spoiler && !u.revealed.any({ r => r == m.id }) } else { false }
+    let g = u.gif_at(t.account, m.id)
+    let (pw, ph): (u32, u32) = if v.width > 0 && v.height > 0 { (v.width, v.height) }
+        else if m.photo is .Some(pic) { (pic.width, pic.height) }
+        else if u.gifs[g].w > 0 { (u.gifs[g].w, u.gifs[g].h) }
+        else { (320, 180) }
+    let (w, h) = photo_box(pw, ph, room)
+    let at = ui.Rect.new(x, y, w, h)
+    let failed = u.gifs[g].failed || v.failed
+    let whole = if failed { h + GAP + 32.0 } else { h }
+    if p.quiet { return (if failed { std.f32.max(w, 210.0) } else { w }, whole) }
+    if hidden {
+        if m.photo is .Some(pic) { let _ = photo(u, mut p, t, m.id, pic, x, y, room, .Nothing) }
+        return (w, whole)
+    }
+    let wants = !failed && (u.gifs[g].choice ?? !u.still)
+    let here = !v.path.is_empty()
+    let plays = wants && here
+    if p.seen(at) {
+        u.gifs[g].drawn = u.frame
+        u.gifs[g].wants = plays
+        if u.gifs[g].path != v.path { u.gifs[g].path = v.path.clone() }
+    }
+    if u.gifs[g].image != ui.ImageId.none() {
+        p.live(at, u.gifs[g].image)
+    } else if m.photo is .Some(pic) && !pic.failed {
+        let _ = photo_pixels(mut p, t, m.id, pic, at, R_ROW, false)
+    } else {
+        p.fill(at, black(24.0 / 255.0), R_ROW)
+    }
+    let asked = u.gifs[g].choice == .Some(true)
+    if wants && asked && !here { p.icon(at, .Spinner, 22.0, p.pal.text2) }
+    else if !plays && !failed { p.icon(at, .PlayBadge, std.f32.min(48.0, std.f32.min(w, h) * 0.6), p.pal.text) }
+    p.zone(at, .Gif(m.id.clone()), if plays { "Pause GIF" } else { "Play GIF" }, .Button)
+    if failed { let _ = failed_line(mut p, x, y + h + GAP, "Couldn't play this GIF.", p.pal.error, .Gif(m.id.clone())) }
+    (w, whole)
+}
+
+/// "PDF", "TXT", or "File".
+fn kind_label(f: tw.File) -> str {
+    let mime = f.mime.ascii_lower_str()
+    if mime == "application/pdf" { return "PDF" }
+    let dot: Option<u64> = .None
+    for i in 0..f.name.len() { if f.name.byte(i) == '.' { dot = .Some(i) } }
+    let .Some(at) = dot else { return "File" }
+    let end = f.name[at + 1..]
+    if end.is_empty() || end.len() > 5 { return "File" }
+    for i in 0..end.len() {
+        let b = end.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return "File" }
+    }
+    end.clone().ascii_upper_str()
+}
+
+/// A document. Gives its size.
+fn file(u: Ui, mut p: Painter, t: Talk, id: view str, f: tw.File, x: f32, y: f32, room: f32) -> (f32, f32) needs { ui.WindowHost } {
+    let top = y
+    let w: f32 = 160.0
+    if f.preview is .Some(pic) {
+        let (pw, ph) = photo(u, mut p, t, id, pic, x, top, room, .Nothing)
+        w = std.f32.max(w, pw)
+        top += ph + GAP
+    }
+    w = std.f32.max(w, p.label(x, top, room, f.name, BODY, REGULAR, p.pal.text))
+    if p.quiet { w = std.f32.max(w, std.f32.min(p.label_w(f.name, BODY, REGULAR) + 2.0, room)) }
+    top += 18.0 + GAP
+    let about = if f.size > 0 { "${kind_label(f)}  ${file_size(f.size)}" } else { kind_label(f) }
+    let _ = p.label(x, top, room, about, CAPTION, REGULAR, p.pal.text2)
+    top += 15.0 + GAP
+    let here = !f.path.is_empty()
+    if !here && f.file <= 0 { return (w, top - GAP - y) }
+    if here {
+        let next = media_button(mut p, x, top, .None, "Open", .OpenFile(id.to_owned()))
+        let _ = media_button(mut p, x + next + S, top, .None, "Save…", .SaveTo(id.to_owned()))
+        if u.open_failed.any({ o => o == id }) {
+            top += 32.0 + GAP
+            let _ = p.label(x, top, room, "Couldn't open this file.", CAPTION, REGULAR, p.pal.error)
+            return (w, top + 15.0 - y)
+        }
+    } else if f.failed {
+        let _ = media_button(mut p, x, top, .None, "Retry", .GetFile(id.to_owned()))
+    } else if u.fetching.any({ o => o == id }) {
+        let _ = waiting_line(mut p, x, top, "Downloading…")
+    } else {
+        let _ = media_button(mut p, x, top, .None, "Download", .GetFile(id.to_owned()))
+    }
+    (w, top + 32.0 - y)
+}
+
+/// The message that a reply answers.
+struct Replied { sender: str, text: str, own: bool }
+
+fn replied(c: core.Core, pane: core.Pane, m: tw.Message) -> Option<Replied> {
+    let .Some(id) = m.reply_to else {
+        return match m.quote {
+            .Some(q) => .Some(Replied { sender: q.sender.clone(), text: first_line(q.text), own: false })
+            .None => .None
+        }
+    }
+    if c.row_at(pane, id) is .Some(i) {
+        let rows = c.rows(pane)
+        return .Some(Replied { sender: rows[i].sender.clone(), text: first_line(rows[i].body), own: rows[i].outbound })
+    }
+    match m.quote {
+        .Some(q) => .Some(Replied { sender: q.sender.clone(), text: first_line(q.text), own: false })
+        .None => .Some(Replied { sender: "", text: "An older message", own: false })
+    }
+}
+
+/// The quote of a reply. It is as wide as the bubble. Gives the width that it needs and its height.
+fn quote(mut p: Painter, t: Talk, m: tw.Message, r: Replied, x: f32, y: f32, w: f32) -> (f32, f32) needs { ui.WindowHost } {
+    let named = !r.sender.is_empty()
+    let h: f32 = if named { 50.0 } else { 29.0 }
+    if p.quiet {
+        let need = p.label_w(r.text, CAPTION, REGULAR)
+        if named { need = std.f32.max(need, p.label_w(r.sender, CAPTION, SEMIBOLD)) }
+        return (need + 3.0 + 2.0 * S + 2.0, h)
+    }
+    let colored = t.group && !r.own && named && !m.outbound
+    let ink = if m.outbound { p.pal.on_out } else if colored { p.pal.avatar_ink(name_index(r.sender)) } else { p.pal.accent }
+    let at = ui.Rect.new(x, y, w, h)
+    p.fill(at, p.pal.quote_fill(m.outbound), 4.0)
+    p.fill(ui.Rect.new(x, y, 3.0, h), ink, 1.0)
+    let left = x + 3.0 + S
+    if named { let _ = p.label(left, y + 5.0, w - 3.0 - 2.0 * S, r.sender, CAPTION, SEMIBOLD, ink) }
+    let _ = p.label(left, if named { y + 26.0 } else { y + 7.0 }, w - 3.0 - 2.0 * S, r.text, CAPTION, REGULAR, if m.outbound { p.pal.out_meta } else { p.pal.text2 })
+    if m.reply_to is .Some(id) && !t.selecting { p.zone(at, .Do(.JumpToMessage { message: id.clone() }), "Show the replied message", .Button) }
+    (w, h)
+}
+
+/// The mark of an own message, and its color.
+fn delivery_mark(m: tw.Message, ink: BubbleInk) -> (str, ui.Color) {
+    if !m.outbound { return ("", ink.time) }
+    match m.delivery {
+        .Pending => ("Sending…", ink.time)
+        .Sent => ("✓", ink.time)
+        .Read => ("✓✓", ink.read)
+        .Failed => ("", ink.time)
+    }
+}
+
+/// The card of a web page. Gives its size.
+fn card(u: Ui, mut p: Painter, t: Talk, m: tw.Message, card: tw.Preview, x: f32, y: f32, room: f32) -> (f32, f32) needs { ui.WindowHost } {
+    let .Some(url) = tw.openable_url(card.url) else { return (0.0, 0.0) }
+    let _ = u
+    let host = tw.url_host(url).clone().ascii_lower_str()
+    let w = std.f32.clamp(room, 128.0, CARD_MAX)
+    let (title_ink, ink) = if m.outbound { (p.pal.on_out, p.pal.out_meta) } else { (p.pal.text, p.pal.text2) }
+    let large = if card.photo is .Some(pic) { pic.width == 0 || pic.width >= 240 } else { false }
+    let small = card.photo is .Some(_) && !large
+    let pic_h: f32 = if large && card.photo is .Some(pic) {
+        let ratio: f32 = if pic.width > 0 && pic.height > 0 { pic.height.to_f32() / pic.width.to_f32() } else { 0.5625 }
+        std.f32.round(std.f32.clamp(w * ratio, 96.0, 320.0))
+    } else { 0.0 }
+    let text_x = x + S + if small { 64.0 + S } else { 0.0 }
+    let text_w = x + w - S - text_x
+    let top = y + pic_h + S
+    let words = top
+    let title = card.title.trim()
+    let about = card.description.trim()
+    // The words lie over the fill, and the fill needs their height.
+    let quiet = p.quiet
+    p.quiet = true
+    let h = card_words(mut p, title, about, host, text_x, words, text_w, title_ink, ink)
+    p.quiet = quiet
+    if small { h = std.f32.max(h, 64.0) }
+    let whole = pic_h + S + h + 2.0 * S
+    if quiet { return (w, whole) }
+    let at = ui.Rect.new(x, y, w, whole)
+    p.fill(at, p.pal.quote_fill(m.outbound), 6.0)
+    if card.photo is .Some(pic) {
+        let box = if large { ui.Rect.new(x, y, w, pic_h) } else { ui.Rect.new(x + S, top, 64.0, 64.0) }
+        let _ = photo_pixels(mut p, t, m.id, pic, box, 6.0, false)
+        if card.video { p.icon(box, .PlayBadge, std.f32.min(48.0, std.f32.min(box.w, box.h) * 0.6), p.pal.text) }
+    }
+    let _ = card_words(mut p, title, about, host, text_x, words, text_w, title_ink, ink)
+    let name = if title.is_empty() { "Link preview, $host" } else { "Link preview, $title, $host" }
+    p.zone(at, if t.selecting { .Nothing } else { .Url(url) }, name, .Button)
+    (w, whole)
+}
+
+fn card_words(mut p: Painter, title: view str, about: view str, host: view str, x: f32, y: f32, w: f32, title_ink: ui.Color, ink: ui.Color) -> f32 needs { ui.WindowHost } {
+    let top = y
+    if !title.is_empty() { top += two_lines(mut p, title, x, top, w, BODY, SEMIBOLD, title_ink) + 2.0 }
+    if !about.is_empty() { top += two_lines(mut p, about, x, top, w, CAPTION, REGULAR, ink) + 2.0 }
+    top += 3.0
+    p.icon(ui.Rect.new(x, top, 14.0, 15.0), .Link, 14.0, ink)
+    let _ = p.label(x + 19.0, top, w - 19.0, host, CAPTION, REGULAR, ink)
+    top + 15.0 - y
+}
+
+/// A text in two lines at most. Gives its height.
+fn two_lines(mut p: Painter, text: view str, x: f32, y: f32, w: f32, size: f32, face: u8, ink: ui.Color) -> f32 needs { ui.WindowHost } {
+    let flat = one_line(text)
+    let i = p.ink.lines(flat, size, face, w)
+    let h = p.ink.paras[i].line_h
+    if p.ink.paras[i].lines <= 2 {
+        p.para(x, y, i, flat, ink, ink)
+        return p.ink.paras[i].h()
+    }
+    let cut = flat.len()
+    for run in p.ink.paras[i].runs { if run.line == 1 && run.start < cut { cut = run.start } }
+    let _ = p.label(x, y, w, flat[0..cut], size, face, ink)
+    let _ = p.label(x, y + h, w, flat[cut..], size, face, ink)
+    2.0 * h
+}
+
+/// The width of the time and the mark.
+fn time_w(mut p: Painter, look: Look, mark: str) -> f32 needs { ui.WindowHost } {
+    let a = p.ink.width(look.time, CAPTION, REGULAR)
+    let b = p.ink.width(mark, CAPTION, REGULAR)
+    if a > 0.0 && b > 0.0 { a + XS + b } else { a + b }
+}
+
+/// Everything inside a bubble, from `x`, `y`. With `p.quiet` it only measures. `w` is the width of the
+/// bubble content, or 0 while it is not known. Gives the size of the content.
+fn inside_bubble(c: core.Core, mut u: Ui, mut p: Painter, pane: core.Pane, t: Talk, m: tw.Message, look: Look, ink: BubbleInk, x: f32, y: f32, w: f32, most: f32) -> (f32, f32) needs { ui.WindowHost } {
+    let wide: f32 = 0.0
+    let top = y
+    let parts: u64 = 0
+    if look.show_sender {
+        let sender_ink = p.pal.avatar_ink(name_index(m.sender))
+        let used = p.label(x, top, most, m.sender, CAPTION, SEMIBOLD, sender_ink)
+        wide = if p.quiet { std.f32.min(p.label_w(m.sender, CAPTION, SEMIBOLD) + 1.0, most) } else { used }
+        top += 15.0 + GAP
+        parts += 1
+    }
+    if replied(c, pane, m) is .Some(r) {
+        let (qw, qh) = quote(mut p, t, m, r, x, top, w)
+        wide = std.f32.max(wide, std.f32.min(qw, most))
+        top += qh + 2.0 * GAP
+        parts += 1
+    }
+    let is_gif = if m.video is .Some(v) { v.clip is .Gif } else { false }
+    if m.video is .Some(v) {
+        if is_gif {
+            let (gw, gh) = gif(mut u, mut p, t, m, v, x, top, most)
+            wide = std.f32.max(wide, gw)
+            top += gh + GAP
+        } else {
+            let playing = u.clip.face(t.account, m.id) is .Playing && u.clip_inline && u.clip_shown
+            if playing || m.photo is .Some(_) {
+                let (vw, vh): (u32, u32) = if v.width > 0 && v.height > 0 { (v.width, v.height) } else if m.photo is .Some(pic) { (pic.width, pic.height) } else { (u.clip_w, u.clip_h) }
+                let (pw, ph) = photo_box(vw, vh, most)
+                if playing {
+                    let at = ui.Rect.new(x, top, pw, ph)
+                    p.live(at, u.clip_image)
+                    p.zone(at, .ToggleClip, if u.clip_paused { "Play video message" } else { "Pause video message" }, .Button)
+                    wide = std.f32.max(wide, pw)
+                    top += ph + GAP
+                } else if m.photo is .Some(pic) {
+                    let (iw, ih) = photo(u, mut p, t, m.id, pic, x, top, most, .Clip(m.id.clone()))
+                    wide = std.f32.max(wide, iw)
+                    top += ih + GAP
+                }
+            }
+            wide = std.f32.max(wide, clip(u, mut p, t, m.id, v, x, top))
+            top += 32.0 + GAP
+        }
+        parts += 1
+    } else if m.photo is .Some(pic) {
+        let act: Act = if pic.secret { .Nothing } else { .Photo(m.id.clone()) }
+        let (iw, ih) = photo(u, mut p, t, m.id, pic, x, top, most, move act)
+        wide = std.f32.max(wide, iw)
+        top += ih + GAP
+        parts += 1
+    }
+    if m.audio is .Some(a) {
+        wide = std.f32.max(wide, voice(u, mut p, t, m.id, a, x, top))
+        top += 32.0 + GAP
+        parts += 1
+    }
+    if m.file is .Some(f) {
+        let (fw, fh) = file(u, mut p, t, m.id, f, x, top, most)
+        wide = std.f32.max(wide, std.f32.min(fw, most))
+        top += fh + GAP
+        parts += 1
+    }
+    if parts == 0 { top += GAP }
+
+    let body = shown_body(m)
+    let (mark, mark_ink) = delivery_mark(m, ink)
+    let time = time_w(mut p, look, mark)
+    let time_y = top
+    if !body.is_empty() || !has_media(m) {
+        let big = only_emoji(m)
+        let i = p.ink.para(body, if big { EMOJI_SIZE } else { BODY }, REGULAR, most, m.links)
+        let (tw_, h, last) = (p.ink.paras[i].w, p.ink.paras[i].h(), p.ink.paras[i].last_w)
+        wide = std.f32.max(wide, tw_)
+        if !p.quiet { text_body(u, mut p, t, m, body, i, ui.Rect.new(x, top, std.f32.max(tw_, 1.0), h), ink) }
+        let one = last + M + time <= most
+        if one {
+            if time > 0.0 { wide = std.f32.max(wide, last + M + time) }
+            time_y = top + h - 16.0
+            top += h
+        } else {
+            wide = std.f32.max(wide, time)
+            top += h + GAP
+            time_y = top
+            top += 15.0
+        }
+    } else {
+        wide = std.f32.max(wide, time)
+        top += 15.0
+    }
+    if time > 0.0 {
+        let left = x + w - time
+        if !look.time.is_empty() { p.text(ui.Rect.new(left, time_y, time + 2.0, 15.0), look.time, CAPTION, REGULAR, ink.time, .Left) }
+        if !mark.is_empty() {
+            let mw = p.ink.width(mark, CAPTION, REGULAR)
+            p.text(ui.Rect.new(x + w - mw, time_y, mw + 2.0, 15.0), mark, CAPTION, REGULAR, mark_ink, .Left)
+        }
+    }
+    if m.outbound && m.delivery is .Failed {
+        top += GAP
+        let fw = p.ink.width("Not sent.", CAPTION, REGULAR)
+        let rw = p.ink.width("Retry", CAPTION, REGULAR)
+        wide = std.f32.max(wide, fw + S + rw)
+        p.text(ui.Rect.new(x, top, fw + 2.0, 15.0), "Not sent.", CAPTION, REGULAR, ink.error, .Left)
+        let box = ui.Rect.new(x + fw + S, top, rw + 2.0, 15.0)
+        p.text(box, "Retry", CAPTION, REGULAR, ink.action, .Left)
+        p.fill(ui.Rect.new(box.x, box.y + 14.0, rw, 1.0), ink.action, 0.0)
+        p.zone(box, .Do(.Retry { message: m.id.clone() }), "Retry", .Button)
+        top += 15.0
+    }
+    if m.preview is .Some(web) {
+        let (cw, ch) = card(u, mut p, t, m, web, x, top + S, most)
+        if ch > 0.0 {
+            wide = std.f32.max(wide, cw)
+            top += S + ch
+        }
+    } else if t.cards && cards.wanted(t.account.kind, m) is .Some(url) {
+        if u.cards.get(url) is .Some(web) {
+            let (cw, ch) = card(u, mut p, t, m, web, x, top + S, most)
+            if ch > 0.0 {
+                wide = std.f32.max(wide, cw)
+                top += S + ch
+            }
+        } else if !p.quiet {
+            u.want_cards.push(url)
+        }
+    } else {
+        top += 5.0
+    }
+    (std.f32.min(std.f32.ceil(wide), most), top - y)
+}
+
+/// The text of a message with its selection, and the zone that selects and opens links.
+fn text_body(u: Ui, mut p: Painter, t: Talk, m: tw.Message, body: view str, i: u64, at: ui.Rect, ink: BubbleInk) needs { ui.WindowHost } {
+    if u.sel is .Some(sel) && sel.message == m.id && sel.from != sel.to {
+        let (from, to) = if sel.from < sel.to { (sel.from, sel.to) } else { (sel.to, sel.from) }
+        let shade = if m.outbound { ui.Color.srgb(255, 255, 255, 0.3) } else { p.pal.accent.with_alpha(0.35) }
+        mark_span(mut p, i, body, at.x, at.y, from, to, shade)
+        p.lift()
+    }
+    p.para(at.x, at.y, i, body, ink.body, ink.link)
+    if t.selecting || !p.seen(at) { return }
+    p.scene.texts.push(TextZone { at, message: m.id.clone(), para: i, pane: p.pane })
+    p.zone(ui.Rect.new(at.x - 4.0, at.y - 2.0, at.w + 8.0, at.h + 4.0), .Text(m.id.clone()), bubble_name(m, ""), .Label)
+}
+
+/// The fill behind `from..to` of a paragraph.
+fn mark_span(mut p: Painter, i: u64, text: view str, x: f32, y: f32, from: u64, to: u64, fill: ui.Color) needs { ui.WindowHost } {
+    let h = p.ink.paras[i].line_h
+    let (first, x0) = p.ink.caret(i, text, from)
+    let (last, x1) = p.ink.caret(i, text, to)
+    for line in first..last + 1 {
+        let a = if line == first { x0 } else { 0.0 }
+        let b = if line == last { x1 } else { p.ink.paras[i].line_w(line) + 4.0 }
+        if b > a { p.fill(ui.Rect.new(x + a, y + line.to_f32() * h, b - a, h), fill, 2.0) }
+    }
+}
+
+/// The name of a message for the command line: its text and its state in words.
+fn bubble_name(m: tw.Message, time: str) -> str {
+    let body = if !m.body.is_empty() { m.body.clone() } else if m.photo is .Some(_) { "Photo" } else if m.file is .Some(f) { f.name.clone() } else { "" }
+    let name = if time.is_empty() { body } else { "${m.sender} $time $body" }
+    let words: Vec<str> = []
+    if m.edited && time.is_empty() { words.push("edited") }
+    if m.outbound { words.push(match m.delivery { .Pending => "sending", .Sent => "sent", .Read => "read", .Failed => "not sent" }) }
+    if !words.is_empty() { name.push(" (${std.text.join(words, ", ")})") }
+    if !m.reactions.is_empty() {
+        let list: Vec<str> = ["${r.emoji} ${r.count}" for r in m.reactions]
+        name.push(". Reactions: ${std.text.join(list, ", ")}")
+    }
+    name
+}
+
+/// The size of one message row, measured before it draws.
+@derive(Copy)
+struct Sized { w: f32, h: f32, most: f32, keys: f32, marks: f32 }
+
+fn Sized.whole(s: Sized) -> f32 { s.h + 2.0 * PAD_Y + s.keys + s.marks }
+
+fn row_ink(p: Painter, t: Talk, m: tw.Message) -> BubbleInk {
+    let person: Option<ui.Color> = if t.colors && !m.outbound { .Some(p.pal.person_fill(m.sender)) } else { .None }
+    bubble_ink(p.pal, only_emoji(m), m.outbound, person)
+}
+
+fn measure(c: core.Core, mut u: Ui, mut p: Painter, pane: core.Pane, t: Talk, m: tw.Message, look: Look, room: f32) -> Sized needs { ui.WindowHost } {
+    let gutter = if t.group && !m.outbound { GUTTER } else { 0.0 }
+    let most = std.f32.floor(std.f32.clamp((room - gutter) * 0.78, 48.0, BUBBLE_MAX))
+    let ink = row_ink(p, t, m)
+    let quiet = p.quiet
+    p.quiet = true
+    let (w, h) = inside_bubble(c, mut u, mut p, pane, t, m, look, ink, 0.0, 0.0, 0.0, most)
+    p.quiet = quiet
+    let keys: f32 = if m.keyboard is .Some(k) { 10.0 + keyboard_h(k) } else { 0.0 }
+    let marks: f32 = if m.reactions.is_empty() { 0.0 } else { 10.0 + 20.0 }
+    Sized { w, h, most, keys, marks }
+}
+
+fn keyboard_h(k: tw.Keyboard) -> f32 {
+    let rows: u64 = 0
+    for row in k.rows { if !row.is_empty() { rows += 1 } }
+    if rows == 0 { 0.0 } else { rows.to_f32() * (KEY_H + 5.0) - 5.0 }
+}
+
+/// Draws a message whose line starts at `x`, `y` and is `room` wide.
+fn draw_message(c: core.Core, mut u: Ui, mut p: Painter, pane: core.Pane, t: Talk, m: tw.Message, look: Look, s: Sized, x: f32, y: f32, room: f32) needs { ui.WindowHost } {
+    let gutter = if t.group && !m.outbound { GUTTER } else { 0.0 }
+    let ink = row_ink(p, t, m)
+    let w = s.w + 2.0 * PAD_X
+    let h = s.h + 2.0 * PAD_Y
+    let left = if m.outbound { x + room - w } else { x + gutter }
+    let at = ui.Rect.new(left, y, w, h)
+    let name = bubble_name(m, if t.group { look.time.clone() } else { "" })
+    let picked = pane.selected.any { id => id == m.id }
+    let can_pick = t.actions.forward && core.can_forward(m)
+    p.menu = .Open(.Message(m.id.clone()))
+    p.zone(ui.Rect.new(x, y, room, s.whole()), .Line(m.id.clone()), "", .Back)
+    let glow: f32 = if u.flash is .Some(f) && f.message == m.id { f.left(u.ms) } else { 0.0 }
+    if picked || glow > 0.0 { p.frame(shrink(at, -4.0, -4.0), ui.Color.clear(), R_BUBBLE + 4.0, 2.0, p.pal.accent.with_alpha(if picked { 1.0 } else { glow })) }
+    if ink.fill.a > 0.0 {
+        p.fill(at, ink.fill, R_BUBBLE)
+        if look.run_end { p.fill(ui.Rect.new(if m.outbound { left + w - 21.0 } else { left }, y + h - 21.0, 21.0, 21.0), ink.fill, R_TAIL) }
+    }
+    p.zone(at, .Line(m.id.clone()), name, .Label)
+    p.lift()
+    let _ = inside_bubble(c, mut u, mut p, pane, t, m, look, ink, left + PAD_X, y + PAD_Y, s.w, s.most)
+    let below = y + h
+    if m.keyboard is .Some(k) && s.keys > 10.0 {
+        let kw = std.f32.min(std.f32.max(w, std.f32.min(260.0, s.most)), room - gutter)
+        let pressed: Option<str> = if c.pressed is .Some(wait) && wait.account == t.account && wait.message == m.id { .Some(wait.data.clone()) } else { .None }
+        keyboard(mut p, k, m.id, pressed, !t.selecting, if m.outbound { x + room - kw } else { left }, below + 10.0, kw)
+        below += s.keys
+    }
+    if s.marks > 0.0 { reactions(mut p, t, m, if m.outbound { x + room } else { left }, below + 10.0) }
+    if t.selecting && can_pick { p.zone(at, .Do(.Select { message: m.id.clone() }), "Select: $name", .Toggle(picked)) }
+    p.menu = .Nothing
+    if gutter > 0.0 && look.run_end { sender_pic(c, mut p, t, m, ui.Rect.new(left - gutter, y + h - SENDER_PIC, SENDER_PIC, SENDER_PIC)) }
+}
+
+fn sender_pic(c: core.Core, mut p: Painter, t: Talk, m: tw.Message, at: ui.Rect) needs { ui.WindowHost } {
+    if !p.seen(at) { return }
+    match c.sender_avatar(t.chat, m.sender) {
+        .Some(a) => {
+            avatar(mut p, at, a, m.sender, .None, p.pal.bg)
+            if a.path.is_empty() && a.bytes.is_empty() && a.file is .Some(_) {
+                p.wants.push(.LoadSenderAvatar { account: t.account, chat: m.conversation.clone(), sender: m.sender.clone() })
+            }
+        }
+        .None => person(mut p, at, name_index(m.sender), m.sender)
+    }
+}
+
+/// The rows of bot buttons. The buttons of one row share its width.
+fn keyboard(mut p: Painter, k: tw.Keyboard, message: view str, pressed: Option<str>, on: bool, x: f32, y: f32, w: f32) needs { ui.WindowHost } {
+    let top = y
+    let under = ui.Rect.new(x, y, w, keyboard_h(k))
+    p.zone(under, .Nothing, "", .Back)
+    for row in k.rows {
+        if row.is_empty() { continue }
+        let n = row.len().to_f32()
+        let bw = std.f32.max((w - 5.0 * (n - 1.0)) / n, 1.0)
+        for i in 0..row.len() {
+            let b = row[i].clone()
+            let at = ui.Rect.new(x + i.to_f32() * (bw + 5.0), top, bw, KEY_H)
+            let waiting = if b.press is .Callback { data } && pressed is .Some(d) { d == data } else { false }
+            let act: Act = match b.press {
+                .Callback { data } => .Do(.PressButton { message: message.to_owned(), data: data.clone() })
+                .Url { url } => .Url(url.clone())
+                .Copy { text } => .Copy(text.clone())
+                .SendText => .Do(.SendKeyboardText { text: b.text.clone() })
+                .Unsupported => .Nothing
+            }
+            let good = !(b.press is .Unsupported) && (if b.press is .Url { url } { tw.openable_url(url) is .Some(_) } else { true })
+            let label = if b.press is .Url { .. } { "${b.text} ↗" } else { b.text.clone() }
+            let enabled = on && good && !waiting
+            p.frame(at, if enabled && p.hot(act) { p.pal.hover } else { p.pal.surface }, R_CONTROL, 1.0, p.pal.border)
+            let lw = std.f32.min(p.label_w(label, BODY, REGULAR), bw - 16.0)
+            let _ = p.label(at.x + (bw - lw) / 2.0, top + 8.0, lw + 2.0, label, BODY, REGULAR, if good { p.pal.text } else { p.pal.text3 })
+            if waiting { p.icon(ui.Rect.new(at.x + bw - 26.0, top + 9.0, 16.0, 16.0), .Spinner, 14.0, p.pal.text2) }
+            let tip = match b.press {
+                .Url { url } => url.clone()
+                .Copy { .. } => "Copy to clipboard"
+                .Unsupported => "Open this button in the Telegram app."
+                _ => ""
+            }
+            p.tip(at, tip)
+            p.zone_with(at, move act, .Nothing, b.text, .Button, enabled)
+        }
+        top += KEY_H + 5.0
+    }
+}
+
+/// The reactions under a bubble, from its near side.
+fn reactions(mut p: Painter, t: Talk, m: tw.Message, edge: f32, y: f32) needs { ui.WindowHost } {
+    let x = edge
+    if m.outbound { for r in m.reactions { x -= reaction_w(mut p, r) + XS } }
+    if m.outbound { x += XS }
+    for r in m.reactions {
+        let w = reaction_w(mut p, r)
+        let at = ui.Rect.new(x, y, w, 20.0)
+        let act: Act = if t.actions.react { .Do(.React { message: m.id.clone(), emoji: r.emoji.clone(), add: !r.mine }) } else { .Nothing }
+        let fill = if r.mine { p.pal.selected } else if t.actions.react && p.hot(act) { p.pal.hover } else { p.pal.surface }
+        p.frame(at, fill, 10.0, if r.mine { 1.0 } else { 0.0 }, p.pal.accent)
+        p.emoji(ui.Rect.new(x + 8.0, y + 2.0, 16.0, 16.0), r.emoji, CAPTION)
+        if r.count > 1 { p.text(ui.Rect.new(x + 27.0, y + 3.0, w, 15.0), "${r.count}", CAPTION, REGULAR, p.pal.text, .Left) }
+        if r.people() is .Some(people) { p.tip(at, "${r.emoji} $people") }
+        p.zone_with(at, move act, .Nothing, "${r.emoji} ${r.count}", .Toggle(r.mine), t.actions.react)
+        x += w + XS
+    }
+}
+
+fn reaction_w(mut p: Painter, r: tw.Reaction) -> f32 needs { ui.WindowHost } {
+    if r.count > 1 { 27.0 + p.ink.width("${r.count}", CAPTION, REGULAR) + 9.0 } else { 32.0 }
+}
