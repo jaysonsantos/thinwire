@@ -94,7 +94,7 @@ keyring-core = "1"
 linux-keyutils-keyring-store = "1"
 # Secret Service (KDE Wallet / GNOME Keyring) over pure-Rust zbus: no libdbus
 # at build time. async-io keeps its executor off the tokio blocking pool.
-zbus-secret-service-keyring-store = { version = "1", features = [
+zbus-secret-service-keyring-store = { version = "2", features = [
   "rt-async-io-crypto-rust",
 ] }
 # Only for the error type: tell "Secret Service not present" from a failure.
