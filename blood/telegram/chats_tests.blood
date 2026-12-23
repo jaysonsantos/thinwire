@@ -1,0 +1,186 @@
+namespace telegram
+
+/// A chat in the main list with the order `order`.
+fn chat_json(id: i64, kind: str, title: str, order: i64) -> str {
+    "{'@type':'updateNewChat','chat':{'id':$id,'type':$kind,'title':'$title','accent_color_id':3,'unread_count':2,'permissions':{'can_send_basic_messages':true},'notification_settings':{'use_default_mute_for':true},'positions':[{'list':{'@type':'chatListArchive'},'order':'99'},{'list':{'@type':'chatListMain'},'order':'$order'}]}}"
+}
+
+fn private_chat(user: i64) -> str { "{'@type':'chatTypePrivate','user_id':$user}" }
+
+fn super_chat(group: i64, channel: bool) -> str { "{'@type':'chatTypeSupergroup','supergroup_id':$group,'is_channel':$channel}" }
+
+fn supergroup(id: i64, channel: bool, members: i64, status: str, more: str) -> str {
+    "{'@type':'updateSupergroup','supergroup':{'id':$id,'is_channel':$channel,'member_count':$members,'status':{'@type':'chatMemberStatus$status'$more}}}"
+}
+
+/// The rows of the chat list in `events`.
+fn rows(events: Vec<tw.Event>) -> Vec<tw.Conversation> {
+    let found: Vec<tw.Conversation> = []
+    for event in events { if event is .Chat(chat) { found.push(chat.clone()) } }
+    found
+}
+
+fn user_json(id: i64, first: str, more: str) -> str {
+    "{'@type':'updateUser','user':{'id':$id,'first_name':'$first','last_name':'','accent_color_id':2,'type':{'@type':'userTypeRegular'},'status':{'@type':'userStatusRecently'}$more}}"
+}
+
+test "a chat of the main list has a row" {
+    let r = linked()
+    r.td("{'@type':'updateNewChat','chat':{'id':5,'type':${private_chat(5)},'title':' Ada ','accent_color_id':9,'unread_count':2,'photo':{'small':{'id':44},'minithumbnail':{'data':'AQID'}},'last_message':{'date':1700,'content':{'@type':'messageText','text':{'text':'a\\n b'}}},'positions':[{'list':{'@type':'chatListMain'},'order':'8000000000000000001'}]}}")
+    let row = rows(r.told())[0].clone()
+    assert row == tw.Conversation {
+        id: "telegram:5", title: "Ada", participant: "Ada", preview: "a b", unread: 2, order: 8000000000000000001, last_at: 1700,
+        avatar: tw.Avatar { accent: .Some(0), file: .Some(44), mini: [1, 2, 3] },
+    }
+}
+
+test "only the main list counts, and a chat that leaves it goes away" {
+    let r = linked()
+    r.td(chat_json(5, private_chat(5), "Ada", 0))
+    assert r.told() == []
+    r.td("{'@type':'updateChatPosition','chat_id':5,'position':{'list':{'@type':'chatListArchive'},'order':'7'}}")
+    assert r.told() == []
+    r.td("{'@type':'updateChatPosition','chat_id':5,'position':{'list':{'@type':'chatListMain'},'order':'7'}}")
+    assert rows(r.told())[0].order == 7
+    r.td("{'@type':'updateChatLastMessage','chat_id':5,'last_message':null,'positions':[{'list':{'@type':'chatListArchive'},'order':'9'}]}")
+    assert r.told() == [.ChatRemoved("telegram:5")]
+}
+
+test "changes of a chat send its row again" {
+    let r = linked()
+    r.td(chat_json(5, private_chat(5), "Ada", 7))
+    let _ = r.told()
+    r.td("{'@type':'updateChatTitle','chat_id':5,'title':''}")
+    r.td("{'@type':'updateChatReadInbox','chat_id':5,'unread_count':0}")
+    r.td("{'@type':'updateChatPhoto','chat_id':5,'photo':null}")
+    r.td("{'@type':'updateChatAccentColors','chat_id':5,'accent_color_id':6}")
+    let rows = rows(r.told())
+    assert rows.len() == 4 && rows[0].title == "Chat" && rows[1].unread == 0 && rows[3].avatar.accent == .Some(6)
+}
+
+test "a mute of the scope mutes the chats that follow it" {
+    let r = linked()
+    r.td(chat_json(5, private_chat(5), "Ada", 7))
+    r.td(chat_json(-6, super_chat(6, false), "Club", 8))
+    r.td(chat_json(-7, super_chat(7, true), "News", 9))
+    let _ = r.told()
+    r.td("{'@type':'updateScopeNotificationSettings','scope':{'@type':'notificationSettingsScopeGroupChats'},'notification_settings':{'mute_for':100}}")
+    let rows_now = rows(r.told())
+    assert rows_now.len() == 1 && rows_now[0].id == "telegram:-6" && rows_now[0].muted
+    r.td("{'@type':'updateChatNotificationSettings','chat_id':-6,'notification_settings':{'use_default_mute_for':false,'mute_for':0}}")
+    assert !rows(r.told())[0].muted
+    r.td("{'@type':'updateScopeNotificationSettings','scope':{'@type':'notificationSettingsScopeGroupChats'},'notification_settings':{'mute_for':0}}")
+    assert r.told() == []
+}
+
+test "who can write" {
+    let r = linked()
+    let cases: Vec<(bool, str, str, bool)> = [
+        (true, "Creator", "", true),
+        (true, "Member", "", false),
+        (true, "Administrator", ",'rights':{'can_post_messages':true}", true),
+        (true, "Administrator", ",'rights':{'can_post_messages':false}", false),
+        (false, "Member", "", true),
+        (false, "Administrator", "", true),
+        (false, "Restricted", ",'permissions':{'can_send_basic_messages':false}", false),
+        (false, "Restricted", ",'permissions':{'can_send_basic_messages':true}", true),
+        (false, "Left", "", false),
+    ]
+    let id: i64 = 10
+    for (channel, state, more, writable) in cases {
+        id += 1
+        r.td(supergroup(id, channel, 5, state, more))
+        r.td(chat_json(0 - id, super_chat(id, channel), "G", 7))
+        let row = rows(r.told())[0].clone()
+        assert "$channel $state ${row.writable} ${row.group}" == "$channel $state $writable ${!channel}"
+    }
+    // The members of a group lose the right to write.
+    r.td("{'@type':'updateChatPermissions','chat_id':-15,'permissions':{'can_send_basic_messages':false}}")
+    assert !rows(r.told())[0].writable
+}
+
+test "the status line of a person" {
+    let r = linked()
+    r.td(user_json(5, "Ada", ""))
+    r.td(chat_json(5, private_chat(5), "Ada", 7))
+    assert r.told().contains(.ChatStatus { conversation: "telegram:5", status: .Some(.Recently) })
+    r.td("{'@type':'updateUserStatus','user_id':5,'status':{'@type':'userStatusOnline','expires':9}}")
+    assert r.told() == [.ChatStatus { conversation: "telegram:5", status: .Some(.Online) }]
+    r.td("{'@type':'updateUserStatus','user_id':5,'status':{'@type':'userStatusOnline','expires':10}}")
+    assert r.told() == []
+    r.td("{'@type':'updateUserStatus','user_id':5,'status':{'@type':'userStatusOffline','was_online':1700}}")
+    assert r.told() == [.ChatStatus { conversation: "telegram:5", status: .Some(.LastSeen(1700)) }]
+    r.td("{'@type':'updateUserStatus','user_id':5,'status':{'@type':'userStatusEmpty'}}")
+    assert r.told() == [.ChatStatus { conversation: "telegram:5", status: .Some(.LongAgo) }]
+    // The account is deleted.
+    r.td("{'@type':'updateUser','user':{'id':5,'first_name':'','type':{'@type':'userTypeDeleted'}}}")
+    assert r.told() == [.ChatStatus { conversation: "telegram:5", status: .None }]
+}
+
+test "the own chat, a bot, and the service account" {
+    let r = linked()
+    r.td(user_json(1, "Me", ""))
+    r.td(chat_json(1, private_chat(1), "Saved", 7))
+    r.td(user_json(777000, "Telegram", ",'is_support':true"))
+    r.td(chat_json(777000, private_chat(777000), "Telegram", 7))
+    for event in r.told() { assert !(event is .ChatStatus { .. }) }
+    r.td("{'@type':'updateUser','user':{'id':8,'first_name':'Bot','type':{'@type':'userTypeBot'}}}")
+    r.td(chat_json(8, private_chat(8), "Bot", 7))
+    assert r.told().contains(.ChatStatus { conversation: "telegram:8", status: .Some(.Bot) })
+    r.td("{'@type':'updateUserStatus','user_id':8,'status':{'@type':'userStatusOnline'}}")
+    assert r.told() == []
+}
+
+test "the counts of groups and channels" {
+    let r = linked()
+    r.td(supergroup(6, true, 1204, "Member", ""))
+    r.td(chat_json(-6, super_chat(6, true), "News", 7))
+    assert r.told().contains(.ChatStatus { conversation: "telegram:-6", status: .Some(.Subscribers(1204)) })
+    // A count of 0 means that TDLib does not know it.
+    r.td(supergroup(6, true, 0, "Member", ""))
+    assert r.told() == []
+    r.td("{'@type':'updateSupergroupFullInfo','supergroup_id':6,'supergroup_full_info':{'member_count':1205}}")
+    assert r.told() == [.ChatStatus { conversation: "telegram:-6", status: .Some(.Subscribers(1205)) }]
+    r.td("{'@type':'updateBasicGroup','basic_group':{'id':3,'member_count':6,'is_active':true,'status':{'@type':'chatMemberStatusMember'}}}")
+    r.td(chat_json(-3, "{'@type':'chatTypeBasicGroup','basic_group_id':3}", "Trip", 7))
+    let events = r.told()
+    assert events.contains(.ChatStatus { conversation: "telegram:-3", status: .Some(.Members(6)) }) && rows(events)[0].group
+}
+
+test "what TDLib sends before the session is ready shows at Ready, newest chat first" {
+    let r = opened()
+    r.td(user_json(5, "Ada", ""))
+    r.td(chat_json(5, private_chat(5), "Ada", 7))
+    r.td(chat_json(6, private_chat(6), "Bob", 9))
+    r.td(chat_json(7, private_chat(7), "Old", 0))
+    let _ = r.told()
+    r.state("Ready")
+    let events = r.told()
+    let names: Vec<str> = [row.title.clone() for row in rows(events)]
+    assert names == ["Bob", "Ada"]
+    assert events.contains(.ChatStatus { conversation: "telegram:5", status: .Some(.Recently) })
+}
+
+test "the chat list loads to its end" {
+    let r = linked()
+    r.ask(.LoadChats)
+    r.ask(.LoadChats)
+    assert r.waits() == ["loadChats"]
+    let _ = r.ok("loadChats")
+    assert r.waits() == ["loadChats"]
+    assert r.told() == [.Status { status: .Ready, detail: "Telegram chat list loaded." }, .ChatListLoaded]
+    let _ = r.refuse("loadChats", 404, "Not Found")
+    assert r.waits() == [] && r.told() == [.Status { status: .Ready, detail: "Telegram chat list is up to date." }, .ChatListLoaded]
+    r.ask(.LoadChats)
+    let _ = r.refuse("loadChats", 500, "x")
+    assert r.told() == [.Status { status: .Error, detail: "Could not load Telegram chats (TDLib 500)." }, .ChatListLoaded]
+}
+
+test "the outbox point only goes up" {
+    let r = linked()
+    r.td(chat_json(5, private_chat(5), "Ada", 7))
+    let _ = r.told()
+    r.td("{'@type':'updateChatReadOutbox','chat_id':5,'last_read_outbox_message_id':20}")
+    r.td("{'@type':'updateChatReadOutbox','chat_id':5,'last_read_outbox_message_id':10}")
+    assert r.told() == [.OutboxRead { conversation: "telegram:5", last: 20 }]
+}

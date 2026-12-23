@@ -1,0 +1,59 @@
+/// Ids: `slack:<channel>` is a chat, and `slack:<channel>:<rank>` is a message. The rank is the
+/// time stamp of Slack (`seconds.microseconds`) as one number, so the rows sort by it.
+namespace slack
+
+const PREFIX: str = "slack:"
+const MICROS: i64 = 1000000
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The number that `text` is, when it has only digits and fits.
+fn whole_number(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > 19 { return .None }
+    for i in 0..text.len() { if !is_digit(text.byte(i)) { return .None } }
+    let n = std.text.parse_u64(text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if n > 9223372036854775807 { .None } else { .Some(n.to_i64()) }
+}
+
+/// The Unix seconds of a time stamp, or 0 when it has none.
+pub fn seconds_of(ts: str) -> i64 { whole_number(ts[0..ts.find(".") ?? ts.len()]) ?? 0 }
+
+/// The number that messages sort by, or 0 for a time stamp that is not valid.
+pub fn rank_of(ts: str) -> i64 {
+    let dot = ts.find(".") ?? ts.len()
+    let Some(seconds) = whole_number(ts[0..dot]) else { return 0 }
+    let micros: i64 = 0
+    let unit: i64 = MICROS / 10
+    for i in dot..ts.len() {
+        let b = ts.byte(i)
+        if is_digit(b) && unit > 0 {
+            micros += (b - '0').to_i64() * unit
+            unit = unit / 10
+        }
+    }
+    std.i64.saturating_add(std.i64.saturating_mul(seconds, MICROS), micros)
+}
+
+/// The id of the chat of a channel.
+pub fn conversation_id(channel: str) -> str { "$PREFIX$channel" }
+
+/// The channel of a chat id, or none for an id of another kind.
+pub fn channel_of(conversation: str) -> Option<str> {
+    let channel = conversation.strip_prefix(PREFIX) catch { std.NotFound {} => return .None }
+    if channel.is_empty() || channel.contains(":") { .None } else { .Some(channel.clone()) }
+}
+
+/// The id of the row of a message.
+pub fn message_id(channel: str, ts: str) -> str { "$PREFIX$channel:${rank_of(ts)}" }
+
+/// The time stamp of a row of `channel`, made from its rank.
+pub fn ts_of(channel: str, message: str) -> Option<str> {
+    let rest = message.strip_prefix("$PREFIX$channel:") catch { std.NotFound {} => return .None }
+    let rank = whole_number(rest) ?? return .None
+    if rank == 0 { return .None }
+    let fraction = "${rank % MICROS}"
+    let ts = "${rank / MICROS}."
+    for _ in fraction.len()..6 { ts.push("0") }
+    ts.push(fraction)
+    .Some(ts)
+}

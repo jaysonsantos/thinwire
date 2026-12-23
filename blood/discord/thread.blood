@@ -1,0 +1,390 @@
+/// The messages of a channel: pages, sends, and changes.
+namespace discord
+
+const PAGE: u64 = 50
+/// Files in one message.
+const FILES_PER_MESSAGE: u64 = 10
+/// Texts of failed sends that wait for a retry.
+const KEPT: u64 = 100
+const UPLOAD_MS: u32 = 300000
+
+/// The rows of the newest page that a chat shows.
+@derive(Eq)
+struct Page {
+    conversation: str
+    ids: Vec<str>
+}
+
+/// The text of a row that is not at the server, for a retry.
+@derive(Eq)
+struct Kept {
+    row: str
+    body: str
+}
+
+/// A send with no result yet.
+@derive(Eq)
+struct Sending {
+    request: u64
+    conversation: str
+    channel: u64
+    row: str
+    /// A failed row that the user sends again.
+    retry: bool = false
+    body: str
+    /// The files of the later messages.
+    files: Vec<tw.Outgoing> = []
+}
+
+/// Ends a send that has no result: a new row goes away, and a retried row fails again.
+fn settle(s: Sending, mut out: tw.Out) {
+    if s.retry {
+        out.tell(.Delivery { conversation: s.conversation.clone(), message: s.row.clone(), delivery: .Failed })
+    } else {
+        out.tell(.Removed { conversation: s.conversation.clone(), messages: [s.row.clone()] })
+    }
+    reject(s.conversation, s.request, mut out)
+}
+
+fn reject(conversation: str, request: u64, mut out: tw.Out) {
+    out.tell(.SendRejected { conversation: conversation.clone(), request })
+}
+
+fn tell_older(conversation: str, before: str, more: bool, note: Option<str>, mut out: tw.Out) {
+    out.tell(.OlderLoaded { conversation: conversation.clone(), topic: .None, before: before.clone(), more, note: note.clone(), cursor: .None })
+}
+
+fn Adapter.open(mut a: Adapter, conversation: str, mut out: tw.Out) {
+    let why = ""
+    if a.is_open() {
+        if a.channel(conversation) is .Some(channel) {
+            if a.bot != 0 {
+                return a.call("GET", "/channels/${channel.channel}/messages", "?limit=$PAGE", [], .History { conversation: conversation.clone() })
+            }
+            why = STILL_LOADING
+        } else if a.bot == 0 {
+            why = STILL_LOADING
+        } else {
+            out.tell(.Notice { text: UNKNOWN_CHANNEL })
+            why = UNKNOWN_CHANNEL
+        }
+        failed(conversation, why, mut out)
+    } else {
+        let _ = a.check_open(mut out)
+    }
+    out.tell(.HistoryLoaded { conversation: conversation.clone(), cursor: .None })
+}
+
+/// The rows of a page, oldest first.
+fn Adapter.page_rows(mut a: Adapter, move page: Vec<Parsed>) -> Vec<tw.Message> {
+    page.reverse()
+    let rows: Vec<tw.Message> = []
+    for message in move page { rows.push(a.dress(move message)) }
+    rows
+}
+
+fn Adapter.history_done(mut a: Adapter, conversation: str, answer: Answer, mut out: tw.Out) {
+    let error = answer.error
+    if error is .Some(.Unauthorized) {
+        failed(conversation, "History did not load: ${ApiError.Unauthorized.reason()}.", mut out)
+        out.tell(.HistoryLoaded { conversation: conversation.clone(), cursor: .None })
+        return a.end(.Revoked { list: false }, mut out)
+    }
+    let page = answer.page(conversation, a.bot)
+    if page is .None {
+        let reason = (error ?? ApiError.Network).reason()
+        failed(conversation, "History did not load: $reason.", mut out)
+    } else {
+        let rows = a.page_rows(page ?? [])
+        a.replace_page(conversation, rows, mut out)
+        for row in move rows { out.tell(.Message { message: move row }) }
+    }
+    out.tell(.HistoryLoaded { conversation: conversation.clone(), cursor: .None })
+}
+
+/// Drops the rows of the page before that the server does not have any more.
+fn Adapter.replace_page(mut a: Adapter, conversation: str, rows: Vec<tw.Message>, mut out: tw.Out) {
+    let ids: Vec<str> = [row.id.clone() for row in rows]
+    let gone: Vec<str> = []
+    let at = a.history.find_index({ p => p.conversation == conversation })
+    if at is .Some(i) {
+        for id in a.history[i].ids { if !ids.contains(id) { gone.push(id.clone()) } }
+        a.history[i].ids = ids
+    } else {
+        a.history.push(Page { conversation: conversation.clone(), ids })
+    }
+    if !gone.is_empty() { out.tell(.Removed { conversation: conversation.clone(), messages: gone }) }
+}
+
+fn Adapter.older(mut a: Adapter, conversation: str, before: str, mut out: tw.Out) {
+    let channel = a.channel(conversation)
+    let number = message_number(before)
+    if a.is_open() && a.bot != 0 && channel is .Some(c) && number is .Some(n) {
+        return a.call("GET", "/channels/${c.channel}/messages", "?limit=$PAGE&before=$n", [], .Older { conversation: conversation.clone(), before: before.clone() })
+    }
+    tell_older(conversation, before, false, .None, mut out)
+}
+
+fn Adapter.older_done(mut a: Adapter, conversation: str, before: str, answer: Answer, mut out: tw.Out) {
+    let page = answer.page(conversation, a.bot)
+    if page is .None {
+        return tell_older(conversation, before, false, .Some((answer.error ?? ApiError.Network).reason()), mut out)
+    }
+    let rows = page ?? []
+    let more = rows.len() >= PAGE
+    for row in a.page_rows(rows) { out.tell(.Message { message: row.clone() }) }
+    tell_older(conversation, before, more, .None, mut out)
+}
+
+/// The channel of a send, or none when the send is refused. Then the user knows why.
+fn Adapter.send_channel(a: Adapter, conversation: str, request: u64, mut out: tw.Out) -> Option<Channel> {
+    let why = ""
+    if a.is_open() && a.bot != 0 {
+        if a.channel(conversation) is .Some(channel) {
+            if channel.writable { return .Some(channel.clone()) }
+            why = READ_ONLY
+        } else {
+            why = UNKNOWN_CHANNEL
+        }
+    } else if a.phase is .Off && a.ending is .None {
+        refuse(NOT_CONNECTED, mut out)
+    }
+    reject(conversation, request, mut out)
+    if !why.is_empty() { out.tell(.Notice { text: why }) }
+    .None
+}
+
+/// Shows a row that is not at the server yet, and gives its id.
+fn Adapter.pending_row(mut a: Adapter, conversation: str, body: str, reply: Option<u64>, now: i64, mut out: tw.Out) -> str {
+    a.rows += 1
+    let id = "discord:pending:${a.session}:${a.rows}"
+    out.tell(.Message { message: tw.Message {
+        conversation: conversation.clone(),
+        id: id.clone(),
+        sender: "bot",
+        body: body.clone(),
+        outbound: true,
+        delivery: .Pending,
+        sent_at: now / 1000,
+        reply_to: if reply is .Some(n) { .Some(message_id(n)) } else { .None },
+    } })
+    id
+}
+
+fn send_body(content: str, reply: Option<u64>, files: Vec<tw.Outgoing>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("content", content)
+    if reply is .Some(n) {
+        w.key("message_reference")
+        w.begin_object()
+        w.field_str("message_id", "$n")
+        w.end_object()
+    }
+    if !files.is_empty() {
+        w.key("attachments")
+        w.begin_array()
+        for i in 0..files.len() {
+            w.begin_object()
+            w.field_u64("id", i)
+            w.field_str("filename", files[i].name)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+fn Adapter.send_text(mut a: Adapter, conversation: str, body: str, request: u64, reply_to: Option<str>, now: i64, mut out: tw.Out) {
+    if body.trim().is_empty() {
+        reject(conversation, request, mut out)
+        out.tell(.Notice { text: EMPTY_SEND })
+        return
+    }
+    let channel = a.send_channel(conversation, request, mut out) ?? return
+    let reply: Option<u64> = if reply_to is .Some(id) { message_number(id) } else { .None }
+    let row = a.pending_row(conversation, body, reply, now, mut out)
+    a.keep(row, body)
+    a.sends.push(Sending { request, conversation: conversation.clone(), channel: channel.channel, row, body: body.clone() })
+    a.post(channel.channel, send_body(body, reply, []), request)
+}
+
+fn Adapter.post(mut a: Adapter, channel: u64, json: str, request: u64) {
+    a.call("POST", "/channels/$channel/messages", "", std.bytes.of_str(json), .Send { request })
+}
+
+fn Adapter.keep(mut a: Adapter, row: str, body: str) {
+    if a.kept.len() >= KEPT { a.kept.drop_front(1) }
+    a.kept.push(Kept { row: row.clone(), body: body.clone() })
+}
+
+/// "[photo]", "[video]", or "[3 files]".
+fn media_label(files: Vec<tw.Outgoing>) -> str {
+    if files.len() != 1 { return "[${files.len()} files]" }
+    if files[0].kind is .Photo { "[photo]" } else { "[video]" }
+}
+
+/// Photos and videos, ten in one message. The text goes with the first message. The files are not
+/// kept, so a failed row does not go out again.
+fn Adapter.send_media(mut a: Adapter, conversation: str, files: Vec<tw.Outgoing>, caption: str, request: u64, now: i64, mut out: tw.Out) {
+    if files.is_empty() {
+        reject(conversation, request, mut out)
+        out.tell(.Notice { text: EMPTY_SEND })
+        return
+    }
+    let channel = a.send_channel(conversation, request, mut out) ?? return
+    let shown = if caption.trim().is_empty() { media_label(files) } else { caption.clone() }
+    let row = a.pending_row(conversation, shown, .None, now, mut out)
+    let first: Vec<tw.Outgoing> = []
+    let rest: Vec<tw.Outgoing> = []
+    for file in files { if first.len() < FILES_PER_MESSAGE { first.push(file.clone()) } else { rest.push(file.clone()) } }
+    a.sends.push(Sending { request, conversation: conversation.clone(), channel: channel.channel, row, body: "", files: rest })
+    a.upload(channel.channel, caption, first, .Send { request })
+}
+
+fn Adapter.upload(mut a: Adapter, channel: u64, caption: str, files: Vec<tw.Outgoing>, move work: Work) {
+    let form: Vec<tw.FormPart> = [tw.FormPart { name: "payload_json", text: send_body(caption, .None, files) }]
+    for i in 0..files.len() {
+        form.push(tw.FormPart { name: "files[$i]", path: files[i].path.clone(), filename: files[i].name.clone() })
+    }
+    let id = a.new_id()
+    let request = tw.Request { id, method: "POST", url: "$API/channels/$channel/messages", form, timeout_ms: UPLOAD_MS }
+    a.queue(move request, "POST /channels/$channel/messages", move work)
+}
+
+fn Adapter.resend(mut a: Adapter, conversation: str, message: str, request: u64, mut out: tw.Out) {
+    let channel = a.send_channel(conversation, request, mut out) ?? return
+    let at = a.kept.find_index({ k => k.row == message })
+    if at is .None || a.sends.any({ s => s.row == message }) { return reject(conversation, request, mut out) }
+    let body = a.kept[at ?? 0].body.clone()
+    a.sends.push(Sending { request, conversation: conversation.clone(), channel: channel.channel, row: message.clone(), retry: true, body: body.clone() })
+    a.post(channel.channel, send_body(body, .None, []), request)
+}
+
+fn Adapter.send_done(mut a: Adapter, request: u64, answer: Answer, session: u64, mut out: tw.Out) {
+    let i = a.sends.find_index({ s => s.request == request }) ?? return
+    let s = a.sends.remove(i) catch { std.NotFound {} => return }
+    let sent = answer.message(s.conversation, a.bot)
+    if sent is .Some(message) {
+        a.kept.retain { k => k.row != s.row }
+        let row = a.dress(message.clone())
+        row.outbound = true
+        // An answer with no text still shows what went out.
+        if message.content.is_empty() && !s.body.trim().is_empty() { row.body = s.body.clone() }
+        for page in mut a.history { if page.conversation == s.conversation { page.ids.push(row.id.clone()) } }
+        out.tell(.SendAccepted { conversation: s.conversation.clone(), request })
+        out.tell(.Replaced { conversation: s.conversation.clone(), old: s.row.clone(), message: row })
+        a.send_rest(s)
+    } else {
+        let error = answer.error ?? ApiError.Network
+        out.tell(.Delivery { conversation: s.conversation.clone(), message: s.row.clone(), delivery: .Failed })
+        reject(s.conversation, request, mut out)
+        if a.is_open() && session == a.session {
+            if error is .Unauthorized { return a.end(.Revoked { list: false }, mut out) }
+            ready("Send failed: ${error.reason()}.", mut out)
+        }
+    }
+    if a.sends.is_empty() && a.ending is .Some(ending) { a.finish(ending, mut out) }
+}
+
+/// Sends the files that did not fit in the first message. Their rows come with the next page, and
+/// a failure shows nothing.
+fn Adapter.send_rest(mut a: Adapter, s: Sending) {
+    if !a.is_open() { return }
+    let batch: Vec<tw.Outgoing> = []
+    for file in s.files {
+        batch.push(file.clone())
+        if batch.len() == FILES_PER_MESSAGE { a.upload(s.channel, "", std.mem.replace(mut batch, []), .Typing) }
+    }
+    if !batch.is_empty() { a.upload(s.channel, "", batch, .Typing) }
+}
+
+/// The channel and the number of a message that the user changes.
+fn Adapter.target(a: Adapter, conversation: str, message: str, why: str, mut out: tw.Out) -> Option<(u64, u64)> {
+    if !a.check_open(mut out) { return .None }
+    // A row that is not at the server has nothing to change there.
+    let number = message_number(message) ?? return .None
+    if a.channel(conversation) is .Some(channel) { return .Some((channel.channel, number)) }
+    failed(conversation, why, mut out)
+    .None
+}
+
+fn Adapter.delete(mut a: Adapter, conversation: str, message: str, mut out: tw.Out) {
+    let (channel, number) = a.target(conversation, message, DELETE_FAILED, mut out) ?? return
+    a.call("DELETE", "/channels/$channel/messages", "/$number", [], .Delete { conversation: conversation.clone(), message: message.clone() })
+}
+
+fn Adapter.delete_done(mut a: Adapter, conversation: str, message: str, answer: Answer, mut out: tw.Out) {
+    if answer.error is .Some(_) { return failed(conversation, DELETE_FAILED, mut out) }
+    out.tell(.Removed { conversation: conversation.clone(), messages: [message.clone()] })
+}
+
+fn Adapter.edit(mut a: Adapter, conversation: str, message: str, body: str, mut out: tw.Out) {
+    let (channel, number) = a.target(conversation, message, EDIT_FAILED, mut out) ?? return
+    if body.trim().is_empty() { return failed(conversation, EDIT_FAILED, mut out) }
+    a.call("PATCH", "/channels/$channel/messages", "/$number", std.bytes.of_str(send_body(body, .None, [])), .Edit { conversation: conversation.clone(), message: message.clone() })
+}
+
+fn Adapter.edit_done(mut a: Adapter, conversation: str, message: str, answer: Answer, mut out: tw.Out) {
+    let Some(parsed) = answer.message(conversation, a.bot) else { return failed(conversation, EDIT_FAILED, mut out) }
+    let row = a.dress(parsed.clone())
+    out.tell(.Content { conversation: conversation.clone(), message: message.clone(), content: tw.Content {
+        body: parsed.content.clone(),
+        links: tw.with_web_links(parsed.content, []),
+        photo: row.photo.clone(),
+        audio: row.audio.clone(),
+        video: row.video.clone(),
+        file: row.file.clone(),
+    } })
+    out.tell(.Edited { conversation: conversation.clone(), message: message.clone() })
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+/// An emoji as one part of an address. `std.enc.push_percent` does not run in the property tests.
+fn escaped(part: str) -> str {
+    let out = ""
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if is_ascii_word(b) || b == '-' || b == '.' || b == '_' || b == '~' {
+            out.push(part[i..i + 1])
+        } else {
+            let high = (b >> 4).to_u64()
+            let low = (b & 15).to_u64()
+            out.push("%${HEX[high..high + 1]}${HEX[low..low + 1]}")
+        }
+    }
+    out
+}
+
+fn Adapter.react(mut a: Adapter, conversation: str, message: str, emoji: str, add: bool, mut out: tw.Out) {
+    let (channel, number) = a.target(conversation, message, REACT_FAILED, mut out) ?? return
+    let method = if add { "PUT" } else { "DELETE" }
+    a.call(method, "/channels/$channel/messages/reactions", "", [], .React { conversation: conversation.clone(), message: message.clone() })
+    let last = a.jobs.len() - 1
+    a.jobs[last].request.url = "$API/channels/$channel/messages/$number/reactions/${escaped(emoji)}/@me"
+}
+
+/// Reads the reactions again after each change. That also corrects the row after a failure.
+fn Adapter.react_done(mut a: Adapter, conversation: str, message: str, answer: Answer, mut out: tw.Out) {
+    if answer.error is .Some(_) { failed(conversation, REACT_FAILED, mut out) }
+    let number = message_number(message) ?? return
+    let channel = a.channel(conversation) ?? return
+    a.call("GET", "/channels/${channel.channel}/messages/one", "", [], .Counts { conversation: conversation.clone(), message: message.clone() })
+    let last = a.jobs.len() - 1
+    a.jobs[last].request.url = "$API/channels/${channel.channel}/messages/$number"
+}
+
+fn Adapter.counts_done(mut a: Adapter, conversation: str, message: str, answer: Answer, mut out: tw.Out) {
+    if answer.error is .Some(_) { return }
+    let parsed = parse_message(answer.body, conversation, a.bot) ?? return
+    out.tell(.Reactions { conversation: conversation.clone(), message: message.clone(), reactions: parsed.row.reactions.clone() })
+}
+
+/// Shows that the bot types, for about 10 s. A failure shows nothing.
+fn Adapter.typing(mut a: Adapter, conversation: str) {
+    if !a.is_open() { return }
+    let channel = a.channel(conversation) ?? return
+    a.call("POST", "/channels/${channel.channel}/typing", "", [], .Typing)
+}

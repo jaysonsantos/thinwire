@@ -1,0 +1,400 @@
+/// The helper side of the pipe, for the tests: it reads the lines of the app and writes helper lines.
+namespace helper
+
+/// What the helper reads from one line of the app.
+@derive(Eq)
+struct Request {
+    id: u64
+    kind: tw.Kind
+    command: WireCommand
+}
+
+/// Reads a request as the helper does, or none for `shutdown`.
+fn request_of(line: str) -> Option<Request> fails { BadLine } {
+    let doc = std.json.Doc.parse_with(line, .{ surrogates: .Reject }) catch { _ => fail BadLine {} }
+    let n = doc.root()
+    if text(n, "type")? == "shutdown" {
+        only(n, ["type"])?
+        return .None
+    }
+    only(n, ["type", "id", "protocol", "command"])?
+    .Some(Request { id: number(n, "id")?, kind: helper_kind(need(n, "protocol")?)?, command: command_of(need(n, "command")?)? })
+}
+
+fn command_of(n: std.json.DocNode) -> WireCommand fails { BadLine } {
+    let name = text(n, "name")?
+    match name {
+        "connect" => .Connect
+        "disconnect" => .Disconnect
+        "unlink" => .Unlink
+        "load_chats" => .LoadChats
+        "acknowledge_gate" => .AcceptGate
+        "cancel_link" => .CancelLink
+        "retry_store_key" => .RetryStoreKey
+        "open_chat" => {
+            only(n, ["name", "conversation_id"])?
+            .OpenChat { conversation: text(n, "conversation_id")? }
+        }
+        "mark_read" => {
+            only(n, ["name", "conversation_id"])?
+            .MarkRead { conversation: text(n, "conversation_id")? }
+        }
+        "view_chat" => {
+            only(n, ["name", "conversation_id"])?
+            .View { conversation: maybe_text(n, "conversation_id")? }
+        }
+        "load_older_messages" => {
+            only(n, ["name", "conversation_id", "before_message_id", "store_cursor"])?
+            need(n, "store_cursor")?
+            let cursor: Option<u64> = if maybe(n, "store_cursor") is .Some(_) { .Some(number(n, "store_cursor")?) } else { .None }
+            .LoadOlder { conversation: text(n, "conversation_id")?, before: text(n, "before_message_id")?, cursor }
+        }
+        "send_text" => {
+            only(n, ["name", "conversation_id", "body", "request", "reply_to"])?
+            .SendText { conversation: text(n, "conversation_id")?, body: text(n, "body")?, request: number(n, "request")?, reply_to: maybe_text(n, "reply_to")? }
+        }
+        "delete_message" => {
+            only(n, ["name", "conversation_id", "message_id", "for_everyone"])?
+            .Delete { conversation: text(n, "conversation_id")?, message: text(n, "message_id")?, for_everyone: flag(n, "for_everyone")? }
+        }
+        "react" => {
+            only(n, ["name", "conversation_id", "message_id", "emoji", "add"])?
+            .React { conversation: text(n, "conversation_id")?, message: text(n, "message_id")?, emoji: text(n, "emoji")?, add: flag(n, "add")? }
+        }
+        "resend_message" => {
+            only(n, ["name", "conversation_id", "message_id", "request"])?
+            .Resend { conversation: text(n, "conversation_id")?, message: text(n, "message_id")?, request: number(n, "request")? }
+        }
+        "send_media" => {
+            only(n, ["name", "conversation_id", "files", "caption", "request"])?
+            let files: Vec<WireFile> = []
+            let list = need(n, "files")?
+            let it = list.elems()
+            while it.next(list) is .Some(f) {
+                only(f, ["path", "kind"])?
+                files.push(WireFile { path: text(f, "path")?, kind: if text(f, "kind")? == "photo" { .Photo } else { .Video } })
+            }
+            .SendMedia { conversation: text(n, "conversation_id")?, files, caption: text(n, "caption")?, request: number(n, "request")? }
+        }
+        "forward_messages" => {
+            only(n, ["name", "from_conversation_id", "message_ids", "to_conversation_id"])?
+            .Forward { from: text(n, "from_conversation_id")?, messages: texts(n, "message_ids")?, to: text(n, "to_conversation_id")? }
+        }
+        "set_auto_download" => {
+            only(n, ["name", "on"])?
+            .SetAutoDownload { on: flag(n, "on")? }
+        }
+        "download_voice" => .DownloadVoice { file: file_failed(n)? }
+        "download_video" => .DownloadVideo { file: file_failed(n)? }
+        "download_document" => .DownloadDocument { file: file_failed(n)? }
+        "begin_link" => {
+            only(n, ["name", "generation", "phone"])?
+            need(n, "phone")?
+            .BeginLink { generation: number(n, "generation")?, phone: maybe_text(n, "phone")? }
+        }
+        _ => fail BadLine {}
+    }
+}
+
+/// Writes a line as the helper does.
+fn helper_line(line: HelperLine) -> str {
+    let w = Writer {}
+    w.open('{')
+    match line {
+        .Hello { version, helper, kinds } => {
+            w.put("type", "hello")
+            w.put_u64("protocol_version", version.to_u64())
+            w.put("helper_version", helper)
+            let keys: Vec<str> = kinds.map { k => k.key() }
+            w.put_strs("protocols", keys)
+        }
+        .Refused { reason } => {
+            w.put("type", "refused")
+            w.put("reason", match reason { .SessionInUse => "session_in_use", .NoDataDir => "no_data_dir", .NoClient => "no_client" })
+        }
+        .Ack { id } => {
+            w.put("type", "ack")
+            w.put_u64("id", id)
+        }
+        .Event { kind, event } => {
+            w.put("type", "event")
+            w.put("protocol", kind.key())
+            w.key("event")
+            w.open('{')
+            put_event(mut w, event)
+            w.close('}')
+        }
+        .Stopped { kind } => {
+            w.put("type", "stopped")
+            w.put("protocol", kind.key())
+        }
+    }
+    w.close('}')
+    w.line() ?? ""
+}
+
+fn put_event(mut w: Writer, event: WireEvent) {
+    match event {
+        .Status { status, detail } => {
+            w.put("name", "status")
+            w.put("status", match status {
+                .NotSetUp => "stubbed", .Connecting => "connecting", .Ready => "ready", .Refused => "refused", .Error => "error",
+            })
+            w.put("detail", detail)
+        }
+        .Link { state } => {
+            w.put("name", "account")
+            w.put("state", match state { .Unlinked => "unlinked", .Linking => "linking", .Linked => "linked" })
+        }
+        .SessionEnded => w.put("name", "account_ended")
+        .ChatListLoaded => w.put("name", "chat_list_loaded")
+        .Chat { chat } => {
+            w.put("name", "conversation_upsert")
+            w.key("conversation")
+            w.open('{')
+            w.put("id", chat.id)
+            w.put("title", chat.title)
+            w.put("participant", chat.participant)
+            w.put("preview", chat.preview)
+            w.put_u64("unread", chat.unread.to_u64())
+            w.put_i64("order", chat.order)
+            w.put_i64("last_at", chat.last_at)
+            w.put_bool("is_group", chat.group)
+            w.put_bool("writable", chat.writable)
+            w.put_bool("placeholder", chat.placeholder)
+            w.put_bool("muted", chat.muted)
+            w.close('}')
+        }
+        .ChatRemoved { conversation } => {
+            w.put("name", "conversation_removed")
+            w.put("id", conversation)
+        }
+        .Message { row } => {
+            w.put("name", "message_received")
+            put_message(mut w, row)
+        }
+        .Replaced { conversation, old, row } => {
+            w.put("name", "message_replaced")
+            w.put("conversation_id", conversation)
+            w.put("old_id", old)
+            put_message(mut w, row)
+        }
+        .Body { conversation, message, body } => {
+            put_ids(mut w, "message_body", conversation, message)
+            w.put("body", body)
+        }
+        .Removed { conversation, messages } => {
+            w.put("name", "messages_removed")
+            w.put("conversation_id", conversation)
+            w.put_strs("message_ids", messages)
+        }
+        .Delivery { conversation, message, delivery } => {
+            put_ids(mut w, "message_delivery", conversation, message)
+            w.put("delivery", delivery_name(delivery))
+        }
+        .SendAccepted { conversation, request } => {
+            w.put("name", "send_accepted")
+            w.put("conversation_id", conversation)
+            w.put_u64("request", request)
+        }
+        .SendRejected { conversation, request } => {
+            w.put("name", "send_rejected")
+            w.put("conversation_id", conversation)
+            w.put_u64("request", request)
+        }
+        .Failed { conversation, detail } => {
+            w.put("name", "command_failed")
+            w.put_opt("conversation_id", conversation)
+            w.put("detail", detail)
+        }
+        .Notice { text } => {
+            w.put("name", "notice")
+            w.put("text", text)
+        }
+        .HistoryLoaded { conversation, cursor } => {
+            w.put("name", "history_loaded")
+            w.put("conversation_id", conversation)
+            put_cursor(mut w, cursor)
+        }
+        .OlderLoaded { conversation, before, more, note, cursor } => {
+            w.put("name", "older_history_loaded")
+            w.put("conversation_id", conversation)
+            w.put("before_message_id", before)
+            w.put_bool("more", more)
+            w.put_opt("note", note)
+            put_cursor(mut w, cursor)
+        }
+        .Qr { code, generation } => {
+            w.put("name", "qr")
+            w.put("code", code)
+            w.put_u64("generation", generation)
+        }
+        .PairCode { code, generation } => {
+            w.put("name", "pair_code")
+            w.put("code", code)
+            w.put_u64("generation", generation)
+        }
+        .StoreAccess { fault } => {
+            w.put("name", "store_access")
+            w.put("reason", if fault is .WrongKey { "wrong_key" } else { "keychain_denied" })
+        }
+        .VoiceReady { file, path } => put_file(mut w, "voice_ready", file, path)
+        .VoiceFailed { file } => put_file(mut w, "voice_failed", file, "")
+        .VideoReady { file, path } => put_file(mut w, "video_ready", file, path)
+        .VideoFailed { file } => put_file(mut w, "video_failed", file, "")
+        .FileReady { file, path } => put_file(mut w, "file_ready", file, path)
+        .FileFailed { file } => put_file(mut w, "file_failed", file, "")
+        .Avatar { conversation, photo } => {
+            w.put("name", "avatar")
+            w.put("conversation_id", conversation)
+            put_photo(mut w, photo)
+        }
+        .Reactions { conversation, message, reactions } => {
+            put_ids(mut w, "reactions", conversation, message)
+            put_reactions(mut w, reactions)
+        }
+    }
+}
+
+fn put_ids(mut w: Writer, name: str, conversation: str, message: str) {
+    w.put("name", name)
+    w.put("conversation_id", conversation)
+    w.put("message_id", message)
+}
+
+/// With no path, the event says that the download failed.
+fn put_file(mut w: Writer, name: str, file: i32, path: str) {
+    w.put("name", name)
+    w.put_i64("file_id", file.to_i64())
+    if !name.ends_with("failed") { w.put("path", path) }
+}
+
+fn delivery_name(delivery: tw.Delivery) -> str {
+    match delivery { .Sent | .Read => "sent", .Pending => "pending", .Failed => "failed" }
+}
+
+fn put_cursor(mut w: Writer, cursor: Option<Cursor>) {
+    let .Some(c) = cursor else {
+        w.put_opt("store_cursor", .None)
+        return
+    }
+    w.key("store_cursor")
+    w.open('{')
+    w.put_u64("before_ms", c.before_ms)
+    w.put_u64("skipped", c.skipped.to_u64())
+    w.put_bool("resume", c.resume)
+    if !c.runs.is_empty() {
+        w.key("runs")
+        w.open('[')
+        for run in c.runs {
+            w.item()
+            w.open('{')
+            if run.after is .Some(id) { w.put("after_id", id) }
+            w.put_u64("skipped", run.skipped.to_u64())
+            w.close('}')
+        }
+        w.close(']')
+    }
+    w.close('}')
+}
+
+fn put_photo(mut w: Writer, photo: tw.Photo) {
+    w.key("photo")
+    w.open('{')
+    w.put_u64("width", photo.width.to_u64())
+    w.put_u64("height", photo.height.to_u64())
+    let bytes = photo.sizes[0].bytes.view_of()
+    w.put("bytes", std.enc.base64_str(bytes, .Standard))
+    w.close('}')
+}
+
+fn put_reactions(mut w: Writer, reactions: Vec<tw.Reaction>) {
+    w.key("reactions")
+    w.open('[')
+    for r in reactions {
+        w.item()
+        w.open('{')
+        w.put("emoji", r.emoji)
+        w.put_u64("count", r.count.to_u64())
+        w.put_bool("mine", r.mine)
+        if !r.names.is_empty() { w.put_strs("names", r.names) }
+        w.close('}')
+    }
+    w.close(']')
+}
+
+fn put_message(mut w: Writer, row: WireMessage) {
+    let m = row.message
+    w.key("message")
+    w.open('{')
+    w.put("conversation_id", m.conversation)
+    w.put("id", m.id)
+    w.put("sender", m.sender)
+    w.put("body", m.body)
+    w.put_bool("outbound", m.outbound)
+    w.put("delivery", delivery_name(m.delivery))
+    w.put_i64("sent_at", m.sent_at)
+    w.put("arrival", if m.arrival is .Live { "live" } else { "history" })
+    if m.photo is .Some(photo) { put_photo(mut w, photo) }
+    if m.audio is .Some(audio) {
+        w.key("audio")
+        w.open('{')
+        w.put_u64("duration_secs", audio.secs.to_u64())
+        w.put_i64("file_id", audio.file)
+        w.close('}')
+    }
+    if m.video is .Some(video) {
+        w.key("video")
+        w.open('{')
+        w.put_u64("duration_secs", video.secs.to_u64())
+        w.put_u64("width", video.width.to_u64())
+        w.put_u64("height", video.height.to_u64())
+        w.put_i64("file_id", video.file)
+        if video.clip is .Note { w.put_bool("note", true) }
+        if video.clip is .Gif { w.put_bool("gif", true) }
+        w.close('}')
+    }
+    if m.file is .Some(file) {
+        w.key("file")
+        w.open('{')
+        w.put("name", file.name)
+        w.put("mime", file.mime)
+        w.put_u64("size", file.size)
+        w.put_i64("file_id", file.file)
+        w.close('}')
+    }
+    if !m.reactions.is_empty() { put_reactions(mut w, m.reactions) }
+    if m.reply_to is .Some(id) { w.put("reply_to", id) }
+    if m.quote is .Some(quote) {
+        w.key("reply_quote")
+        w.open('{')
+        if !quote.sender.is_empty() { w.put("sender", quote.sender) }
+        w.put("text", quote.text)
+        w.close('}')
+    }
+    if !row.mentions.is_empty() {
+        w.key("mentions")
+        w.open('[')
+        for mention in row.mentions {
+            w.item()
+            w.open('{')
+            w.put_u64("start", mention.start.to_u64())
+            w.put_u64("end", mention.end.to_u64())
+            if mention.conversation is .Some(id) { w.put("conversation_id", id) }
+            w.close('}')
+        }
+        w.close(']')
+    }
+    if m.preview is .Some(card) {
+        w.key("link_preview")
+        w.open('{')
+        w.put("url", card.url)
+        if !card.site.is_empty() { w.put("site_name", card.site) }
+        if !card.title.is_empty() { w.put("title", card.title) }
+        if !card.description.is_empty() { w.put("description", card.description) }
+        if card.photo is .Some(photo) { put_photo(mut w, photo) }
+        if card.video { w.put_bool("is_video", true) }
+        w.close('}')
+    }
+    w.close('}')
+}

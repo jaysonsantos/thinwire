@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Runs the Blood compiler with the C compiler wrapper of this workspace, for example: scripts/blood check app
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_CC="$PWD/.deps/wgpu-native/bin/cc"
+exec blood "$@"

@@ -1,0 +1,405 @@
+/// Every order of steps of a helper, its host, and the user, up to a small number of waiting commands.
+/// The model has the real `Adapter` as its state. Its times are relative to now, so the states repeat.
+namespace helper
+
+/// A fault that the invariants must find.
+@derive(Copy, Eq)
+enum Fault {
+    None
+    /// The adapter forgets that the old process still runs.
+    ForgetsProcess
+    /// The adapter keeps the phone after it crossed.
+    KeepsPhone
+    /// The host loses the timer.
+    LosesTimer
+    /// The adapter sends a pairing again after a cancel.
+    ForgetsCancel
+}
+
+@derive(Copy)
+struct Life {
+    fault: Fault = .None
+    /// More waiting commands, and each reason to stop. It takes some minutes.
+    wide: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum Move {
+    Gate
+    Begin
+    Cancel
+    Unlink
+    Restart
+    Send
+    View
+    Shutdown
+    Hello
+    OldHello
+    Refused
+    Missing
+    BadLine
+    Ack
+    Linked
+    Reconnects
+    Unlinked
+    Ended
+    Accepts
+    Confirms
+    Exit
+    /// The time goes on to the timer.
+    Tick
+    /// The helper runs for a minute with nothing to do.
+    Minute
+}
+
+/// What went wrong in a step.
+@derive(Copy, Eq, Show)
+enum Broken {
+    None
+    TwoProcesses
+    StartNotAsked
+    StartAfterShutdown
+    LineToNobody
+    KillOfNobody
+    PhoneAgain
+    PairingOver
+    WrongGeneration
+    TwoAnswers
+    StoppedTwice
+    SameHelperState
+}
+
+@derive(Eq)
+struct World {
+    a: Adapter
+    alive: bool = false
+    timer: Option<i64> = .None
+    /// The user accepted the gate, began a pairing, or clicked Restart.
+    asked: bool = false
+    /// The user gave a phone that did not cross, and did not cancel it.
+    phone_waits: bool = false
+    /// The pairing of the user can still link.
+    pairing: bool = false
+    generation: u64 = 1
+    /// The account linked, and nothing ended the link.
+    device: bool = false
+    /// A send has no answer.
+    send_open: bool = false
+    core_link: tw.LinkState = .Unlinked
+    core_helper: Option<tw.HelperState> = .None
+    down: bool = false
+    gone: bool = false
+    broken: Broken = .None
+}
+
+fn mix(h: u64, v: u64) -> u64 { std.Hash.hash((h, v)) }
+
+fn time_bits(at: Option<i64>) -> u64 { if at is .Some(t) { (t + 1000000).to_u64() } else { 0 } }
+
+impl std.Hash for World {
+    fn hash(w: World) -> u64 {
+        let h: u64 = match w.a.pipe { .Closed => 1, .Starting => 2, .Open => 3 }
+        for flag in [
+            w.alive, w.asked, w.phone_waits, w.pairing, w.device, w.send_open, w.down, w.gone, w.a.replay.gate, w.a.linked_once,
+            w.a.start_waits, w.a.alive, w.a.replay.view is .Some(_), w.a.replay.pairing is .Some(_), w.a.wake_link is .Some(_),
+        ] { h = h * 2 + if flag { 1 } else { 0 } }
+        h = mix(h, w.generation * 64 + w.a.failures.to_u64())
+        h = mix(h, (w.a.started + 1000000).to_u64())
+        for at in [w.timer, w.a.restart_at, w.a.old_exit_by, w.a.stop_by] { h = mix(h, time_bits(at)) }
+        for command in w.a.held { h = mix(h, std.Hash.hash(command.name())) }
+        for sent in w.a.unacked { h = mix(h, (sent.at + 1000000).to_u64()) }
+        mix(h, match w.core_link { .Unlinked => 0, .Linking => 1, .Linked => 2 })
+    }
+}
+
+/// Takes `by` from every time of the adapter and gives the requests small numbers again.
+fn rebase(mut a: Adapter, by: i64) {
+    for at in [0u8, 1, 2, 3] {
+        match at {
+            0 => if a.restart_at is .Some(t) { a.restart_at = .Some(t - by) }
+            1 => if a.old_exit_by is .Some(t) { a.old_exit_by = .Some(t - by) }
+            2 => if a.stop_by is .Some(t) { a.stop_by = .Some(t - by) }
+            _ => if a.armed is .Some(t) { a.armed = .Some(t - by) }
+        }
+    }
+    a.started = if a.pipe is .Closed { 0 } else { std.num.max(a.started - by, -STABLE_RUN_MS) }
+    let id: u64 = 0
+    for sent in mut a.unacked {
+        id += 1
+        sent.id = id
+        sent.at = std.num.max(sent.at - by, -BUSY_AFTER_MS)
+    }
+    a.next_id = id + 1
+}
+
+/// Gives the last pairing the number 1 when nothing has an older number, so that the states repeat.
+fn renumber(mut w: World) {
+    let old = w.a.held.any { c => is_first_pairing(c) } || (w.a.wake_link is .Some(c) && is_first_pairing(c))
+    if w.generation == 1 || old || w.a.replay.pairing == .Some(1) { return }
+    w.generation = 1
+    if w.a.replay.pairing is .Some(_) { w.a.replay.pairing = .Some(1) }
+    let held: Vec<WireCommand> = []
+    for command in w.a.held { held.push(first_pairing(command)) }
+    w.a.held = held
+    if w.a.wake_link is .Some(command) { w.a.wake_link = .Some(first_pairing(command)) }
+}
+
+fn is_first_pairing(command: WireCommand) -> bool { command is .BeginLink { generation: 1, .. } }
+
+fn first_pairing(command: WireCommand) -> WireCommand {
+    if command is .BeginLink { phone, .. } { .BeginLink { generation: 1, phone: phone.clone() } } else { command.clone() }
+}
+
+/// Looks at what one step put out.
+fn World.look(mut w: World, mut out: tw.Out, m: Life) {
+    for effect in out.take_effects() {
+        match effect {
+            .HelperStart => {
+                if w.alive { w.broken = .TwoProcesses }
+                if !w.asked { w.broken = .StartNotAsked }
+                if w.down { w.broken = .StartAfterShutdown }
+                w.alive = true
+            }
+            .HelperKill => {
+                if !w.alive { w.broken = .KillOfNobody }
+                if m.fault is .ForgetsProcess { w.a.alive = false }
+            }
+            .Timer { after_ms, .. } => { w.timer = if m.fault is .LosesTimer { .None } else { .Some(after_ms.to_i64()) } }
+            .HelperLine { line } => {
+                if !w.alive { w.broken = .LineToNobody }
+                let read: Option<Request> = request_of(line) catch { BadLine {} => .None }
+                if read is .Some(request) {
+                    if request.command is .BeginLink { generation, phone } {
+                        if generation != w.generation { w.broken = .WrongGeneration }
+                        if !w.pairing { w.broken = .PairingOver }
+                        if phone is .Some(_) {
+                            if !w.phone_waits { w.broken = .PhoneAgain }
+                            w.phone_waits = false
+                            if m.fault is .KeepsPhone { w.a.wake_link = .Some(request.command.clone()) }
+                        }
+                    }
+                    // A pairing that waits is newer than this unlink.
+                    if request.command is .Unlink && !w.phone_waits { w.pairing = false }
+                }
+            }
+            _ => {}
+        }
+    }
+    for event in out.take_events() {
+        match event {
+            .Link { state } => { w.core_link = state }
+            .Helper { state } => {
+                if w.core_helper == .Some(state) { w.broken = .SameHelperState }
+                w.core_helper = .Some(state)
+                if (state is .Stopped(_) | .Missing) && !w.device {
+                    w.pairing = false
+                    w.phone_waits = false
+                }
+                if state is .Stopped(_) | .Missing { w.phone_waits = false }
+            }
+            .SendAccepted { .. } | .SendRejected { .. } => {
+                if !w.send_open { w.broken = .TwoAnswers }
+                w.send_open = false
+            }
+            .Stopped => {
+                if w.gone { w.broken = .StoppedTwice }
+                w.gone = true
+            }
+            _ => {}
+        }
+    }
+}
+
+impl verify.Model<World, Move> for Life {
+    fn init(_m: Life, mut out: Vec<World>) { out.push(World { a: Adapter.new(tw.first(.WhatsApp)) }) }
+
+    fn actions(m: Life, w: World, mut out: Vec<Move>) {
+        let room = if m.wide { w.a.held.len() < 5 && w.a.unacked.len() < 2 } else { w.a.held.len() < 3 && w.a.unacked.is_empty() }
+        if !w.down {
+            if room {
+                out.push(.Gate)
+                out.push(.Begin)
+                out.push(.Cancel)
+                out.push(.Unlink)
+                if !w.send_open { out.push(.Send) }
+                if m.wide && w.a.replay.view is .None { out.push(.View) }
+            }
+            out.push(.Restart)
+        }
+        out.push(.Shutdown)
+        if w.alive {
+            // A process that already got its kill can still have lines on the way.
+            out.push(.BadLine)
+            out.push(.Linked)
+            out.push(.Exit)
+            if w.a.pipe is .Starting {
+                out.push(.Hello)
+                out.push(.OldHello)
+                if m.wide { out.push(.Refused) }
+                out.push(.Missing)
+            }
+            if w.a.pipe is .Open {
+                if !w.a.unacked.is_empty() { out.push(.Ack) }
+                out.push(.Reconnects)
+                out.push(.Unlinked)
+                out.push(.Ended)
+                if w.send_open { out.push(.Accepts) }
+                if w.down { out.push(.Confirms) }
+                if w.timer is .None { out.push(.Minute) }
+            }
+        }
+        if w.timer is .Some(_) { out.push(.Tick) }
+    }
+
+    fn step(m: Life, s: World, act: Move) -> Option<World> {
+        let w = s.clone()
+        let out = tw.Out.new()
+        let own: tw.Kind = .WhatsApp
+        let open = w.a.pipe is .Open
+        let by: i64 = 0
+        match act {
+            .Gate => {
+                w.asked = true
+                w.a.ask(.AcceptGate, 0, mut out)
+            }
+            .Begin => {
+                w.asked = true
+                w.phone_waits = true
+                w.pairing = true
+                w.generation += 1
+                w.a.ask(.BeginLink { generation: w.generation, phone: PHONE }, 0, mut out)
+            }
+            .Cancel => {
+                w.device = false
+                w.pairing = m.fault is .ForgetsCancel && w.pairing
+                w.phone_waits = false
+                let kept = w.a.replay.clone()
+                w.a.ask(.CancelLink, 0, mut out)
+                w.pairing = false
+                if m.fault is .ForgetsCancel { w.a.replay = kept }
+            }
+            .Unlink => {
+                if w.a.pipe is .Starting {
+                    w.phone_waits = false
+                    if !w.device { w.pairing = false }
+                }
+                w.a.ask(.Unlink, 0, mut out)
+            }
+            .Restart => {
+                w.asked = true
+                w.a.ask(.RestartHelper, 0, mut out)
+            }
+            .Send => {
+                w.send_open = true
+                w.a.ask(text_command("b", 1), 0, mut out)
+            }
+            .View => w.a.ask(.View { conversation: .Some(CHAT), topic: .None }, 0, mut out)
+            .Shutdown => {
+                w.down = true
+                w.phone_waits = false
+                w.a.ask(.Shutdown, 0, mut out)
+            }
+            .Tick => {
+                let .Some(at) = w.timer else { return .None }
+                by = at
+                w.timer = .None
+                w.a.wake(.Timer { id: TIMER }, at, mut out)
+            }
+            .Minute => { by = STABLE_RUN_MS }
+            .Exit => {
+                w.alive = false
+                w.a.wake(.HelperExited { code: 1 }, 0, mut out)
+            }
+            .Missing => {
+                w.alive = false
+                w.a.wake(.HelperMissing, 0, mut out)
+            }
+            .BadLine => w.a.wake(.HelperLine { line: "" }, 0, mut out)
+            _ => {
+                let line: HelperLine = match act {
+                    .Hello => .Hello { version: PROTOCOL_VERSION, helper: "", kinds: [own] }
+                    .OldHello => .Hello { version: 1, helper: "", kinds: [own] }
+                    .Refused => .Refused { reason: .SessionInUse }
+                    .Ack => .Ack { id: w.a.unacked[0].id }
+                    .Linked => .Event { kind: own, event: .Link { state: .Linked } }
+                    .Reconnects => .Event { kind: own, event: .Link { state: .Linking } }
+                    .Unlinked => .Event { kind: own, event: .Link { state: .Unlinked } }
+                    .Ended => .Event { kind: own, event: .SessionEnded }
+                    .Accepts => .Event { kind: own, event: .SendAccepted { conversation: CHAT, request: 1 } }
+                    _ => .Stopped { kind: own }
+                }
+                if open && act is .Linked { w.device = true }
+                if act is .Unlinked | .Ended {
+                    w.device = false
+                    w.pairing = false
+                }
+                w.a.wake(.HelperLine { line: helper_line(line) }, 0, mut out)
+            }
+        }
+        w.look(mut out, m)
+        if w.timer is .Some(at) && !(act is .Tick) { w.timer = .Some(at - by) }
+        // A timer of an old deadline can still fire at any time.
+        if w.timer is .Some(_) && w.a.next_deadline() is .None { w.timer = .Some(0) }
+        rebase(mut w.a, by)
+        renumber(mut w)
+        .Some(w)
+    }
+
+    fn check(_m: Life, w: World, mut broken: Vec<verify.FailureId>) {
+        let a = w.a
+        let rules: Vec<(str, bool)> = [
+            ("a step is allowed", w.broken is .None),
+            ("the adapter knows the process", a.alive == w.alive),
+            ("a pipe has a process", a.pipe is .Closed || w.alive),
+            ("the core knows the link state", a.linked == w.core_link),
+            ("the timer is at the next deadline", a.next_deadline() is .None || a.next_deadline() == w.timer),
+            ("a send ends with its helper", !(w.send_open && a.pipe is .Closed && !w.down)),
+            ("a running helper shows", w.down || (a.pipe != .Closed) == (w.core_helper == .Some(.Busy) || w.core_helper == .Some(.Running))),
+            ("a restart comes", w.core_helper != .Some(.Restarting) || w.down || a.restart_at is .Some(_) || (a.start_waits && a.old_exit_by is .Some(_))),
+            ("a start waits only for a process", !a.start_waits || w.alive),
+            ("5 failures stop the helper", a.failures < MAX_FAILURES || a.pipe is .Closed && a.restart_at is .None),
+            ("a shutdown ends", !w.down || w.gone || a.stop_by is .Some(_)),
+            ("a waiting phone is one that the user gave", w.phone_waits || !holds_phone(a)),
+            ("a stopped helper has no account", !(w.core_helper is .Some(.Stopped(_))) || a.linked is .Unlinked),
+        ]
+        for rule in rules { if !rule.1 { broken.push(verify.FailureId.invariant(rule.0, .Custom(if rule.0 == "a step is allowed" { "${w.broken}" } else { "broken" }))) } }
+    }
+}
+
+fn holds_phone(a: Adapter) -> bool {
+    let waits = a.held.any { c => c is .BeginLink { phone, .. } && phone is .Some(_) }
+    waits || (a.wake_link is .Some(c) && c is .BeginLink { phone, .. } && phone is .Some(_))
+}
+
+/// What the exploration found, with the steps to a broken rule.
+fn story(proof: verify.Proof<Move>) -> str {
+    match proof {
+        .Proved { stats: .Graph { states, edges, .. } } => "proved: $states states, $edges steps"
+        .Violated { id, witness: .Trace { steps, .. }, .. } => {
+            let names: Vec<str> = steps.map { m => "$m" }
+            "${id.text()}: ${std.text.join(names, ", ")}"
+        }
+        _ => "no answer"
+    }
+}
+
+fn explore(life: Life) -> verify.Proof<Move> {
+    verify.spec<Life, World, Move>(life).try_explore(.{ name: "helper", max_states: .Some(3000000) }).verdict
+}
+
+test "no order of steps breaks the rules of the helper" {
+    let proof = explore(Life {})
+    if !(proof is .Proved { .. }) { std.test.fail_msg(story(proof)) }
+    proof.assert_proved()
+}
+
+test "the rules find a fault that is put in" {
+    let cases: Vec<(Fault, str)> = [
+        (.ForgetsProcess, "the adapter knows the process"), (.KeepsPhone, "a waiting phone is one that the user gave"),
+        (.LosesTimer, "the timer is at the next deadline"), (.ForgetsCancel, "a step is allowed"),
+    ]
+    for case in cases {
+        let proof = explore(Life { fault: case.0 })
+        verify.breaks("fault", proof, op: .Some(case.1.clone())).assert_caught()
+    }
+}

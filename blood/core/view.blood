@@ -1,0 +1,555 @@
+/// Questions about the state. The window draws from the answers. Nothing here changes the state.
+namespace core
+
+/// A chat: the place of its account and its place in the list of that account.
+@derive(Copy, Eq)
+pub struct ChatRef {
+    pub inbox: u64
+    pub chat: u64
+}
+
+pub fn Core.chat(c: Core, r: ChatRef) -> view tw.Conversation from { c } { c.inboxes[r.inbox].row(r.chat) }
+
+fn Inbox.row(b: Inbox, j: u64) -> view tw.Conversation from { b } { b.chats[j] }
+
+fn Inbox.rows(b: Inbox, t: u64) -> [tw.Message] from { b } { b.threads[t].all() }
+
+fn Thread.all(t: Thread) -> [tw.Message] from { t } { t.rows.view_of() }
+
+fn Inbox.topic(b: Inbox, t: u64) -> view tw.ChatTopic from { b } { b.topics[t] }
+
+fn Inbox.files(b: Inbox, d: u64) -> [tw.Outgoing] from { b } { b.drafts[d].all_files() }
+
+fn Draft.all_files(d: Draft) -> [tw.Outgoing] from { d } { d.files.view_of() }
+
+/// Where a chat is, when it is listed.
+pub fn Core.find_chat(c: Core, account: tw.Account, chat: str) -> Option<ChatRef> {
+    let i = c.at(account)?
+    let j = c.inboxes[i].chat_at(chat)?
+    .Some(ChatRef { inbox: i, chat: j })
+}
+
+/// The open chat of a pane.
+pub fn Core.open_chat(c: Core, p: Pane) -> Option<ChatRef> {
+    match p.chat {
+        .Some(chat) => c.find_chat(p.account, chat)
+        .None => .None
+    }
+}
+
+/// The open thread of a pane: the place of the account and of the thread.
+pub fn Core.open_thread(c: Core, p: Pane) -> Option<(u64, u64)> {
+    let .Some(chat) = p.chat else { return .None }
+    let i = c.at(p.account)?
+    let t = c.inboxes[i].thread_at(chat, p.topic)?
+    .Some((i, t))
+}
+
+/// The messages of the open thread, oldest first.
+pub fn Core.rows(c: Core, p: Pane) -> [tw.Message] from { c } {
+    if c.open_thread(p) is .Some(at) { c.inboxes[at.0].rows(at.1) } else { c.nothing.all() }
+}
+
+/// The place of a message in the open thread.
+pub fn Core.row_at(c: Core, p: Pane, id: str) -> Option<u64> {
+    let rows = c.rows(p)
+    for i in 0..rows.len() {
+        if rows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The open topic of a pane.
+pub fn Core.open_topic(c: Core, p: Pane) -> Option<view tw.ChatTopic> from { c } {
+    let .Some(topic) = p.topic else { return .None }
+    let .Some(chat) = p.chat else { return .None }
+    let .Some(i) = c.at(p.account) else { return .None }
+    let .Some(t) = c.inboxes[i].topic_at(chat, topic) else { return .None }
+    .Some(c.inboxes[i].topic(t))
+}
+
+pub fn Inbox.topic_at(b: Inbox, chat: str, topic: tw.Topic) -> Option<u64> {
+    for i in 0..b.topics.len() {
+        if b.topics[i].topic == topic && b.topics[i].conversation == chat { return .Some(i) }
+    }
+    .None
+}
+
+/// The topics of a chat that show, in order: General first, then the newest.
+pub fn Inbox.topics_of(b: Inbox, chat: str) -> Vec<u64> {
+    let at: Vec<u64> = [i for i in 0..b.topics.len() if b.topics[i].conversation == chat && !b.topics[i].hidden]
+    at.sort_by { l, r =>
+        let (x, y) = (l, r)
+        let left = topic_rank(b.topics[x])
+        let right = topic_rank(b.topics[y])
+        if left.0 != right.0 { left.0.cmp(right.0) }
+        else if left.1 != right.1 { left.1.cmp(right.1) }
+        else { left.2.cmp(right.2) }
+    }
+    at
+}
+
+fn topic_rank(t: tw.ChatTopic) -> (u8, i64, i64) { (if t.general { 0 } else { 1 }, 0 - t.last_at, t.topic.number()) }
+
+/// The pane shows the list of topics of its chat.
+pub fn Core.shows_topics(c: Core, p: Pane) -> bool {
+    if p.topic is .Some(_) { return false }
+    if c.open_chat(p) is .Some(r) { c.chat(r).topics } else { false }
+}
+
+/// The chat list of an account shows this chat: the live chats, or the chats of a previous Signal number.
+fn listed_in(chat: str, retained: Option<u32>) -> bool { retained_slot(chat) == retained }
+
+/// The chats of every account with a session, newest first. Equal times keep the order of the sidebar.
+pub fn Core.all_chats(c: Core) -> Vec<ChatRef> {
+    let out: Vec<ChatRef> = []
+    for i in 0..c.inboxes.len() {
+        if !c.inboxes[i].session { continue }
+        for j in 0..c.inboxes[i].chats.len() {
+            let row = c.inboxes[i].chats[j]
+            if !row.placeholder && listed_in(row.id, .None) { out.push(ChatRef { inbox: i, chat: j }) }
+        }
+    }
+    out.sort_by { a, b =>
+        let newer = c.chat(b).last_at.cmp(c.chat(a).last_at)
+        if !(newer is .Equal) { newer }
+        else if a.inbox != b.inbox { a.inbox.cmp(b.inbox) }
+        else { a.chat.cmp(b.chat) }
+    }
+    out
+}
+
+/// The rows of the chat list of a pane.
+pub fn Core.list(c: Core, p: Pane) -> Vec<ChatRef> {
+    let rows = if p.all { c.all_chats() } else { c.account_chats(p.account, p.retained) }
+    let query = p.search.trim().lower()
+    if !query.is_empty() {
+        rows.retain { r =>
+            let row = c.chat(r)
+            row.title.lower().contains(query) || row.participant.lower().contains(query)
+        }
+    }
+    rows
+}
+
+fn Core.account_chats(c: Core, account: tw.Account, retained: Option<u32>) -> Vec<ChatRef> {
+    let .Some(i) = c.at(account) else { return [] }
+    if retained is .None && !c.inboxes[i].session { return [] }
+    [ChatRef { inbox: i, chat: j } for j in 0..c.inboxes[i].chats.len() if listed_in(c.inboxes[i].chats[j].id, retained)]
+}
+
+/// The key of a row of the chat list. In the list of every account it has the account.
+pub fn Core.row_key(c: Core, p: Pane, r: ChatRef) -> str {
+    let _ = c
+    row_key_of(p.all, c.inboxes[r.inbox].account, c.chat(r).id)
+}
+
+fn row_key_of(all: bool, account: tw.Account, chat: str) -> str {
+    if all { "${account.key()}$ROW_KEY_SEPARATOR$chat" } else { chat.clone() }
+}
+
+/// The key of the open chat.
+pub fn Core.open_row_key(c: Core, p: Pane) -> Option<str> {
+    let _ = c
+    match p.chat {
+        .Some(chat) => .Some(row_key_of(p.all, p.account, chat))
+        .None => .None
+    }
+}
+
+/// The account name in a row, when its protocol has more than one account in the list.
+pub fn Core.row_account(c: Core, p: Pane, r: ChatRef) -> Option<str> {
+    if !p.all { return .None }
+    let account = c.inboxes[r.inbox].account
+    let n: u64 = 0
+    for b in c.inboxes {
+        if b.session && b.account.kind == account.kind { n += 1 }
+    }
+    if n > 1 { .Some(account.label()) } else { .None }
+}
+
+/// What the chat list shows.
+@derive(Copy, Eq, Show)
+pub enum ListState {
+    Rows
+    Loading
+    Empty
+    NoMatch
+}
+
+pub fn Core.list_state(c: Core, p: Pane) -> ListState {
+    if !c.list(p).is_empty() { return .Rows }
+    if p.all {
+        if !c.all_chats().is_empty() { return .NoMatch }
+        return if c.inboxes.any({ b => b.session && b.list_loading }) { .Loading } else { .Empty }
+    }
+    if !c.account_chats(p.account, p.retained).is_empty() { return .NoMatch }
+    if c.at(p.account) is .Some(i) && c.inboxes[i].session && c.inboxes[i].list_loading { return .Loading }
+    .Empty
+}
+
+/// The line in place of an empty chat list.
+pub fn Core.list_line(c: Core, p: Pane) -> Option<str> {
+    match c.list_state(p) {
+        .Loading => .Some("Loading chats…")
+        .Empty => {
+            let some = if p.all { c.inboxes.any { b => b.session } }
+                else if c.at(p.account) is .Some(i) { c.inboxes[i].linked() }
+                else { false }
+            if some { .Some("No chats yet.") } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// What the middle of the window shows.
+@derive(Copy, Eq, Show)
+pub enum Center {
+    Login
+    Resuming
+    FirstRun
+    KeychainFailed
+    Thread
+}
+
+pub fn Core.center(c: Core) -> Center {
+    if !(c.login.step is .Idle) { return .Login }
+    if c.any_linked() || c.pane.retained is .Some(_) { return .Thread }
+    if c.login.keychain_failed { return .KeychainFailed }
+    if c.login.resume is .Settled { .FirstRun } else { .Resuming }
+}
+
+pub fn Core.any_linked(c: Core) -> bool { c.inboxes.any { b => b.linked() } }
+
+pub fn Core.is_linked(c: Core, account: tw.Account) -> bool {
+    if c.at(account) is .Some(i) { c.inboxes[i].linked() } else { false }
+}
+
+/// What the thread shows.
+@derive(Copy, Eq, Show)
+pub enum ThreadState {
+    NoSelection
+    Rows
+    Loading
+    Empty
+}
+
+pub fn Core.thread_state(c: Core, p: Pane) -> ThreadState {
+    let .Some(chat) = p.chat else { return .NoSelection }
+    if c.rows(p).len() > 0 { return .Rows }
+    if c.at(p.account) is .Some(i) && c.inboxes[i].opening.contains(chat) { return .Loading }
+    .Empty
+}
+
+/// What the top of the thread says.
+@derive(Copy, Eq, Show)
+pub enum OlderState {
+    Idle
+    Loading
+    StartOfChat
+    Failed
+}
+
+pub fn Core.older_state(c: Core, p: Pane) -> OlderState {
+    if !c.pages_older(p) { return .Idle }
+    let .Some(at) = c.open_thread(p) else { return .Idle }
+    let page = c.inboxes[at.0].threads[at.1].page
+    if page.loading { .Loading } else if page.failed { .Failed } else if page.at_start { .StartOfChat } else { .Idle }
+}
+
+fn Core.pages_older(c: Core, p: Pane) -> bool {
+    let .Some(i) = c.at(p.account) else { return false }
+    if !c.inboxes[i].linked() || !c.inboxes[i].caps.pages_history { return false }
+    match p.chat {
+        .Some(chat) => retained_slot(chat) is .None
+        .None => false
+    }
+}
+
+/// The line of the account that works now, or none.
+fn Core.busy_line(c: Core, i: u64) -> Option<str> {
+    let b = c.inboxes[i]
+    if b.list_loading { return .Some("Loading chats…") }
+    if !b.opening.is_empty() { return .Some("Loading messages…") }
+    if b.threads.any({ t => t.page.loading }) { return .Some("Loading older messages…") }
+    if !b.unconfirmed.is_empty() || b.sends.any({ s => s.expired is .None && s.kind is .Compose { .. } }) { return .Some("Sending…") }
+    .None
+}
+
+/// What the user reads of a status line, and whether it is a failed load. A failed load has no library name
+/// and no code. Other lines that name the library do not show.
+priv fn public_line(line: str) -> (str, bool) {
+    if line.starts_with("Could not load Telegram chats (TDLib ") { return ("Could not load chats.", true) }
+    if line.starts_with("Could not load messages (TDLib ") { return ("Could not load messages.", true) }
+    if line.starts_with("Could not mark messages read (TDLib ") { return ("Could not mark messages read.", true) }
+    if line.contains("TDLib") { return ("", false) }
+    (line.clone(), false)
+}
+
+/// What the window says about the work now.
+pub struct News {
+    /// A line for the strip over the window, or nothing.
+    pub line: str = ""
+    /// The line is a failed load.
+    pub failed: bool = false
+    /// The work that runs, or nothing. It shows beside the title of the chat list.
+    pub busy: str = ""
+}
+
+/// The news of the status line: quiet lines are none.
+pub fn Core.news(c: Core) -> News {
+    let (line, loads) = c.status_line()
+    let (text, failed) = public_line(line)
+    if loads || text == "Refreshing…" { return News { busy: text } }
+    if c.status == c.ready_line || text.starts_with(SIGN_IN_PROMPT) || text.starts_with("Telegram is ready.") || text == "Recent messages loaded." || text == CONNECTING { return News {} }
+    if c.center() is .KeychainFailed { return News {} }
+    News { line: text, failed }
+}
+
+/// The status line, and whether something loads.
+pub fn Core.status_line(c: Core) -> (str, bool) {
+    if c.at(c.pane.account) is .Some(i) {
+        if c.busy_line(i) is .Some(line) { return (line, true) }
+    }
+    if !c.status_failed {
+        for i in 0..c.inboxes.len() {
+            if c.inboxes[i].account == c.pane.account { continue }
+            if c.busy_line(i) is .Some(line) { return ("${c.inboxes[i].account.label()}: $line", true) }
+        }
+    }
+    (c.status.clone(), false)
+}
+
+/// The unread count of a chat row. A forum counts its topics that are not muted.
+pub fn Core.unread(c: Core, r: ChatRef) -> u32 {
+    let row = c.chat(r)
+    if !row.topics { return row.unread }
+    let b = c.inboxes[r.inbox]
+    let known = false
+    let sum: u64 = 0
+    for t in b.topics {
+        if t.conversation != row.id { continue }
+        known = true
+        if !c.topic_mute(b.account, t).is_muted() { sum += t.unread.to_u64() }
+    }
+    if !known { row.unread } else if sum > 0xFFFF_FFFF { 0xFFFF_FFFF } else { sum.to_u32() }
+}
+
+/// Whether and where a chat is muted.
+pub fn Core.mute(c: Core, r: ChatRef) -> prefs.Mute {
+    let row = c.chat(r)
+    prefs.Mute.of(row.muted, c.mutes.contains(c.inboxes[r.inbox].account, row.id))
+}
+
+pub fn Core.topic_mute(c: Core, account: tw.Account, t: tw.ChatTopic) -> prefs.Mute {
+    prefs.Mute.of(t.muted, c.mutes.contains(account, tw.topic_mute_id(t.conversation, t.topic)))
+}
+
+fn Core.counts_as_unread(c: Core, r: ChatRef) -> bool {
+    !c.chat(r).placeholder && !c.mute(r).is_muted() && c.unread(r) > 0
+}
+
+/// How many chats of an account have unread messages and are not muted.
+pub fn Core.account_unread(c: Core, account: tw.Account, retained: Option<u32>) -> u64 {
+    let n: u64 = 0
+    for r in c.account_chats(account, retained) {
+        if c.counts_as_unread(r) { n += 1 }
+    }
+    n
+}
+
+/// How many chats of every account have unread messages and are not muted.
+pub fn Core.unread_total(c: Core) -> u64 {
+    let n: u64 = 0
+    for b in c.inboxes { n += c.account_unread(b.account, .None) }
+    n
+}
+
+/// The number for the app icon.
+pub fn Core.badge(c: Core) -> u64 { if c.prefs.unread_badge { c.unread_total() } else { 0 } }
+
+/// "Mark as read" is there for this chat.
+pub fn Core.can_mark_read(c: Core, r: ChatRef) -> bool {
+    let b = c.inboxes[r.inbox]
+    let row = c.chat(r)
+    b.linked() && b.caps.mark_read && row.unread > 0 && !row.placeholder && !row.topics
+}
+
+pub fn Core.actions(c: Core, account: tw.Account) -> tw.Actions {
+    if c.at(account) is .Some(i) && c.inboxes[i].linked() { c.inboxes[i].caps.actions } else { tw.Actions {} }
+}
+
+/// An own text message that the server has.
+pub fn can_edit(m: tw.Message) -> bool {
+    m.outbound && !m.body.trim().is_empty() && m.delivery is .Sent | .Read
+        && m.photo is .None && m.audio is .None && m.video is .None && m.file is .None
+}
+
+/// A message that the server has.
+pub fn can_forward(m: tw.Message) -> bool { !(m.delivery is .Pending | .Failed) }
+
+fn Core.can_write(c: Core, p: Pane) -> bool {
+    let .Some(r) = c.open_chat(p) else { return false }
+    let row = c.chat(r)
+    c.inboxes[r.inbox].linked() && c.inboxes[r.inbox].caps.sends_text && row.writable && retained_slot(row.id) is .None
+}
+
+pub fn Core.topic_closed(c: Core, p: Pane) -> bool {
+    if c.open_topic(p) is .Some(t) { t.closed } else { false }
+}
+
+/// The files of the compose field of a pane.
+pub fn Core.files(c: Core, p: Pane) -> [tw.Outgoing] from { c } {
+    let .Some(chat) = p.chat else { return c.no_draft.all_files() }
+    let .Some(i) = c.at(p.account) else { return c.no_draft.all_files() }
+    let .Some(d) = c.inboxes[i].draft_at(chat, p.topic) else { return c.no_draft.all_files() }
+    c.inboxes[i].files(d)
+}
+
+/// The text of the compose field. The pane without the focus keeps it in the drafts.
+pub fn Core.compose(c: Core, p: Pane) -> str {
+    if !p.compose.is_empty() || p.editing is .Some(_) { return p.compose.clone() }
+    let .Some(chat) = p.chat else { return "" }
+    let .Some(i) = c.at(p.account) else { return "" }
+    if c.inboxes[i].draft_at(chat, p.topic) is .Some(d) { c.inboxes[i].drafts[d].text.clone() } else { "" }
+}
+
+/// Send is on.
+pub fn Core.can_send(c: Core, p: Pane) -> bool {
+    if !c.can_write(p) { return false }
+    let empty = p.compose.trim().is_empty()
+    if p.editing is .Some(_) { return !empty }
+    let files = c.files(p).len() > 0
+    let .Some(r) = c.open_chat(p) else { return false }
+    let b = c.inboxes[r.inbox]
+    !c.topic_closed(p) && (!empty || files) && (!files || b.caps.sends_media) && !b.in_flight(c.chat(r).id)
+}
+
+fn Inbox.in_flight(b: Inbox, chat: str) -> bool { b.sends.any { s => s.expired is .None && s.chat == chat } }
+
+/// Why the compose field is off, or none.
+pub fn Core.read_only_line(c: Core, p: Pane) -> Option<str> {
+    if p.retained is .Some(slot) {
+        return .Some(if c.retained.any({ r => r.slot == slot && !r.readable }) { RETAINED_UNREADABLE } else { PREVIOUS_ACCOUNT })
+    }
+    if c.topic_closed(p) { return .Some("This topic is closed.") }
+    let .Some(r) = c.open_chat(p) else { return .None }
+    if !c.chat(r).writable { .Some("Sending is off.") } else { .None }
+}
+
+pub const PREVIOUS_ACCOUNT: str = "You linked a different number. This history stays. Sending is off."
+pub const RETAINED_UNREADABLE: str = "This history could not be read. It was not deleted."
+
+/// The sidebar name of a previous Signal number.
+pub fn Core.retained_label(c: Core, slot: u32) -> str {
+    if c.retained.any({ r => r.slot == slot && !r.readable }) { return RETAINED_UNREADABLE }
+    if c.retained.len() > 1 { "Previous account $slot" } else { PREVIOUS_ACCOUNT }
+}
+
+/// "Ada is typing…", or none.
+pub fn Core.typing_line(c: Core, p: Pane) -> Option<str> {
+    let .Some(chat) = p.chat else { return .None }
+    let i = c.at(p.account)?
+    let names: Vec<str> = [t.name.clone() for t in c.inboxes[i].typing if t.chat == chat && t.topic == p.topic]
+    match names.len() {
+        0 => .None
+        1 => .Some("${names[0]} is typing…")
+        2 => .Some("${names[0]} and ${names[1]} are typing…")
+        3 => .Some("${names[0]}, ${names[1]}, and ${names[2]} are typing…")
+        n => .Some("${names[0]}, ${names[1]}, and ${n - 2} others are typing…")
+    }
+}
+
+/// What the protocol says about a chat.
+pub fn Core.chat_status(c: Core, r: ChatRef) -> Option<tw.ChatStatus> {
+    let b = c.inboxes[r.inbox]
+    if b.note_at(c.chat(r).id) is .Some(n) { b.notes[n].status } else { .None }
+}
+
+/// The people of the open chat, when they are loaded.
+pub fn Core.members(c: Core, p: Pane) -> Vec<tw.Member> {
+    let .Some(r) = c.open_chat(p) else { return [] }
+    let .Some(n) = c.inboxes[r.inbox].note_at(c.chat(r).id) else { return [] }
+    match c.inboxes[r.inbox].notes[n].members {
+        .Some(list) => list.clone()
+        .None => []
+    }
+}
+
+/// The keyboard of a bot over the compose field.
+pub fn Core.reply_keyboard(c: Core, p: Pane) -> Option<view tw.ReplyKeyboard> from { c } {
+    if p.editing is .Some(_) { return .None }
+    let .Some(r) = c.open_chat(p) else { return .None }
+    if !c.chat(r).writable { return .None }
+    let .Some(n) = c.inboxes[r.inbox].note_at(c.chat(r).id) else { return .None }
+    match c.inboxes[r.inbox].notes[n].keyboard {
+        .Some(k) => .Some(k)
+        .None => .None
+    }
+}
+
+/// The picture of a sender in a group: the one of the protocol, or the photo of the only
+/// one-to-one chat with that name.
+pub fn Core.sender_avatar(c: Core, r: ChatRef, sender: str) -> Option<view tw.Avatar> from { c } {
+    let chat = c.chat(r).id
+    let i = r.inbox
+    for s in 0..c.inboxes[i].senders.len() {
+        if c.inboxes[i].senders[s].sender == sender && c.inboxes[i].senders[s].chat == chat { return .Some(c.inboxes[i].sender_picture(s)) }
+    }
+    if sender.is_empty() { return .None }
+    let only: Option<u64> = .None
+    for j in 0..c.inboxes[i].chats.len() {
+        let row = c.inboxes[i].chats[j]
+        if row.group || row.placeholder || row.title != sender { continue }
+        if only is .Some(_) { return .None }
+        only = .Some(j)
+    }
+    let .Some(j) = only else { return .None }
+    if avatar_ready(c.inboxes[i].chats[j].avatar) { .Some(c.inboxes[i].picture(j)) } else { .None }
+}
+
+fn Inbox.picture(b: Inbox, j: u64) -> view tw.Avatar from { b } { b.chats[j].avatar }
+
+fn Inbox.sender_picture(b: Inbox, s: u64) -> view tw.Avatar from { b } { b.senders[s].avatar }
+
+fn avatar_ready(a: tw.Avatar) -> bool { !a.path.is_empty() || !a.bytes.is_empty() }
+
+/// The chats of the forward picker.
+pub fn Core.forward_targets(c: Core, f: Forward) -> Vec<ChatRef> {
+    let query = f.query.trim().lower()
+    let rows = c.account_chats(f.account, .None)
+    rows.retain { r =>
+        let row = c.chat(r)
+        !row.placeholder && (query.is_empty() || row.title.lower().contains(query) || row.participant.lower().contains(query))
+    }
+    rows
+}
+
+/// The topics of the forward picker that take messages.
+pub fn Core.forward_topics(c: Core, f: Forward) -> Vec<u64> {
+    let .Some(chat) = f.topic_chat else { return [] }
+    let .Some(i) = c.at(f.account) else { return [] }
+    let at = c.inboxes[i].topics_of(chat)
+    at.retain { t => !c.inboxes[i].topics[t].closed && c.inboxes[i].topics[t].topic is .Forum(_) }
+    at
+}
+
+/// The first message of the open thread that came while the user did not look.
+pub fn Core.unseen(c: Core, p: Pane) -> Option<str> {
+    let .Some(mark) = p.unseen else { return .None }
+    let .Some(open) = c.thread_of(p) else { return .None }
+    if open.chat == mark.chat && open.topic == mark.topic { .Some(mark.first.clone()) } else { .None }
+}
+
+/// The open thread of a pane. A forum with no open topic has no thread.
+fn Core.thread_of(c: Core, p: Pane) -> Option<Viewed> {
+    let r = c.open_chat(p)?
+    let row = c.chat(r)
+    if row.topics && p.topic is .None { return .None }
+    .Some(Viewed { account: p.account, chat: row.id.clone(), topic: if row.topics { p.topic } else { .None } })
+}
+
+/// The account row of the sidebar shows as selected.
+pub fn Core.account_selected(c: Core, account: tw.Account, retained: Option<u32>) -> bool {
+    !c.pane.all && c.pane.account == account && c.pane.retained == retained
+}

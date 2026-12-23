@@ -1,0 +1,9 @@
+/// A small program that uses `host` the way the app does, with a wait in place of the window loop.
+Package {
+    name: "hostdemo"
+    entry: "hostdemo.main"
+    caps: [.Env, .Stdio]
+    deps: [Dep { name: "tw" }, Dep { name: "host", allow_ffi: true }]
+    // No C symbol of its own: `std.os.Libc` and `host.Native` need the block.
+    ffi: Ffi {}
+}

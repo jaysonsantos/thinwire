@@ -1,0 +1,60 @@
+namespace telegram
+
+fn file_json(id: i64, active: bool, path: str) -> str {
+    "{'@type':'file','id':$id,'local':{'path':'$path','is_downloading_active':$active,'is_downloading_completed':${!path.is_empty()}}}"
+}
+
+fn update_file(file: str) -> str { "{'@type':'updateFile','file':$file}" }
+
+test "a file downloads one time" {
+    let r = linked()
+    r.ask(.DownloadVideo(3))
+    r.ask(.DownloadVideo(3))
+    assert r.waits() == ["downloadFile"]
+    // The state from before the download is no failure.
+    r.td(update_file(file_json(3, false, "")))
+    assert r.told() == []
+    let asked = r.reply("downloadFile", file_json(3, true, ""))
+    assert asked.contains(quoted("'file_id':3,'priority':1,'offset':0,'limit':0,'synchronous':false"))
+    r.td(update_file(file_json(3, true, "")))
+    r.td(update_file(file_json(3, false, "/f/3.mp4")))
+    assert r.told() == [.VideoReady { file: 3, path: "/f/3.mp4" }]
+    r.td(update_file(file_json(3, false, "/f/3.mp4")))
+    assert r.told() == []
+}
+
+test "each kind of file has its answer" {
+    let r = linked()
+    r.ask(.DownloadPhoto { file: 1, secret: false })
+    r.ask(.DownloadVoice(2))
+    r.ask(.DownloadDocument(4))
+    for id in [1i64, 2, 4] { let _ = r.reply("downloadFile", file_json(id, false, "/f/$id")) }
+    assert r.told() == [.PhotoReady { file: 1, path: "/f/1", bytes: [] }, .VoiceReady { file: 2, path: "/f/2" }, .FileReady { file: 4, path: "/f/4" }]
+    r.ask(.DownloadPhoto { file: 1, secret: false })
+    r.ask(.DownloadVoice(2))
+    r.ask(.DownloadVideo(3))
+    r.ask(.DownloadDocument(4))
+    // A refusal, a stop, a path that is not absolute, and a stop after a start.
+    let _ = r.refuse("downloadFile", 400, "x")
+    let _ = r.reply("downloadFile", file_json(2, false, ""))
+    let _ = r.reply("downloadFile", file_json(3, false, "x.mp4"))
+    let _ = r.reply("downloadFile", file_json(4, true, ""))
+    r.td(update_file(file_json(4, false, "")))
+    assert r.told() == [.PhotoFailed(1), .VoiceFailed { file: 2, stop: .Unplayable }, .VideoFailed(3), .FileFailed(4)]
+    r.ask(.DownloadVideo(0))
+    assert r.waits() == [] && r.told() == [.VideoFailed(0)]
+}
+
+test "a secret photo does not stay on the disk" {
+    let r = linked()
+    r.ask(.DownloadPhoto { file: 1, secret: true })
+    let _ = r.reply("downloadFile", file_json(1, false, "/data/tdlib/1.jpg"))
+    assert r.did() == [.TakeFile("/data/tdlib/1.jpg")] && r.told() == []
+    r.wake(.FileTaken { path: "/data/tdlib/1.jpg", bytes: [1, 2] })
+    assert r.told() == [.PhotoReady { file: 1, path: "", bytes: [1, 2] }]
+    assert r.ok("deleteFile").contains(quoted("'file_id':1"))
+    r.ask(.DownloadPhoto { file: 1, secret: true })
+    let _ = r.reply("downloadFile", file_json(1, false, "/data/tdlib/1.jpg"))
+    r.wake(.FileTaken { path: "/data/tdlib/1.jpg", bytes: [] })
+    assert r.told() == [.PhotoFailed(1)]
+}

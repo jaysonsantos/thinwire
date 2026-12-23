@@ -1,0 +1,151 @@
+/// The people of a group for the "@" list, and the search of message text.
+namespace telegram
+
+const MEMBER_LIMIT: i64 = 200
+
+priv fn load_members(mut a: Adapter, conversation: str, mut out: tw.Out) {
+    let chat = parse_chat(conversation) ?? 0
+    if !a.authorized || chat == 0 {
+        out.tell(.Members { conversation: conversation.clone(), members: [] })
+        return
+    }
+    ask_members(mut a, chat, [], false, mut out)
+}
+
+/// The first request asks for everyone, the second one for the bots: a bot of a large group is
+/// then in the list too.
+priv fn ask_members(mut a: Adapter, chat: i64, found: Vec<i64>, bots: bool, mut out: tw.Out) {
+    let w = request("searchChatMembers")
+    w.field_i64("chat_id", chat)
+    w.field_str("query", "")
+    w.field_i64("limit", MEMBER_LIMIT)
+    if bots { tag(mut w, "filter", "chatMembersFilterBots") }
+    send(mut a, w, .Members { chat, found: found.clone(), bots }, mut out)
+}
+
+priv fn members_came(mut a: Adapter, chat: i64, found: Vec<i64>, bots: bool, answer: std.json.DocNode, mut out: tw.Out) {
+    let ids = found.clone()
+    each(answer, "members") { member =>
+        let state = kind_at(member, "status")
+        if state != "chatMemberStatusLeft" && state != "chatMemberStatusBanned" {
+            if field(member, "member_id") is .Some(sender) {
+                let id = number_of(sender, "user_id")
+                if kind_of(sender) == "messageSenderUser" && id != a.me && !ids.contains(id) { ids.push(id) }
+            }
+        }
+    }
+    if bots { tell_members(mut a, chat, ids, mut out) } else { ask_members(mut a, chat, ids, true, mut out) }
+}
+
+/// A person with no public name is in the list only when no other mention has the same text.
+priv fn tell_members(mut a: Adapter, chat: i64, ids: Vec<i64>, mut out: tw.Out) {
+    let people: Vec<(tw.Member, i64)> = []
+    let count: Map<str, u64> = Map.new()
+    for id in ids {
+        let .Some(user) = a.users.lookup(id) else { continue }
+        if user.gone { continue }
+        let name = user.name.clone()
+        if name.is_empty() { name = user.handle.clone() ?? "" }
+        if name.is_empty() { continue }
+        let person = tw.Member { name, handle: user.handle.clone() }
+        let text = person.mention()
+        let seen = count.lookup(text) ?? 0
+        count.insert(text, seen + 1)
+        people.push((person, id))
+    }
+    let members: Vec<tw.Member> = []
+    let nameless: Vec<(str, i64)> = []
+    for (person, id) in people {
+        if person.handle is .None {
+            let text = person.mention()
+            if (count.lookup(text) ?? 0) > 1 { continue }
+            nameless.push((text, id))
+        }
+        members.push(person.clone())
+    }
+    // The longest name first: "@Ada Park" wins over "@Ada".
+    nameless.sort_by { x, y => y.0.len().cmp(x.0.len()) }
+    a.nameless.insert(chat, nameless)
+    out.tell(.Members { conversation: conversation_id(chat), members })
+}
+
+/// The bytes of each mention in `text`, in their order, with the user. A mention starts a word, it
+/// ends a word, and no two of them overlap.
+priv fn mentions_in(text: str, people: Vec<(str, i64)>) -> Vec<(u64, u64, i64)> {
+    let taken: Vec<(u64, u64, i64)> = []
+    if !text.contains("@") { return taken }
+    for (mention, user) in people {
+        if mention.is_empty() { continue }
+        let at: u64 = 0
+        while at < text.len() {
+            let step = text[at..].find(mention) catch { std.NotFound {} => break }
+            let start = at + step
+            let end = start + mention.len()
+            let free = !taken.any({ row => start < row.1 && row.0 < end })
+            if free && starts_word(text, start) && ends_word(text, end) { taken.push((start, end, user)) }
+            at = end
+        }
+    }
+    taken.sort_by { x, y => x.0.cmp(y.0) }
+    taken
+}
+
+priv fn starts_word(text: str, at: u64) -> bool {
+    if at == 0 { return true }
+    std.text.is_whitespace(text.decode_char(text.char_start_before(at)).c)
+}
+
+priv fn ends_word(text: str, at: u64) -> bool {
+    if at >= text.len() { return true }
+    text.byte(at) != '_' && !std.text.is_alphanumeric(text.decode_char(at).c)
+}
+
+/// The search of one chat, or of the main chat list. Each request gets one answer.
+priv fn search(mut a: Adapter, conversation: Option<str>, query: str, number: u64, mut out: tw.Out) {
+    let text = query.trim()
+    let chat: i64 = 0
+    let good = a.authorized && !text.is_empty()
+    if conversation is .Some(name) {
+        chat = parse_chat(name) ?? 0
+        if chat == 0 { good = false }
+    }
+    if !good { return found_nothing(number, mut out) }
+    let w = request(if chat == 0 { "searchMessages" } else { "searchChatMessages" })
+    w.field_str("query", text)
+    if chat == 0 {
+        tag(mut w, "chat_list", "chatListMain")
+        w.field_str("offset", "")
+        w.field_i64("min_date", 0)
+        w.field_i64("max_date", 0)
+    } else {
+        w.field_i64("chat_id", chat)
+        w.field_i64("from_message_id", 0)
+        w.field_i64("offset", 0)
+    }
+    w.field_u64("limit", tw.FOUND_LIMIT)
+    send(mut a, w, .Search { request: number, query: text }, mut out)
+}
+
+priv fn found_nothing(number: u64, mut out: tw.Out) { out.tell(.Found { request: number, results: [] }) }
+
+priv fn found(a: Adapter, number: u64, query: str, answer: std.json.DocNode, mut out: tw.Out) {
+    let results: Vec<tw.Found> = []
+    each(answer, "messages") { message =>
+        let chat = number_of(message, "chat_id")
+        let id = number_of(message, "id")
+        if chat != 0 && id != 0 && results.len() < tw.FOUND_LIMIT {
+            let mapped = map_content(message, "content")
+            let text = if mapped.content.body.trim().is_empty() { mapped.preview.clone() } else { mapped.content.body.clone() }
+            results.push(tw.Found {
+                conversation: conversation_id(chat)
+                message: message_id(chat, id)
+                topic: topic_of(a, chat, message)
+                sender: message_sender(a, message)
+                outbound: flag_of(message, "is_outgoing")
+                sent_at: number_of(message, "date")
+                text: tw.cut_found(text, query)
+            })
+        }
+    }
+    out.tell(.Found { request: number, results })
+}

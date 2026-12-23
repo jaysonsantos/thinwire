@@ -1,0 +1,263 @@
+/// The account sidebar: full, or one column of tiles.
+namespace desk
+
+const TILE: f32 = 36.0
+const ROW_GAP: f32 = 2.0
+const INSET_X: f32 = 12.0
+const INSET_Y: f32 = 8.0
+const ALL_CHATS: str = "All chats"
+
+fn rail(c: core.Core, mut u: Ui, mut p: Painter, at: ui.Rect) needs { ui.WindowHost } {
+    p.group(at)
+    p.fill(at, p.pal.rail, 0.0)
+    let small = c.prefs.rail_collapsed
+    let x = at.x + S
+    let w = at.w - 2.0 * S
+    let top = at.y + M
+    let toggle: Act = .Do(.SetRailCollapsed(!small))
+    if small {
+        brand_mark(mut p, at.x + (at.w - 26.0) / 2.0, top)
+        icon_button(mut p, ui.Rect.new(at.x + (at.w - 26.0) / 2.0, top + 26.0 + XS, 26.0, 26.0), .Right, 16.0, p.pal.text3, toggle, "Expand sidebar")
+        top += 60.0 + S
+    } else {
+        brand_mark(mut p, x + INSET_X, top)
+        p.text(ui.Rect.new(x + INSET_X + 26.0 + S + XS, top + 1.0, 120.0, 26.0), "thinwire", HEADING, SEMIBOLD, p.pal.text, .Left)
+        icon_button(mut p, ui.Rect.new(x + w - 26.0, top, 26.0, 26.0), .Left, 16.0, p.pal.text3, toggle, "Collapse sidebar")
+        top += 26.0 + S + S
+    }
+    let slack = c.inboxes.any({ b => b.account.kind is .Slack }) && !c.inboxes.any({ b => b.account.kind is .Slack && b.linked() }) && !small
+    let connecting = c.inboxes.any { b => b.account.kind is .Slack && b.status is .Connecting }
+    let row_h: f32 = 32.0
+    let foot = at.y + at.h - M - (row_h + ROW_GAP) * (if slack { 3.0 } else { 2.0 }) + ROW_GAP
+    rail_button(mut p, ui.Rect.new(x, foot, w, row_h), .Plus, "Add account", small, .Open(.AddAccount))
+    if slack { rail_button(mut p, ui.Rect.new(x, foot + row_h + ROW_GAP, w, row_h), if connecting { .Cross } else { .Hash }, if connecting { "Cancel" } else { "Add Slack workspace" }, small, .Do(if connecting { .CancelAuthorize(tw.first(.Slack)) } else { .Authorize(tw.first(.Slack)) })) }
+    rail_button(mut p, ui.Rect.new(x, at.y + at.h - M - row_h, w, row_h), .Gear, "Settings", small, .Open(.Settings))
+
+    let list = ui.Rect.new(at.x, top, at.w, foot - S - top)
+    p.group(list)
+    let y = top - u.scroll(mut p, .Rail, list, u.rail_h)
+    let first = y
+    y += all_chats_row(c, mut p, x, y, w, small) + ROW_GAP
+    for i in 0..c.inboxes.len() {
+        let account = c.inboxes[i].account
+        y += account_row(c, mut p, i, .None, x, y, w, small) + ROW_GAP
+        if !small { y += account_buttons(c, mut p, i, x, y, w) }
+        if account == tw.first(.Signal) {
+            for old in c.retained { y += account_row(c, mut p, i, .Some(old), x, y, w, small) + ROW_GAP }
+        }
+    }
+    u.rail_h = y - first
+    u.bar(mut p, .Rail, list)
+}
+
+fn brand_mark(mut p: Painter, x: f32, y: f32) {
+    let at = ui.Rect.new(x, y, 26.0, 26.0)
+    p.fill(at, p.pal.accent, 8.0)
+    p.text(ui.Rect.new(x, y + 3.0, 26.0, 20.0), "t", BODY, SEMIBOLD, p.pal.on_accent, .Center)
+}
+
+/// A button with only an icon. It has a fill while the pointer is on it.
+fn icon_button(mut p: Painter, at: ui.Rect, icon: Icon, size: f32, ink: ui.Color, move act: Act, name: view str) {
+    if p.hot(act) { p.fill(at, p.pal.hover, 99.0) }
+    p.icon(at, icon, size, ink)
+    p.zone(at, move act, name, .Button)
+}
+
+fn rail_button(mut p: Painter, at: ui.Rect, icon: Icon, name: view str, small: bool, move act: Act) {
+    if p.hot(act) { p.fill(at, p.pal.hover, R_ROW) }
+    let size: f32 = 16.0
+    if small {
+        p.icon(at, icon, size, p.pal.text2)
+    } else {
+        p.icon(ui.Rect.new(at.x + S, at.y, size, at.h), icon, size, p.pal.text2)
+        p.text(ui.Rect.new(at.x + S + size + S, at.y + 7.0, at.w - 40.0, 19.0), name, BUTTON, REGULAR, p.pal.text2, .Left)
+    }
+    p.zone(at, move act, name, .Button)
+}
+
+/// The fill behind a row: the selection, else the pointer.
+fn row_back(mut p: Painter, at: ui.Rect, base: ui.Color, selected: bool, hot: bool) -> ui.Color {
+    let fill = if selected { p.pal.selected } else if hot { p.pal.hover } else { base }
+    if selected || hot { p.fill(at, fill, R_ROW) }
+    fill
+}
+
+fn badge_text(n: u64) -> str { if n > 99 { "99+" } else { "$n" } }
+
+/// The width of the pill of an unread count.
+fn badge_w(mut p: Painter, text: view str) -> f32 needs { ui.WindowHost } { std.f32.max(p.ink.width(text, CAPTION, SEMIBOLD) + S, 20.0) }
+
+/// The pill of an unread count, with its right end at `right` and its middle at `mid`. Gives its width.
+fn unread_badge(mut p: Painter, right: f32, mid: f32, n: u64, muted: bool) -> f32 needs { ui.WindowHost } {
+    if n == 0 { return 0.0 }
+    let text = badge_text(n)
+    let w = badge_w(mut p, text)
+    let at = ui.Rect.new(right - w, mid - 10.0, w, 20.0)
+    if muted { p.frame(at, ui.Color.clear(), 10.0, 1.0, p.pal.text) } else { p.fill(at, p.pal.badge, 10.0) }
+    p.text(ui.Rect.new(at.x, at.y + 2.0, w, 16.0), text, CAPTION, SEMIBOLD, if muted { p.pal.text2 } else { p.pal.on_badge }, .Center)
+    w
+}
+
+/// The unread count on the corner of a tile, with a ring in the color of the row.
+fn corner_badge(mut p: Painter, tile: ui.Rect, right: f32, n: u64, ring: ui.Color) needs { ui.WindowHost } {
+    if n == 0 { return }
+    let text = badge_text(n)
+    let w = badge_w(mut p, text)
+    let end = std.f32.min(tile.x + tile.w + w * 0.5, right - 1.0)
+    p.lift()
+    p.fill(ui.Rect.new(end - w - 2.0, tile.y - 7.0, w + 4.0, 24.0), ring, 12.0)
+    let _ = unread_badge(mut p, end, tile.y + 5.0, n, false)
+}
+
+/// The tile of a protocol, with the dot of the account state in the corner.
+fn protocol_tile(mut p: Painter, at: ui.Rect, kind: tw.Kind, dot: Option<(ui.Color, ui.Color)>) {
+    p.asset(at, "tile-${kind.key()}", 10.0)
+    if dot is .Some(d) {
+        p.lift()
+        let (x, y) = (at.x + at.w - 3.0, at.y + at.h - 3.0)
+        p.fill(ui.Rect.new(x - 6.5, y - 6.5, 13.0, 13.0), d.0, 6.5)
+        p.fill(ui.Rect.new(x - 4.5, y - 4.5, 9.0, 9.0), d.1, 4.5)
+    }
+}
+
+fn all_chats_row(c: core.Core, mut p: Painter, x: f32, y: f32, w: f32, small: bool) -> f32 needs { ui.WindowHost } {
+    let at = ui.Rect.new(x, y, w, TILE + 2.0 * INSET_Y)
+    let act: Act = .Do(.SelectAll)
+    let fill = row_back(mut p, at, p.pal.rail, c.pane.all, p.hot(act))
+    let tile = if small { ui.Rect.new(x + (w - TILE) / 2.0, y + INSET_Y, TILE, TILE) } else { ui.Rect.new(x + INSET_X, y + INSET_Y, TILE, TILE) }
+    p.fill(tile, p.pal.surface, 10.0)
+    p.icon(tile, .AllChats, TILE * 0.6, p.pal.text)
+    let unread = c.unread_total()
+    if small {
+        corner_badge(mut p, tile, x + w, unread, fill)
+    } else {
+        let end = x + w - INSET_X
+        let used = unread_badge(mut p, end, y + at.h / 2.0, unread, false)
+        let left = tile.x + TILE + M
+        let _ = p.label(left, y + at.h / 2.0 - 10.0, end - used - S - left, ALL_CHATS, BODY, MEDIUM, p.pal.text)
+    }
+    p.zone(at, move act, ALL_CHATS, .Toggle(c.pane.all))
+    at.h
+}
+
+/// The state of an account in one line.
+fn account_line(c: core.Core, i: u64, old: Option<core.Retained>) -> str {
+    if old is .Some(r) { return c.retained_label(r.slot) }
+    let b = c.inboxes[i].account
+    let link = c.inboxes[i].link
+    let status = c.inboxes[i].status
+    if b.kind is .Signal && c.linker(.Signal).account == b {
+        if c.linker(.Signal).checking { return "Checking Signal link…" }
+        if c.linker(.Signal).removed { return "Signal removed this device. Link again" }
+    }
+    if c.inboxes[i].helper_label() is .Some(line) { return line }
+    if c.inboxes[i].fault is .Some(_) { return "Connection problem" }
+    if link is .Linking && !(status is .Error | .Refused | .Ready) { return "Connecting…" }
+    let moving = !(c.login.step is .Idle) || c.center() is .Resuming
+    if b.kind is .Telegram && status is .Connecting && !c.inboxes[i].linked() && !moving { return "Not signed in" }
+    if c.inboxes[i].linked() && status is .Error | .Refused { return "Connection problem" }
+    match status {
+        .Ready => "Online"
+        .Connecting => "Connecting…"
+        _ => "Not signed in"
+    }
+}
+
+fn unofficial(kind: tw.Kind) -> bool { kind is .WhatsApp | .Signal }
+
+fn account_row(c: core.Core, mut p: Painter, i: u64, old: Option<core.Retained>, x: f32, y: f32, w: f32, small: bool) -> f32 needs { ui.WindowHost } {
+    let account = c.inboxes[i].account
+    let slot: Option<u32> = if old is .Some(r) { .Some(r.slot) } else { .None }
+    let selected = c.account_selected(account, slot)
+    let enabled = if old is .Some(r) { r.readable } else { true }
+    let act: Act = if slot is .Some(n) { .Do(.SelectRetained(n)) } else { .Do(.SelectAccount(account)) }
+    let menu: Act = if old is .None { .Open(.Account(account)) } else { .Nothing }
+    let status = c.inboxes[i].status
+    let line = account_line(c, i, old)
+    let unread = c.account_unread(account, slot)
+    let name = account.label()
+    if small {
+        let at = ui.Rect.new(x, y, w, TILE + 2.0 * INSET_Y)
+        let fill = row_back(mut p, at, p.pal.rail, selected, enabled && p.hot(act))
+        let tile = ui.Rect.new(x + (w - TILE) / 2.0, y + INSET_Y, TILE, TILE)
+        let dot = if status is .Ready { p.pal.ok } else if status is .Error | .Refused { p.pal.warn } else { p.pal.text3 }
+        protocol_tile(mut p, tile, account.kind, .Some((fill, dot)))
+        corner_badge(mut p, tile, x + w, unread, fill)
+        p.zone_with(at, move act, move menu, "$name · $line", .Toggle(selected), enabled)
+        return at.h
+    }
+    let text_x = x + INSET_X + TILE + M
+    let text_w = std.f32.max(w - 2.0 * INSET_X - TILE - M, 48.0)
+    let badge = if unread > 0 { badge_w(mut p, badge_text(unread)) + XS } else { 0.0 }
+    let para = p.ink.lines(line, CAPTION, REGULAR, text_w)
+    let (line_w, line_height) = (p.ink.paras[para].w, p.ink.paras[para].h())
+    // The pill goes after the name, after the state, or on a line of its own.
+    let pill = if unofficial(account.kind) && c.inboxes[i].linked() && old is .None { p.ink.width("Unofficial", CAPTION, REGULAR) + 2.0 * S } else { 0.0 }
+    let name_w = p.ink.width(name, BODY, MEDIUM)
+    let place: u8 = if pill == 0.0 { 0 } else if name_w + S + pill + badge <= text_w { 1 } else if line_w + S + pill <= text_w { 2 } else { 3 }
+    let text_h = 20.0 + 2.0 + line_height + if place == 3 { 22.0 } else if place == 2 { 2.0 } else { 0.0 }
+    let inner = std.f32.max(TILE, text_h)
+    let at = ui.Rect.new(x, y, w, inner + 2.0 * INSET_Y)
+    let fill = row_back(mut p, at, p.pal.rail, selected, enabled && p.hot(act))
+    let tile = ui.Rect.new(x + INSET_X, y + (at.h - TILE) / 2.0, TILE, TILE)
+    protocol_tile(mut p, tile, account.kind, .Some((fill, if status is .Ready { p.pal.ok } else { p.pal.text3 })))
+    let top = y + (at.h - text_h) / 2.0
+    let _ = unread_badge(mut p, text_x + text_w, top + 10.0, unread, false)
+    let _ = p.label(text_x, top, text_w - badge - if place == 1 { pill + S } else { 0.0 }, name, BODY, MEDIUM, p.pal.text)
+    let ink = if line == "Connection problem" { p.pal.warn } else if status is .Ready { p.pal.ok } else if status is .Error | .Refused { p.pal.warn } else { p.pal.text3 }
+    p.para(text_x, top + 22.0, para, line, ink, ink)
+    p.zone_with(at, move act, move menu, name, .Toggle(selected), enabled)
+    if place > 0 {
+        let px = if place == 1 { text_x + name_w + S } else if place == 2 { text_x + line_w + S } else { text_x }
+        let py = if place == 1 { top + 1.0 } else if place == 2 { top + 21.0 } else { top + 24.0 + line_height }
+        let box = ui.Rect.new(px, py, pill, 18.0)
+        let show: Act = .Do(.ShowReview(account.kind))
+        p.frame(box, if p.hot(show) { p.pal.hover } else { ui.Color.clear() }, 9.0, 1.0, p.pal.border_strong)
+        p.text(ui.Rect.new(box.x, box.y + 1.0, box.w, 16.0), "Unofficial", CAPTION, REGULAR, p.pal.text2, .Center)
+        p.zone(box, move show, "Unofficial", .Button)
+    }
+    at.h
+}
+
+/// The buttons and the lines under an account that needs something from the user. Gives their height.
+fn account_buttons(c: core.Core, mut p: Painter, i: u64, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let account = c.inboxes[i].account
+    let left = x + INSET_X
+    let used: f32 = 0.0
+    if c.inboxes[i].fault is .Some(fault) {
+        let text = c.inboxes[i].detail.clone()
+        let para = p.ink.lines(text, CAPTION, REGULAR, w - 2.0 * INSET_X)
+        p.para(left, y, para, text, p.pal.warn, p.pal.warn)
+        used += p.ink.paras[para].h() + XS
+        let act: Act = if !(fault is .WrongKey) { .Do(.RetryStoreKey(account)) } else if account.kind is .Signal { .Do(.Relink) } else { .Do(.OpenGate(.WhatsApp)) }
+        let _ = small_button(mut p, left, y + used, if fault is .WrongKey { "Link" } else { "Retry" }, move act)
+        used += 28.0 + ROW_GAP
+    } else if account.kind is .Signal && c.linker(.Signal).account == account && c.linker(.Signal).removed {
+        let _ = small_button(mut p, left, y, "Link", .Do(.Relink))
+        used += 28.0 + ROW_GAP
+    } else if account.slot > 0 && !c.inboxes[i].linked() && !(c.inboxes[i].link is .Linking) {
+        let next = small_button(mut p, left, y, "Link", .Do(.LinkAccount(account)))
+        let _ = small_button(mut p, left + next + S, y, "Remove", .Do(.RemoveAccount(account)))
+        used += 28.0 + ROW_GAP
+    }
+    if c.inboxes[i].helper_stopped() {
+        let _ = small_button(mut p, left, y + used, "Restart", .Do(.RestartHelper(account)))
+        used += 28.0 + ROW_GAP
+    } else if c.inboxes[i].helper_missing() {
+        let text = "The ${account.kind.name()} helper program is not next to thinwire. Reinstall thinwire."
+        let para = p.ink.lines(text, CAPTION, REGULAR, w - 2.0 * INSET_X)
+        p.para(left, y + used, para, text, p.pal.warn, p.pal.warn)
+        used += p.ink.paras[para].h() + XS
+    }
+    used
+}
+
+/// A quiet button as wide as its text. Gives its width.
+fn small_button(mut p: Painter, x: f32, y: f32, name: view str, move act: Act) -> f32 needs { ui.WindowHost } {
+    let w = p.ink.width(name, SECONDARY, REGULAR) + 2.0 * S
+    let at = ui.Rect.new(x, y, w, 26.0)
+    p.fill(at, if p.hot(act) { p.pal.hover } else { p.pal.surface }, R_CONTROL)
+    p.text(ui.Rect.new(x, y + 4.0, w, 18.0), name, SECONDARY, REGULAR, p.pal.text, .Center)
+    p.zone(at, move act, name, .Button)
+    w
+}

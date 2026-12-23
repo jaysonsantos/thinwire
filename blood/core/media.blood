@@ -1,0 +1,310 @@
+/// Photos, clips, files, and pictures of chats: which ones download, and where the files go.
+namespace core
+
+/// The app downloads clips up to this length with no click.
+const AUTO_VIDEO_SECS: u32 = 300
+/// The size of a photo that the app downloads with no click.
+const AUTO_PHOTO_WIDTH: u32 = 1280
+
+fn has_file(p: tw.Photo, file: i64) -> bool { p.sizes.any { s => s.file == .Some(file) } }
+
+fn file_ready(p: tw.Photo, file: i64) -> bool { p.sizes.any { s => s.file == .Some(file) && size_ready(s) } }
+
+fn size_ready(s: tw.PhotoSize) -> bool { !s.path.is_empty() || !s.bytes.is_empty() }
+
+/// Starts a download. `false` when it already runs. A click makes a quiet one loud.
+fn Core.download(mut c: Core, i: u64, media: Media, secret: bool, quiet: bool) -> bool {
+    for l in mut c.inboxes[i].loading {
+        if l.media == media {
+            if !quiet { l.quiet = false }
+            return false
+        }
+    }
+    c.inboxes[i].loading.push(Loading { media, quiet })
+    let command: tw.Command = match media {
+        .Photo(file) => .DownloadPhoto { file, secret }
+        .Video(file) => .DownloadVideo { file }
+        .File(file) => .DownloadDocument { file }
+    }
+    c.ask(c.inboxes[i].account, move command)
+    true
+}
+
+/// Whether a file is on its way because the user asked.
+pub fn Core.is_loading(c: Core, account: tw.Account, media: Media) -> bool {
+    if c.at(account) is .Some(i) { c.inboxes[i].loading.any { l => l.media == media } } else { false }
+}
+
+/// Ends a download. `true` when the app started it by itself.
+fn Inbox.finish(mut b: Inbox, media: Media) -> bool {
+    let quiet = b.loading.any { l => l.media == media && l.quiet }
+    keep(mut b.loading) { l => l.media != media }
+    quiet
+}
+
+/// Runs `body` on each photo of a message: the photo, the preview of the file, and the card.
+fn each_photo(mut m: tw.Message, body: (mut tw.Photo) -> ()) {
+    edit(mut m.photo, body)
+    edit(mut m.file) { f => edit(mut f.preview, body) }
+    edit(mut m.preview) { card => edit(mut card.photo, body) }
+}
+
+fn Core.load_photo(mut c: Core, account: tw.Account, id: str, file: i64) {
+    if account != c.pane.account { return }
+    let .Some(at) = c.open_thread(c.pane) else { return }
+    let .Some(r) = c.row_at(c.pane, id) else { return }
+    let known = false
+    let ready = false
+    let secret = false
+    each_photo(mut c.inboxes[at.0].threads[at.1].rows[r]) { p =>
+        if has_file(p, file) {
+            known = true
+            secret = p.secret
+            ready = file_ready(p, file)
+            if !ready { p.failed = false }
+        }
+    }
+    if known && !ready { let _ = c.download(at.0, .Photo(file), secret, false) }
+}
+
+fn Core.load_avatar(mut c: Core, account: tw.Account, chat: str) {
+    let .Some(r) = c.find_chat(account, chat) else { return }
+    if avatar_ready(c.chat(r).avatar) { return }
+    if c.chat(r).avatar.file is .Some(file) { let _ = c.download(r.inbox, .Photo(file), false, true) }
+}
+
+fn Core.load_sender_avatar(mut c: Core, account: tw.Account, chat: str, sender: str) {
+    let .Some(i) = c.at(account) else { return }
+    for s in c.inboxes[i].senders {
+        if s.chat != chat || s.sender != sender || avatar_ready(s.avatar) { continue }
+        if s.avatar.file is .Some(file) { let _ = c.download(i, .Photo(file), false, true) }
+        return
+    }
+}
+
+fn Core.note_sender(mut c: Core, i: u64, chat: str, sender: str, move avatar: tw.Avatar) {
+    for s in mut c.inboxes[i].senders {
+        if s.chat != chat || s.sender != sender { continue }
+        if s.avatar.file == avatar.file { s.avatar.accent = avatar.accent } else { s.avatar = move avatar }
+        return
+    }
+    c.inboxes[i].senders.push(SenderAvatar { chat: chat.clone(), sender: sender.clone(), avatar: move avatar })
+}
+
+fn Core.play_audio(mut c: Core, account: tw.Account, id: str) {
+    if account != c.pane.account { return }
+    let .Some(at) = c.open_thread(c.pane) else { return }
+    let .Some(r) = c.row_at(c.pane, id) else { return }
+    let file: Option<i64> = .None
+    edit(mut c.inboxes[at.0].threads[at.1].rows[r].audio) { a =>
+        if a.path.is_empty() {
+            a.stop = .None
+            file = .Some(a.file)
+        }
+    }
+    if file is .Some(n) { c.ask(account, .DownloadVoice { file: n }) }
+}
+
+fn Core.play_video(mut c: Core, account: tw.Account, id: str) {
+    if account != c.pane.account { return }
+    let .Some(at) = c.open_thread(c.pane) else { return }
+    let .Some(r) = c.row_at(c.pane, id) else { return }
+    let file: Option<i64> = .None
+    edit(mut c.inboxes[at.0].threads[at.1].rows[r].video) { v =>
+        if v.path.is_empty() {
+            v.failed = false
+            file = .Some(v.file)
+        }
+    }
+    if file is .Some(n) { let _ = c.download(at.0, .Video(n), false, false) }
+}
+
+fn Core.download_file(mut c: Core, account: tw.Account, id: str) {
+    if account != c.pane.account { return }
+    let .Some(at) = c.open_thread(c.pane) else { return }
+    let .Some(r) = c.row_at(c.pane, id) else { return }
+    let file: Option<i64> = .None
+    edit(mut c.inboxes[at.0].threads[at.1].rows[r].file) { f =>
+        if f.path.is_empty() {
+            f.failed = false
+            file = .Some(f.file)
+        }
+    }
+    if file is .Some(n) { let _ = c.download(at.0, .File(n), false, false) }
+}
+
+/// Downloads what the user lets the app download by itself.
+fn Core.auto_fetch(mut c: Core, i: u64, m: tw.Message) {
+    if !c.auto_media() { return }
+    let gif = if m.video is .Some(v) { v.clip is .Gif } else { false }
+    if m.outbound && !gif { return }
+    let account = c.inboxes[i].account
+    if !(m.arrival is .Live) && !c.is_open_thread(account, m.conversation, m.topic) { return }
+    if m.video is .Some(v) && v.secs <= AUTO_VIDEO_SECS && v.path.is_empty() && !v.failed { let _ = c.download(i, .Video(v.file), false, true) }
+    if !(account.kind is .Telegram) || m.outbound { return }
+    if m.photo is .Some(p) && !p.secret && !p.failed {
+        let best: Option<u64> = .None
+        for k in 0..p.sizes.len() {
+            let better = match best {
+                .None => true
+                .Some(b) => {
+                    let fits = p.sizes[k].width <= AUTO_PHOTO_WIDTH
+                    let held = p.sizes[b].width <= AUTO_PHOTO_WIDTH
+                    if fits == held { (p.sizes[k].width > p.sizes[b].width) == fits } else { fits }
+                }
+            }
+            if better { best = .Some(k) }
+        }
+        if best is .Some(b) && !size_ready(p.sizes[b]) && p.sizes[b].file is .Some(file) { let _ = c.download(i, .Photo(file), false, true) }
+    }
+}
+
+/// The GIFs of the thread that the user looks at.
+fn Core.fetch_gifs(mut c: Core) {
+    if !c.auto_media() { return }
+    c.fetch_open(true)
+}
+
+fn Core.fetch_open(mut c: Core, gifs_only: bool) {
+    let .Some(i) = c.pane_at() else { return }
+    let rows: Vec<tw.Message> = []
+    for m in c.rows(c.pane) {
+        let gif = if m.video is .Some(v) { v.clip is .Gif } else { false }
+        if gif || !gifs_only { rows.push(m.clone()) }
+    }
+    for m in rows { c.auto_fetch(i, m) }
+}
+
+/// The choice or the network changed.
+fn Core.sync_auto_media(mut c: Core, before: bool) {
+    let on = c.auto_media()
+    if on == before { return }
+    for i in 0..c.inboxes.len() {
+        if c.inboxes[i].linked() && c.inboxes[i].account.kind.has_helper() { c.ask(c.inboxes[i].account, .SetAutoDownload { on }) }
+    }
+    if on { c.fetch_open(false) }
+}
+
+fn fill_avatar(mut a: tw.Avatar, file: i64, path: str, bytes: Vec<u8>) {
+    if a.file != .Some(file) { return }
+    if !path.is_empty() { a.path = path.clone() }
+    if !bytes.is_empty() { a.bytes = bytes.clone() }
+}
+
+fn Inbox.photo_ready(mut b: Inbox, file: i64, path: str, bytes: Vec<u8>) {
+    let _ = b.finish(.Photo(file))
+    for s in mut b.senders { fill_avatar(mut s.avatar, file, path, bytes) }
+    for row in mut b.chats { fill_avatar(mut row.avatar, file, path, bytes) }
+    for t in mut b.threads {
+        for m in mut t.rows {
+            each_photo(mut m) { p =>
+                let secret = p.secret
+                let hit = false
+                for s in mut p.sizes {
+                    if s.file != .Some(file) { continue }
+                    hit = true
+                    // A secret photo stays in the memory.
+                    if !secret && !path.is_empty() { s.path = path.clone() }
+                    if !bytes.is_empty() { s.bytes = bytes.clone() }
+                }
+                if hit { p.failed = false }
+            }
+        }
+    }
+}
+
+fn Inbox.photo_failed(mut b: Inbox, file: i64) {
+    let quiet = b.finish(.Photo(file))
+    // A picture that failed does not ask again in this run.
+    for s in mut b.senders { if s.avatar.file == .Some(file) { s.avatar.file = .None } }
+    for row in mut b.chats { if row.avatar.file == .Some(file) { row.avatar.file = .None } }
+    if quiet { return }
+    for t in mut b.threads {
+        for m in mut t.rows {
+            each_photo(mut m) { p => if has_file(p, file) { p.failed = true } }
+        }
+    }
+}
+
+fn Inbox.each_row(mut b: Inbox, body: (mut tw.Message) -> ()) {
+    for t in mut b.threads {
+        for m in mut t.rows { body(mut m) }
+    }
+}
+
+fn Inbox.voice_done(mut b: Inbox, file: i64, path: str, stop: Option<tw.VoiceStop>) {
+    b.each_row { m =>
+        edit(mut m.audio) { a =>
+            if a.file == file {
+                a.path = path.clone()
+                a.stop = stop
+            }
+        }
+    }
+}
+
+fn Inbox.video_done(mut b: Inbox, file: i64, path: str) {
+    let quiet = b.finish(.Video(file))
+    if path.is_empty() && quiet { return }
+    b.each_row { m =>
+        edit(mut m.video) { v =>
+            if v.file == file {
+                v.path = path.clone()
+                v.failed = path.is_empty()
+            }
+        }
+    }
+}
+
+fn Inbox.file_done(mut b: Inbox, file: i64, path: str) {
+    let _ = b.finish(.File(file))
+    b.each_row { m =>
+        edit(mut m.file) { f =>
+            if f.file == file {
+                f.path = path.clone()
+                f.failed = path.is_empty()
+            }
+        }
+    }
+}
+
+/// Keeps the files that are on this computer when a message comes again.
+fn keep_files(mut m: tw.Message, old: tw.Message) {
+    edit(mut m.audio) { a =>
+        if old.audio is .Some(was) && a.file == was.file && a.path.is_empty() {
+            a.path = was.path.clone()
+            a.stop = was.stop
+        }
+    }
+    edit(mut m.video) { v =>
+        if old.video is .Some(was) && v.file == was.file && v.path.is_empty() {
+            v.path = was.path.clone()
+            v.failed = was.failed
+        }
+    }
+    edit(mut m.file) { f =>
+        if old.file is .Some(was) && f.file == was.file && f.path.is_empty() {
+            f.path = was.path.clone()
+            f.failed = was.failed
+        }
+    }
+    let ready: Vec<tw.PhotoSize> = []
+    if old.photo is .Some(p) { keep_sizes(p, mut ready) }
+    if old.preview is .Some(card) && card.photo is .Some(p) { keep_sizes(p, mut ready) }
+    if ready.is_empty() { return }
+    each_photo(mut m) { p =>
+        for s in mut p.sizes {
+            if size_ready(s) || s.file is .None { continue }
+            for r in ready {
+                if r.file == s.file {
+                    s.path = r.path.clone()
+                    s.bytes = r.bytes.clone()
+                }
+            }
+        }
+    }
+}
+
+fn keep_sizes(p: tw.Photo, mut out: Vec<tw.PhotoSize>) {
+    for s in p.sizes { if size_ready(s) { out.push(s.clone()) } }
+}

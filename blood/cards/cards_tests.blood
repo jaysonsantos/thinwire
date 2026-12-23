@@ -1,0 +1,350 @@
+namespace cards
+
+const PAGE: str = "https://example.com/"
+
+fn url(text: str) -> std.url.Url fails { std.Malformed } { std.url.parse(text)? }
+
+test "a Facebook reel gives its title, picture, and video mark" {
+    let said = page(FACEBOOK_REEL)
+    assert said.title == "1,1\u{a0}Mio.\u{a0}Aufrufe · 34.527\u{a0}Reaktionen | visita al médico 🤣🤣 #comico | Los Chistes del Abuelo"
+    assert said.description == "visita al médico 🤣🤣 #comico" && said.video
+    assert said.image == "https://scontent-ber1-1.xx.fbcdn.net/v/t15.5256-10/863384370_n.jpg?stp=dst-jpg_s1000x1200_tt6&_nc_cat=108&ccb=1-7"
+}
+
+test "a GitHub page gives the og tags before the twitter tags" {
+    let said = page(GITHUB_REPO)
+    assert said.site == "GitHub" && !said.video
+    assert said.title == "GitHub - rust-lang/rust: Empowering everyone to build reliable and efficient software."
+    assert said.image == "https://opengraph.githubassets.com/01b4/rust-lang/rust"
+}
+
+test "twitter tags and the title element fill the gaps" {
+    let said = page("<html><head><TITLE lang=en>Plain &amp; simple</title>\n<meta name=\"twitter:card\" content=\"player\">\n<meta name='twitter:image' content='/pic.png'>\n<meta name=description content=\"Short text\"></head></html>")
+    assert said == Said { title: "Plain & simple", description: "Short text", image: "/pic.png", video: true }
+}
+
+test "a greater-than sign in quotes does not end the tag" {
+    let said = page("<meta property=\"og:title\" content=\"a > b\"><meta property=\"og:type\" content=\"article\">")
+    assert said.title == "a > b" && !said.video
+    assert page("<meta property=\"og:title\" content=\"open").title == ""
+    assert page("<meta content='first' content='second' name='og:title' property='og:site_name'>").title == "first"
+}
+
+test "entities decode and unknown ones stay" {
+    assert decode("a &amp; b &#x1f923; &#233; &bogus; &") == "a & b 🤣 é &bogus; &"
+    assert decode("&#0;&#xD800;&#x110000;&#99999999999;&#x;&#1f;") == "&#0;&#xD800;&#x110000;&#99999999999;&#x;&#1f;"
+    assert decode("&lt;&gt;&quot;&apos;&nbsp;&#X41;é&") == "<>\"'\u{a0}Aé&"
+}
+
+test "video sites use their oEmbed address" {
+    assert plan(url("https://youtu.be/dQw4w9WgXcQ")?) == .OEmbed { url: "https://www.youtube.com/oembed?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ&format=json" }
+    for link in ["https://www.youtube.com/shorts/abc", "https://m.youtube.com/watch?v=1", "https://vimeo.com/76979871", "https://www.tiktok.com/@a/video/1", "https://vm.tiktok.com/x"] {
+        assert plan(url(link)?) is .OEmbed { .. }
+    }
+}
+
+test "Facebook and Instagram get the crawler agent" {
+    for link in ["https://www.facebook.com/share/r/1FQTZzns4k/", "https://fb.watch/abc/", "https://www.instagram.com/reel/abc/", "https://M.FaceBook.com/x"] {
+        assert plan(url(link)?) == .Page { agent: CRAWLER_AGENT.clone() }
+    }
+    for link in [PAGE.clone(), "https://notfacebook.com/", "https://facebook.com.example/"] {
+        assert plan(url(link)?) == .Page { agent: PAGE_AGENT.clone() }
+    }
+}
+
+test "reels, shorts, and watch pages are videos" {
+    for link in ["https://www.facebook.com/share/r/1FQTZzns4k/", "https://www.facebook.com/share/v/1abc/", "https://www.facebook.com/reel/1807948820545370/", "https://www.facebook.com/page/videos/123/", "https://fb.watch/abc/", "https://www.instagram.com/reels/abc/", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://m.youtube.com/shorts/abc", "https://youtu.be/abc", "https://www.tiktok.com/@a/video/1"] {
+        assert is_video(url(link)?)
+    }
+    for link in ["https://www.facebook.com/somepage", "https://www.youtube.com/@channel", "https://example.com/reel/1"] {
+        assert !is_video(url(link)?)
+    }
+}
+
+test "a YouTube answer gives the title and the thumbnail" {
+    let said = oembed(YOUTUBE_OEMBED) ?? return assert false
+    assert said == Said { title: "Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)", description: "Rick Astley", site: "YouTube", image: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", video: true }
+    assert oembed("<html>") is .None && oembed("[]") is .None
+    assert oembed("{\"type\":\"rich\",\"thumbnail_url\":null}") == .Some(Said {})
+}
+
+test "long texts are cut" {
+    assert one_line("  a\n\tb  ", 9) == "a b"
+    assert clip("äbcd", 4) == "äbcd" && clip("äbcde", 4) == "äbc…"
+}
+
+test "which link gets a card" {
+    let m = tw.Message { conversation: "c", id: "1", sender: "Ada", body: "x" }
+    m.links = [tw.Link { start: 0, end: 1, target: .Mention(.None) }, tw.Link { start: 0, end: 1, target: .Web("mailto:a@b.c") }, tw.Link { start: 0, end: 1, target: .Web(PAGE.clone()) }, tw.Link { start: 0, end: 1, target: .Web("https://other.example/") }]
+    assert wanted(.Discord, m) == .Some(PAGE.clone()) && wanted(.Telegram, m) is .None
+    m.preview = .Some(tw.Preview { url: PAGE.clone() })
+    assert wanted(.Discord, m) is .None
+    m.preview = .None
+    m.photo = .Some(tw.Photo { width: 1, height: 1 })
+    assert wanted(.Discord, m) is .None
+}
+
+/// The requests of `out`.
+fn requests(mut out: tw.Out) -> Vec<tw.Request> {
+    let found: Vec<tw.Request> = []
+    for e in out.take_effects() {
+        if e is .Http { request } { found.push(request.clone()) }
+    }
+    found
+}
+
+fn answer(id: u64, kind: str, move body: Vec<u8>) -> tw.HostEvent {
+    .Http { id, status: 200, headers: [tw.Header { name: "Content-Type", value: kind.clone() }], body: move body }
+}
+
+fn moved(id: u64, to: str) -> tw.HostEvent {
+    .Http { id, status: 302, headers: [tw.Header { name: "location", value: to.clone() }], body: [] }
+}
+
+fn picture(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    image.png_encode(image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 200) })?
+}
+
+test "a page, its redirect, and its picture make one card" {
+    let c = Cards.new()
+    let out = tw.Out.new()
+    c.ask("https://example.com/a#part", 0, mut out)
+    let first = requests(mut out)
+    assert first.len() == 1 && first[0].url == "https://example.com/a" && first[0].public_only && first[0].redirects == 0
+    assert first[0].headers == [tw.Header { name: "user-agent", value: PAGE_AGENT.clone() }] && first[0].timeout_ms == 10000
+    c.ask("https://example.com/a#part", 0, mut out)
+    assert requests(mut out).is_empty()
+    assert !c.wake(moved(1, "/deep/page"), 4000, mut out)
+    let second = requests(mut out)
+    assert second.len() == 1 && second[0].url == "https://example.com/deep/page" && second[0].timeout_ms == 6000
+    assert !c.wake(answer(2, "text/html; charset=UTF-8", b"<title>A page</title><meta property=og:image content=pic.png>"), 5000, mut out)
+    let third = requests(mut out)
+    assert third.len() == 1 && third[0].url == "https://example.com/deep/pic.png" && third[0].max_bytes == 5242880 && third[0].timeout_ms == 10000
+    assert c.get("https://example.com/a#part") is .None
+    assert c.wake(answer(3, "image/png", picture(8, 4)?), 6000, mut out)
+    let card = c.get("https://example.com/a#part") ?? return assert false
+    assert card.title == "A page" && card.url == "https://example.com/a#part" && !card.video
+    let photo = if card.photo is .Some(p) { p.clone() } else { return assert false }
+    assert photo.width == 8 && photo.height == 4 && photo.sizes[0].bytes[0] == 0xFF && photo.sizes[0].bytes[1] == 0xD8
+    assert c.jobs.is_empty() && c.shelf.running == 0
+}
+
+test "a bad picture leaves a card with its words" {
+    for bad in [answer(2, "text/html", b"x"), answer(2, "image/png", b"no picture"), .HttpFailed { id: 2, error: "" }, moved(2, "file:///etc/passwd")] {
+        let c = Cards.new()
+        let out = tw.Out.new()
+        c.ask(PAGE, 0, mut out)
+        let _ = c.wake(answer(1, "text/html", b"<title>A</title><meta property=og:image content=/p.png>"), 0, mut out)
+        assert c.wake(bad, 0, mut out)
+        let card = c.get(PAGE) ?? return assert false
+        assert card.title == "A" && card.photo is .None
+    }
+}
+
+test "a failure is not asked again" {
+    let bad: Vec<tw.HostEvent> = [
+        .HttpFailed { id: 1, error: "timeout" }
+        .Http { id: 1, status: 404, headers: [tw.Header { name: "content-type", value: "text/html" }], body: b"<title>Not found</title>" }
+        answer(1, "application/pdf", b"<title>A</title>")
+        answer(1, "text/html", b"<p>no title")
+        moved(1, "javascript:alert(1)")
+        moved(1, "")
+    ]
+    for event in bad {
+        let c = Cards.new()
+        let out = tw.Out.new()
+        c.ask(PAGE, 0, mut out)
+        assert requests(mut out).len() == 1 && !c.wake(event, 0, mut out)
+        c.ask(PAGE, 0, mut out)
+        assert requests(mut out).is_empty() && c.get(PAGE) is .None && c.jobs.is_empty()
+    }
+}
+
+test "an address that is not web is never fetched" {
+    let c = Cards.new()
+    let out = tw.Out.new()
+    for link in ["mailto:ada@example.com", "file:///etc/passwd", "", "https://"] { c.ask(link, 0, mut out) }
+    assert requests(mut out).is_empty()
+}
+
+test "five redirects at most, in ten seconds" {
+    let c = Cards.new()
+    let out = tw.Out.new()
+    c.ask(PAGE, 0, mut out)
+    for id in 1..6 {
+        let _ = c.wake(moved(id, "/${id}"), 0, mut out)
+    }
+    assert requests(mut out).len() == 6
+    let _ = c.wake(moved(6, "/6"), 0, mut out)
+    assert requests(mut out).is_empty() && c.jobs.is_empty()
+    c.ask("https://slow.example/", 0, mut out)
+    let _ = c.wake(moved(7, "/late"), 10000, mut out)
+    assert requests(mut out).len() == 1 && c.jobs.is_empty()
+}
+
+test "a YouTube link asks for JSON and then for the thumbnail" {
+    let c = Cards.new()
+    let out = tw.Out.new()
+    c.ask("https://youtu.be/dQw4w9WgXcQ", 0, mut out)
+    let _ = c.wake(answer(1, "application/json", std.bytes.of_str(YOUTUBE_OEMBED).clone()), 0, mut out)
+    let asked = requests(mut out)
+    assert asked.len() == 2 && asked[0].url.starts_with("https://www.youtube.com/oembed?") && asked[1].url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+    let _ = c.wake(.HttpFailed { id: 2, error: "" }, 0, mut out)
+    let card = c.get("https://youtu.be/dQw4w9WgXcQ") ?? return assert false
+    assert card.video && card.site == "YouTube" && card.description == "Rick Astley"
+}
+
+test "two fetches run and sixteen wait" {
+    let c = Cards.new()
+    let out = tw.Out.new()
+    for i in 0..30 { c.ask("https://example.com/${i}", 0, mut out) }
+    assert requests(mut out).len() == 2 && c.shelf.waiting.len() == 16 && c.shelf.slots.len() == 18
+    let _ = c.wake(.HttpFailed { id: 1, error: "" }, 0, mut out)
+    let next = requests(mut out)
+    assert next.len() == 1 && next[0].url == "https://example.com/2"
+    c.ask("https://example.com/29", 0, mut out)
+    assert c.shelf.waiting.len() == 16
+}
+
+test "the cache drops the oldest card" {
+    let s = Shelf<u8> { keep: 256, line: 16, workers: 2 }
+    for i in 0..257 { s.put("${i}", .Failed) }
+    assert s.slots.len() == 256 && s.find("0") is .None && s.find("256") is .Some(_)
+}
+
+test "a large picture becomes a small JPEG" {
+    let photo = small(picture(1600, 900)?) ?? return assert false
+    assert photo.width == 720 && photo.height == 405
+    let again = image.probe(photo.sizes[0].bytes, image.Caps.default()) ?? return assert false
+    assert again.w == 720 && again.h == 405 && again.format is .Jpeg
+    let big = small(image.jpeg_encode_420(image.Image { w: 1600, h: 3000, pixels: Vec.filled(1600 * 3000 * 4, 90) }, 60)?) ?? return assert false
+    assert big.width == 384 && big.height == 720
+    assert small(b"not an image") is .None
+}
+
+test "the size of a picture" (seed: u64, mut t: std.Tape) {
+    let w = 1 + t.pick(8000).to_u32()
+    let h = 1 + t.pick(8000).to_u32()
+    let (a, b) = fit(w, h)
+    assert a >= 1 && b >= 1 && a <= 720 && b <= 720 && a <= w && b <= h
+    let long = std.num.max(w, h)
+    assert long * eighths(long) / 8 >= std.num.max(a, b)
+}
+
+/// Draws HTML that is almost good.
+fn draw_html(mut t: std.Tape) -> str {
+    let parts = ["<meta", " property", "=", "\"og:title\"", "'", "\"", " content=", "og:image", ">", "<title", "</title>", "&#x41;", "&amp", ";", "&#", "é", " ", "/", "=\"", "İ", "K"]
+    let out = ""
+    for _ in 0..t.pick(30) { out.push(if t.pick(6) == 0 { t.utf8(4) } else { parts[t.pick(parts.len())].clone() }) }
+    out
+}
+
+test "any page reads" (seed: u64, mut t: std.Tape) {
+    let html = draw_html(mut t)
+    for text in [html.clone(), "<meta property=og:title content='${html}'>", std.text.from_utf8_lossy(t.bytes(60))] {
+        assert page(text).title.len() <= text.len()
+    }
+}
+
+/// The reader gives back the words that a careful page writes.
+test "an escaped title reads back" (seed: u64, mut t: std.Tape) {
+    let title = t.utf8(40).trim().clone()
+    let safe = title.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;")
+    let said = page("<title>no</title><meta content=\"${safe}\" property=\"og:title\">")
+    assert said.title == (if title.is_empty() { "no" } else { title })
+}
+
+/// A plain test with its own seeds: a property test of a package that reaches `image` does not run.
+test "any answers of the network" {
+    for seed in 0..200 { any_answers(std.tape.fresh(seed)) }
+}
+
+fn any_answers(move t: std.Tape) needs { std.test.Asserts } {
+    let c = Cards.new()
+    let out = tw.Out.new()
+    let links = [PAGE, "https://youtu.be/1", "https://fb.watch/x", "http://a.example/b?c", "mailto:x", "https://example.com/2"]
+    let open: Vec<u64> = []
+    for _ in 0..20 {
+        c.ask(links[t.pick(links.len())], t.pick(20000).to_i64(), mut out)
+        for r in requests(mut out) {
+            assert web(r.url) is .Some(_) && r.public_only && r.timeout_ms >= 1 && r.timeout_ms <= 10000
+            open.push(r.id)
+        }
+        if open.is_empty() || t.bool() { continue }
+        let id = open.remove(t.pick(open.len())) ?? 0
+        let kinds = ["text/html", "application/json", "image/png", "", ";;"]
+        let event: tw.HostEvent = match t.pick(4) {
+            0 => .HttpFailed { id, error: "" }
+            1 => moved(id, if t.bool() { "/x" } else { t.utf8(12) })
+            2 => answer(id, kinds[t.pick(5)], t.bytes(30))
+            _ => answer(id, kinds[t.pick(5)], std.bytes.of_str(draw_html(mut t)).clone())
+        }
+        let _ = c.wake(event, t.pick(20000).to_i64(), mut out)
+    }
+    assert c.jobs.len() == open.len() + requests(mut out).len() && c.jobs.len() == c.shelf.running
+}
+
+@derive(Eq, Hash)
+enum Act {
+    Ask(str)
+    /// The fetch of an address ends, with a card or not.
+    End(str, bool)
+}
+
+@derive(Eq, Hash)
+struct Desk {
+    shelf: Shelf<u8>
+    /// The addresses whose fetch runs.
+    open: Vec<str> = []
+}
+
+@derive(Copy)
+struct DeskModel {}
+
+impl verify.Model<Desk, Act> for DeskModel {
+    fn init(_m: Self, mut out: Vec<Desk>) { out.push(Desk { shelf: Shelf<u8> { keep: 3, line: 1, workers: 2 } }) }
+
+    fn actions(_m: Self, s: Desk, mut out: Vec<Act>) {
+        for url in ["a", "b", "c", "d", "e"] { out.push(.Ask(url.clone())) }
+        for url in s.open {
+            out.push(.End(url.clone(), true))
+            out.push(.End(url.clone(), false))
+        }
+    }
+
+    fn step(_m: Self, s: Desk, a: Act) -> Option<Desk> {
+        let n = s.clone()
+        match a {
+            .Ask(url) => if n.shelf.ask(url) { n.open.push(url.clone()) }
+            .End(url, good) => {
+                n.open.retain({ x => x != url })
+                if n.shelf.finish(url, if good { .Ready(1) } else { .Failed }) is .Some(next) { n.open.push(next.clone()) }
+            }
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: Desk, mut broken: Vec<verify.FailureId>) {
+        let shelf = s.shelf
+        let bad = ""
+        if shelf.running != s.open.len() || shelf.running > shelf.workers { bad = "the count of the fetches" }
+        if !shelf.waiting.is_empty() && shelf.running < shelf.workers { bad = "an address waits beside a free worker" }
+        if shelf.waiting.len() > shelf.line || shelf.slots.len() > shelf.keep { bad = "too much is kept" }
+        let marked: u64 = 0
+        for slot in shelf.slots {
+            if !(slot.mark is .Waiting) { continue }
+            marked += 1
+            let times: u64 = 0
+            for url in s.open { if url == slot.url { times += 1 } }
+            for url in shelf.waiting { if url == slot.url { times += 1 } }
+            if times != 1 { bad = "an address with no fetch, or with two" }
+        }
+        if marked != shelf.waiting.len() + s.open.len() { bad = "a fetch with no address" }
+        if !bad.is_empty() { broken.push(verify.FailureId.invariant("shelf", verify.FailureKind.Custom(bad))) }
+    }
+}
+
+test "every order of questions and answers" {
+    let seen = verify.spec<DeskModel, Desk, Act>(DeskModel {}).explore(.{ name: "shelf", deadlock: true })
+    assert seen.states.len() > 100
+}

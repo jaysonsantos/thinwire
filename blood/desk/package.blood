@@ -1,0 +1,26 @@
+/// The window of thinwire, its command line, and the wiring of the other packages.
+Package {
+    name: "desk"
+    entry: "desk.main"
+    caps: [.Env, .Stdio, .Fs, .Clock, .Process, .Net, .Tty, .Random]
+    deps: [
+        Dep { name: "tw" }
+        Dep { name: "core" }
+        Dep { name: "prefs" }
+        Dep { name: "qr" }
+        Dep { name: "image" }
+        Dep { name: "cards" }
+        Dep { name: "update" }
+        Dep { name: "control" }
+        Dep { name: "telegram" }
+        Dep { name: "discord" }
+        Dep { name: "slack" }
+        Dep { name: "helper" }
+        Dep { name: "host", allow_ffi: true }
+        Dep { name: "emoji", allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+    ]
+    // No C symbol of its own: a program that provides the host needs the block.
+    ffi: Ffi {}
+}

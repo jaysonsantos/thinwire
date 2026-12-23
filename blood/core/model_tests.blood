@@ -1,0 +1,300 @@
+/// Two small models, and the real `Core` checked against each of their edges: a send, and a pairing.
+namespace core
+
+// ---- A send ----
+
+@derive(Eq, Ord, Hash, Copy, Show)
+enum SendError { None, Rejected, Timeout }
+
+@derive(Eq, Ord, Hash, Copy, Show)
+struct SendState {
+    /// A send waits for its answer.
+    waiting: bool
+    /// The wait ended, and the answer can still come.
+    late: bool
+    /// The chat has unsent text.
+    text: bool
+    /// Its thread is open.
+    here: bool
+    error: SendError
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+enum SendAct { Write, Clear, Send, Accept, Reject, AcceptLate, RejectLate, Expire, Leave, Return }
+
+const SEND_ACTS: [SendAct; 10] = [.Write, .Clear, .Send, .Accept, .Reject, .AcceptLate, .RejectLate, .Expire, .Leave, .Return]
+
+@derive(Copy)
+struct SendModel {}
+
+impl verify.Named<SendAct> for SendModel {
+    fn action_name(_m: SendModel, a: SendAct) -> str { "$a" }
+}
+
+impl verify.Model<SendState, SendAct> for SendModel {
+    fn init(_m: SendModel, mut out: Vec<SendState>) {
+        out.push(SendState { waiting: false, late: false, text: false, here: true, error: .None })
+    }
+
+    fn actions(m: SendModel, s: SendState, mut out: Vec<SendAct>) {
+        for a in SEND_ACTS {
+            if m.step(s, a) is .Some(_) { out.push(a) }
+        }
+    }
+
+    fn step(_m: SendModel, s: SendState, a: SendAct) -> Option<SendState> {
+        let n = s
+        let legal = match a {
+            .Write => s.here && !s.text
+            .Clear => s.here && s.text
+            .Send => s.here && s.text && !s.waiting
+            .Accept | .Reject => s.waiting
+            .AcceptLate | .RejectLate => s.late
+            .Expire => s.waiting && !s.late
+            .Leave => s.here
+            .Return => !s.here
+        }
+        if !legal { return .None }
+        match a {
+            .Write => n.text = true
+            .Clear => n.text = false
+            .Send => {
+                n.waiting = true
+                n.error = .None
+            }
+            .Accept => {
+                n.waiting = false
+                n.text = false
+            }
+            // The text stays: the user sends it again.
+            .Reject => {
+                n.waiting = false
+                n.error = .Rejected
+            }
+            .AcceptLate => {
+                n.late = false
+                n.text = false
+                if s.error is .Timeout { n.error = .None }
+            }
+            .RejectLate => n.late = false
+            .Expire => {
+                n.waiting = false
+                n.late = true
+                n.error = .Timeout
+            }
+            .Leave => n.here = false
+            .Return => n.here = true
+        }
+        .Some(n)
+    }
+}
+
+struct SendRig {
+    core: Core
+    now: i64
+    /// The request that waits, and the late one.
+    open: u64 = 0
+    late: u64 = 0
+}
+
+const OTHER_CHAT: str = NORA
+const HELLO: str = "See you at six"
+
+fn SendRig.new() -> SendRig { SendRig { core: two_chats(), now: T0 } }
+
+fn two_chats() -> Core {
+    let c = Core.new(test_kinds())
+    link(mut c, .Telegram, inbox_rows("assets"))
+    c.dispatch(.SelectChat { row: ADA }, T0)
+    let _ = c.take_asks()
+    c
+}
+
+fn SendRig.act(mut r: SendRig, move intent: Intent) { r.core.dispatch(move intent, r.now) }
+
+fn SendRig.told(mut r: SendRig, move event: tw.Event) {
+    r.core.apply(tw.Tell { account: tw.first(.Telegram), event: move event }, r.now)
+    r.core.tick(r.now)
+}
+
+fn SendRig.has_text(r: SendRig) -> bool {
+    let b = r.core.inboxes[0]
+    let parked = if b.draft_at(ADA, .None) is .Some(d) { !b.drafts[d].text.is_empty() } else { false }
+    parked || (r.core.pane.chat == .Some(ADA) && !r.core.pane.compose.is_empty())
+}
+
+impl verify.Sut<SendState, SendAct> for SendRig {
+    fn reset(mut r: SendRig) { r = SendRig.new() }
+
+    fn apply(mut r: SendRig, a: SendAct) fails { verify.Refused } {
+        match a {
+            .Write => r.act(.SetDraft(HELLO))
+            .Clear => r.act(.SetDraft(""))
+            .Send => {
+                r.act(.SendDraft)
+                r.open = 0
+                for ask in r.core.take_asks() {
+                    if ask.command is .SendText { request, body, .. } && body == HELLO { r.open = request }
+                }
+                if r.open == 0 { fail verify.Refused {} }
+            }
+            .Accept => r.told(.SendAccepted { conversation: ADA, request: r.open })
+            .Reject => r.told(.SendRejected { conversation: ADA, request: r.open })
+            .AcceptLate => r.told(.SendAccepted { conversation: ADA, request: r.late })
+            .RejectLate => r.told(.SendRejected { conversation: ADA, request: r.late })
+            .Expire => {
+                r.now += SEND_TIMEOUT_MS
+                r.core.tick(r.now)
+                r.late = r.open
+            }
+            .Leave => r.act(.SelectChat { row: OTHER_CHAT })
+            .Return => r.act(.SelectChat { row: ADA })
+        }
+    }
+
+    fn observe(r: SendRig) -> SendState {
+        let sends = r.core.inboxes[0].sends
+        SendState {
+            waiting: sends.any { s => s.expired is .None },
+            late: sends.any { s => s.expired is .Some(_) },
+            text: r.has_text(),
+            here: r.core.pane.chat == .Some(ADA),
+            error: match r.core.error {
+                .None => .None
+                .Some(e) => if e.why.contains("in time") { .Timeout } else { .Rejected }
+            },
+        }
+    }
+}
+
+test "a send never loses the text, on every path" {
+    let sp = verify.spec<SendModel, SendState, SendAct>(SendModel {})
+    let space = sp.explore(.{ name: "send", deadlock: true })
+    let rig = SendRig.new()
+    sp.conform(space, mut rig, .{ name: "send" })
+}
+
+// ---- A pairing ----
+
+@derive(Eq, Ord, Hash, Copy, Show)
+enum Screen { Hidden, Notice, Pair }
+
+@derive(Eq, Ord, Hash, Copy, Show)
+struct PairState {
+    screen: Screen
+    accepted: bool
+    /// The core asked the helper for a code.
+    started: bool
+    code: bool
+    linked: bool
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+enum PairAct { Open, Accept, Close, Begin, Code, OldCode, Stopped, Linked }
+
+const PAIR_ACTS: [PairAct; 8] = [.Open, .Accept, .Close, .Begin, .Code, .OldCode, .Stopped, .Linked]
+
+@derive(Copy)
+struct PairModel {
+    /// Planted: a code shows on the gate.
+    early_code: bool = false
+}
+
+impl verify.Named<PairAct> for PairModel {
+    fn action_name(_m: PairModel, a: PairAct) -> str { "$a" }
+}
+
+impl verify.Model<PairState, PairAct> for PairModel {
+    fn init(_m: PairModel, mut out: Vec<PairState>) {
+        out.push(PairState { screen: .Hidden, accepted: false, started: false, code: false, linked: false })
+    }
+
+    fn actions(m: PairModel, s: PairState, mut out: Vec<PairAct>) {
+        for a in PAIR_ACTS {
+            if m.step(s, a) is .Some(_) { out.push(a) }
+        }
+    }
+
+    fn step(m: PairModel, s: PairState, a: PairAct) -> Option<PairState> {
+        if s.linked { return .None }
+        let n = s
+        match a {
+            .Open => n = PairState { screen: .Notice, accepted: false, started: false, code: false, linked: false }
+            .Accept => if s.screen is .Notice {
+                n.screen = .Pair
+                n.accepted = true
+            }
+            .Close => n = PairState { screen: .Hidden, accepted: false, started: false, code: false, linked: false }
+            .Begin => if s.screen is .Pair && !s.started { n.started = true }
+            .Code => if s.started || m.early_code { n.code = true }
+            // The code of a pairing that ended changes nothing.
+            .OldCode => ()
+            .Stopped => {
+                n.started = false
+                n.code = false
+            }
+            .Linked => {
+                if !s.started { return .None }
+                n = PairState { screen: .Hidden, accepted: true, started: false, code: false, linked: true }
+            }
+        }
+        .Some(n)
+    }
+
+    /// No code before the user accepted the risk text.
+    fn check(_m: PairModel, s: PairState, mut broken: Vec<verify.FailureId>) {
+        if s.code && (!s.accepted || !(s.screen is .Pair)) {
+            broken.push(verify.FailureId.invariant("gate", verify.FailureKind.Custom("code before the gate")))
+        }
+    }
+}
+
+struct PairRig {
+    core: Core
+}
+
+fn PairRig.told(mut r: PairRig, move event: tw.Event) {
+    r.core.apply(tw.Tell { account: tw.first(.WhatsApp), event: move event }, T0)
+    r.core.tick(T0)
+}
+
+impl verify.Sut<PairState, PairAct> for PairRig {
+    fn reset(mut r: PairRig) { r.core = Core.new(test_kinds()) }
+
+    fn apply(mut r: PairRig, a: PairAct) fails { verify.Refused } {
+        let current = r.core.linkers[0].generation
+        match a {
+            .Open => r.core.dispatch(.OpenGate(.WhatsApp), T0)
+            .Accept => r.core.dispatch(.AcceptGate(.WhatsApp), T0)
+            .Close => r.core.dispatch(.CloseGate(.WhatsApp), T0)
+            .Begin => r.core.dispatch(.BeginLink { kind: .WhatsApp, phone: "" }, T0)
+            .Code => r.told(.Qr { code: "code", generation: current })
+            .OldCode => r.told(.Qr { code: "old", generation: r.core.linkers[0].last + 1 })
+            .Stopped => r.told(.Helper { state: .Stopped(.Crashed) })
+            .Linked => r.told(.Link { state: .Linked })
+        }
+        let begins: u64 = 0
+        for ask in r.core.take_asks() {
+            if ask.command is .BeginLink { .. } { begins += 1 }
+        }
+        if begins > 0 && !r.core.linkers[0].accepted { fail verify.Refused {} }
+    }
+
+    fn observe(r: PairRig) -> PairState {
+        let l = r.core.linkers[0]
+        PairState {
+            screen: match l.gate { .Hidden => .Hidden, .Notice => .Notice, .Pair => .Pair },
+            accepted: l.accepted, started: l.started, code: !l.qr.is_empty(),
+            linked: r.core.is_linked(tw.first(.WhatsApp)),
+        }
+    }
+}
+
+test "no code shows before the gate, on every path" {
+    let sp = verify.spec<PairModel, PairState, PairAct>(PairModel {})
+    let space = sp.explore(.{ name: "pairing", deadlock: false })
+    let rig = PairRig { core: Core.new(test_kinds()) }
+    sp.conform(space, mut rig, .{ name: "pairing" })
+    let mutant = verify.spec<PairModel, PairState, PairAct>(PairModel { early_code: true }).try_explore(.{ name: "pairing", deadlock: false }).verdict
+    verify.breaks("early_code", mutant, op: .Some("gate"), kind: .None).assert_caught()
+}

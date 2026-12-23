@@ -1,0 +1,427 @@
+/// Turns the content of a TDLib message into its text, links, and media, with the labels of the
+/// Rust program.
+namespace telegram
+
+/// The longest side of a sticker in its row, in pixels.
+const STICKER_SIDE: u32 = 192
+/// The largest file that plays as a video or a GIF.
+const VIDEO_MAX_BYTES: i64 = 104857600
+const TITLE_CHARS: u64 = 300
+const DESCRIPTION_CHARS: u64 = 600
+
+/// The content of a message, and the line for the chat list.
+priv struct Mapped {
+    content: tw.Content
+    preview: str
+    /// Plain text with no entities: TDLib can find more links in it.
+    scan: bool = false
+}
+
+priv fn label(text: str) -> Mapped {
+    Mapped { content: tw.Content { body: text.clone() }, preview: text.clone() }
+}
+
+/// The content in field `key` of a message or an update.
+priv fn map_content(holder: std.json.DocNode, key: str) -> Mapped {
+    let .Some(c) = field(holder, key) else { return label("Message") }
+    match kind_of(c) {
+        "messageText" => map_text(c)
+        "messagePhoto" => map_photo(c)
+        "messageSticker" => map_sticker(c)
+        "messageAnimatedEmoji" => {
+            // Telegram draws one emoji as an animation. The app draws the emoji.
+            let emoji = text_of(c, "emoji").trim()
+            if emoji.is_empty() { label("Message") } else { label(emoji) }
+        }
+        "messageDice" => map_dice(c)
+        "messageVideo" => map_clip(c, "video", "video", "Video", .File)
+        "messageAnimation" => map_clip(c, "animation", "animation", "Animation", .Gif)
+        "messageVideoNote" => map_clip(c, "video_note", "video", "Video message", .Note)
+        "messageAudio" => map_audio(c)
+        "messageVoiceNote" => map_voice(c)
+        "messageDocument" => map_document(c)
+        "messageCall" => label(call_label(c))
+        "messageLocation" => label("Location")
+        "messageContact" => {
+            let name = one_line("${inner_text(c, "contact", "first_name")} ${inner_text(c, "contact", "last_name")}")
+            if name.is_empty() { label("Contact") } else { label("Contact: $name") }
+        }
+        "messagePoll" => {
+            let .Some(poll) = field(c, "poll") else { return label("Poll") }
+            let question = inner_text(poll, "question", "text").trim()
+            if question.is_empty() { label("Poll") } else { label("Poll: $question") }
+        }
+        _ => label("Message")
+    }
+}
+
+/// The formatted text in field `key`: a text message, or the caption of media.
+/// With no text, the row has `name` as its label.
+priv fn map_caption(holder: std.json.DocNode, key: str, name: str) -> Mapped {
+    let .Some(formatted) = field(holder, key) else { return label(name) }
+    let body = text_of(formatted, "text")
+    if body.is_empty() { return label(name) }
+    let entities: u64 = 0
+    each(formatted, "entities") { _ => entities += 1 }
+    let links = entity_links(body, formatted)
+    if entities == 0 { links = tw.with_web_links(body, []) }
+    Mapped {
+        preview: body.clone()
+        content: tw.Content { body, links }
+        scan: entities == 0
+    }
+}
+
+priv fn map_text(c: std.json.DocNode) -> Mapped {
+    let mapped = map_caption(c, "text", "")
+    if field(c, "link_preview") is .Some(card) { mapped.content.preview = map_card(card) }
+    mapped
+}
+
+priv fn map_photo(c: std.json.DocNode) -> Mapped {
+    let mapped = map_caption(c, "caption", "")
+    if mapped.preview.is_empty() { mapped.preview = "Photo" }
+    if field(c, "photo") is .Some(photo) {
+        mapped.content.photo = .Some(photo_of(photo, flag_of(c, "has_spoiler"), flag_of(c, "is_secret")))
+    }
+    mapped
+}
+
+/// The path of a file on this computer, or "".
+priv fn local_path(file: std.json.DocNode) -> str {
+    let .Some(local) = field(file, "local") else { return "" }
+    let path = text_of(local, "path")
+    if flag_of(local, "is_downloading_completed") && path.starts_with("/") { path } else { "" }
+}
+
+/// One size of a picture. None when there is no file to show.
+priv fn photo_size(holder: std.json.DocNode, key: str, width: u32, height: u32, secret: bool) -> Option<tw.PhotoSize> {
+    let .Some(file) = field(holder, key) else { return .None }
+    let id = number_of(file, "id")
+    let path = if secret { "" } else { local_path(file) }
+    if id <= 0 && path.is_empty() { return .None }
+    .Some(tw.PhotoSize { width, height, file: if id > 0 { .Some(id) } else { .None }, path })
+}
+
+/// The thumbnail, when it is an image that the app draws.
+priv fn thumbnail_of(holder: std.json.DocNode) -> Option<tw.PhotoSize> {
+    let .Some(thumb) = field(holder, "thumbnail") else { return .None }
+    let drawn = match kind_at(thumb, "format") {
+        "thumbnailFormatJpeg" | "thumbnailFormatPng" | "thumbnailFormatWebp" => true
+        _ => false
+    }
+    if !drawn { return .None }
+    photo_size(thumb, "file", size_of(thumb, "width"), size_of(thumb, "height"), false)
+}
+
+/// The bytes of the very small JPEG of a picture. TDLib writes them as base64.
+priv fn mini_of(holder: std.json.DocNode) -> Vec<u8> {
+    let data = inner_text(holder, "minithumbnail", "data").trim()
+    if data.is_empty() { return [] }
+    std.enc.base64_decode_vec(data, .Standard) ?? []
+}
+
+/// The size with the most pixels.
+priv fn largest(sizes: Vec<tw.PhotoSize>) -> (u32, u32) {
+    let best: (u32, u32) = (0, 0)
+    let area: u64 = 0
+    for size in sizes {
+        let pixels = size.width.to_u64().wrapping_mul(size.height.to_u64())
+        if pixels > area {
+            area = pixels
+            best = (size.width, size.height)
+        }
+    }
+    best
+}
+
+priv fn photo_of(photo: std.json.DocNode, spoiler: bool, secret: bool) -> tw.Photo {
+    let sizes: Vec<tw.PhotoSize> = []
+    each(photo, "sizes") { size =>
+        if photo_size(size, "photo", size_of(size, "width"), size_of(size, "height"), secret) is .Some(row) {
+            sizes.push(row.clone())
+        }
+    }
+    let (width, height) = largest(sizes)
+    tw.Photo { width, height, mini: mini_of(photo), sizes, spoiler, secret }
+}
+
+/// A sticker. A WebP sticker shows its file, a WebM sticker plays in its row, and an animated
+/// sticker (TGS) shows its thumbnail. The emoji is the text of the row.
+priv fn map_sticker(c: std.json.DocNode) -> Mapped {
+    let .Some(sticker) = field(c, "sticker") else { return label("Sticker") }
+    let emoji = text_of(sticker, "emoji").trim()
+    let mapped = if emoji.is_empty() { label("Sticker") } else { label("$emoji Sticker") }
+    let width = size_of(sticker, "width")
+    let height = size_of(sticker, "height")
+    let format = kind_at(sticker, "format")
+    let sizes: Vec<tw.PhotoSize> = []
+    if thumbnail_of(sticker) is .Some(thumb) { sizes.push(thumb.clone()) }
+    if format == "stickerFormatWebp" {
+        if photo_size(sticker, "sticker", width, height, false) is .Some(whole) { sizes.push(whole.clone()) }
+    }
+    let shape = if width > 0 && height > 0 { (width, height) } else { largest(sizes) }
+    let (box_width, box_height) = sticker_box(shape.0, shape.1)
+    if format == "stickerFormatWebm" {
+        // The clip has the size of the picture, so the row does not move when it plays.
+        mapped.content.video = video_of(sticker, "sticker", 0, box_width, box_height, .Note)
+    }
+    if !sizes.is_empty() {
+        mapped.content.photo = .Some(tw.Photo { width: box_width, height: box_height, sizes })
+        mapped.content.body = emoji
+    }
+    mapped
+}
+
+/// The shape of a sticker with a longest side of 192 pixels at most.
+priv fn sticker_box(width: u32, height: u32) -> (u32, u32) {
+    let long = if width > height { width } else { height }
+    if long <= STICKER_SIDE { return (width, height) }
+    (sticker_side(width, long), sticker_side(height, long))
+}
+
+priv fn sticker_side(side: u32, long: u32) -> u32 {
+    let scaled = side.to_u64() * STICKER_SIDE.to_u64() / long.to_u64()
+    if scaled == 0 { 1 } else { scaled.to_u32() }
+}
+
+priv fn call_label(c: std.json.DocNode) -> str {
+    let name = if flag_of(c, "is_video") { "Video call" } else { "Call" }
+    let secs = size_of(c, "duration")
+    match kind_at(c, "discard_reason") {
+        "callDiscardReasonMissed" => "$name, not answered"
+        "callDiscardReasonDeclined" => "$name, declined"
+        _ => {
+            if secs == 0 { return name }
+            let rest = secs % 60
+            let zero = if rest < 10 { "0" } else { "" }
+            "$name, ${secs / 60}:$zero$rest"
+        }
+    }
+}
+
+/// The value of a dice is 0 until the throw ends.
+priv fn map_dice(c: std.json.DocNode) -> Mapped {
+    let emoji = text_of(c, "emoji").trim()
+    let value = number_of(c, "value")
+    if emoji.is_empty() { return label("Message") }
+    if value > 0 { label("$emoji $value") } else { label(emoji) }
+}
+
+/// The file in field `key` as a clip. None when there is no file.
+priv fn video_of(holder: std.json.DocNode, key: str, secs: u32, width: u32, height: u32, clip: tw.Clip) -> Option<tw.Video> {
+    let .Some(file) = field(holder, key) else { return .None }
+    let id = number_of(file, "id")
+    if id <= 0 { return .None }
+    .Some(tw.Video { secs, width, height, file: id, path: local_path(file), clip })
+}
+
+/// A video, an animation, or a video note. Its thumbnail is the photo of the row. A secret clip
+/// has its label only.
+priv fn map_clip(c: std.json.DocNode, outer: str, inner: str, name: str, clip: tw.Clip) -> Mapped {
+    let mapped = map_caption(c, "caption", name)
+    if flag_of(c, "is_secret") { return mapped }
+    let .Some(video) = field(c, outer) else { return mapped }
+    let note = clip is .Note
+    let width = size_of(video, if note { "length" } else { "width" })
+    let height = size_of(video, if note { "length" } else { "height" })
+    let sizes: Vec<tw.PhotoSize> = []
+    if thumbnail_of(video) is .Some(thumb) { sizes.push(thumb.clone()) }
+    let mini = mini_of(video)
+    if !sizes.is_empty() || !mini.is_empty() {
+        mapped.content.photo = .Some(tw.Photo { width, height, mini, sizes, spoiler: flag_of(c, "has_spoiler") })
+    }
+    mapped.content.video = video_of(video, inner, size_of(video, "duration"), width, height, clip)
+    mapped
+}
+
+priv fn audio_file(holder: std.json.DocNode, key: str) -> Option<tw.Audio> {
+    let .Some(file) = field(holder, key) else { return .None }
+    let id = number_of(file, "id")
+    if id <= 0 { return .None }
+    .Some(tw.Audio { secs: size_of(holder, "duration"), file: id, path: local_path(file) })
+}
+
+priv fn map_audio(c: std.json.DocNode) -> Mapped {
+    let mapped = map_caption(c, "caption", "Audio")
+    if field(c, "audio") is .Some(audio) { mapped.content.audio = audio_file(audio, "audio") }
+    mapped
+}
+
+priv fn map_voice(c: std.json.DocNode) -> Mapped {
+    let mapped = label("Voice message")
+    if field(c, "voice_note") is .Some(note) { mapped.content.audio = audio_file(note, "voice") }
+    mapped
+}
+
+/// A document. A GIF file also plays over its line, so its preview is the photo of the row.
+priv fn map_document(c: std.json.DocNode) -> Mapped {
+    let mapped = map_caption(c, "caption", "")
+    let .Some(doc) = field(c, "document") else { return label("File") }
+    let mime = text_of(doc, "mime_type")
+    let name = base_name(text_of(doc, "file_name"))
+    if mapped.preview.is_empty() { mapped.preview = name.clone() }
+    let preview = document_preview(doc)
+    let row = tw.File { name, mime, size: 0, file: 0 }
+    if field(doc, "document") is .Some(file) {
+        let bytes = number_of(file, "size")
+        if number_of(file, "expected_size") > bytes { bytes = number_of(file, "expected_size") }
+        row.size = if bytes > 0 { bytes.to_u64() } else { 0 }
+        row.file = number_of(file, "id")
+        row.path = local_path(file)
+        if tw.is_gif_mime(row.mime) && bytes <= VIDEO_MAX_BYTES {
+            mapped.content.video = video_of(doc, "document", 0, 0, 0, .Gif)
+        }
+    }
+    if mapped.content.video is .Some(_) {
+        mapped.content.photo = move preview
+    } else {
+        row.preview = move preview
+    }
+    mapped.content.file = .Some(move row)
+    mapped
+}
+
+/// The name of a document for its row. Another person chose the name, so no folder shows.
+priv fn base_name(name: str) -> str {
+    let last = ""
+    for part in name.split("/") {
+        for piece in part.split("\\") { last = piece.clone() }
+    }
+    let line = one_line(last)
+    if line.is_empty() { "File" } else { line }
+}
+
+priv fn document_preview(doc: std.json.DocNode) -> Option<tw.Photo> {
+    let mini = mini_of(doc)
+    let sizes: Vec<tw.PhotoSize> = []
+    if thumbnail_of(doc) is .Some(thumb) { sizes.push(thumb.clone()) }
+    if mini.is_empty() && sizes.is_empty() { return .None }
+    let (width, height) = largest(sizes)
+    if width == 0 || height == 0 {
+        if field(doc, "minithumbnail") is .Some(small) {
+            width = size_of(small, "width")
+            height = size_of(small, "height")
+        }
+    }
+    .Some(tw.Photo { width, height, mini, sizes })
+}
+
+/// The card of a web link that Telegram made. None with nothing to show, or with an address that
+/// a click must not open.
+priv fn map_card(card: std.json.DocNode) -> Option<tw.Preview> {
+    let kind = kind_at(card, "type")
+    let (key, video) = match kind {
+        "linkPreviewTypeArticle" | "linkPreviewTypePhoto" | "linkPreviewTypeApp" | "linkPreviewTypeWebApp" => ("photo", false)
+        "linkPreviewTypeVideo" => ("cover", true)
+        "linkPreviewTypeEmbeddedVideoPlayer" | "linkPreviewTypeEmbeddedAnimationPlayer" => ("thumbnail", true)
+        "linkPreviewTypeExternalVideo" | "linkPreviewTypeAnimation" => ("", true)
+        _ => ("", false)
+    }
+    let .Some(url) = web_address(text_of(card, "url")) else { return .None }
+    let row = tw.Preview {
+        url
+        site: clip(one_line(text_of(card, "site_name")), TITLE_CHARS)
+        title: clip(one_line(text_of(card, "title")), TITLE_CHARS)
+        description: clip(inner_text(card, "description", "text").trim(), DESCRIPTION_CHARS)
+        video
+    }
+    if !key.is_empty() {
+        if field(card, "type") is .Some(kind) {
+            if field(kind, key) is .Some(picture) {
+                let photo = photo_of(picture, false, false)
+                if !photo.sizes.is_empty() || !photo.mini.is_empty() { row.photo = .Some(photo) }
+            }
+        }
+    }
+    if row.title.is_empty() && row.description.is_empty() && row.photo is .None { .None } else { .Some(row) }
+}
+
+/// The emoji under a message. `name` gives the name of a person, or none for this account.
+/// A custom emoji and a paid reaction do not show.
+priv fn reactions_of(holder: std.json.DocNode, name: std.json.DocNode -> Option<str>) -> Vec<tw.Reaction> {
+    let rows: Vec<tw.Reaction> = []
+    let .Some(info) = field(holder, "interaction_info") else { return rows }
+    let .Some(reactions) = field(info, "reactions") else { return rows }
+    each(reactions, "reactions") { reaction =>
+        let count = size_of(reaction, "total_count")
+        if kind_at(reaction, "type") == "reactionTypeEmoji" && count > 0 {
+            let names: Vec<str> = []
+            let own = sender_key(reaction, "used_sender_id")
+            each(reaction, "recent_sender_ids") { sender =>
+                if sender_of(sender) != own {
+                    if name(sender) is .Some(person) { names.push(person.clone()) }
+                }
+            }
+            rows.push(tw.Reaction { emoji: inner_text(reaction, "type", "emoji"), count, mine: flag_of(reaction, "is_chosen"), names })
+        }
+    }
+    rows
+}
+
+/// The key of a message sender: "user:5" or "chat:-5", or "" for none.
+priv fn sender_of(sender: std.json.DocNode) -> str {
+    match kind_of(sender) {
+        "messageSenderUser" => "user:${number_of(sender, "user_id")}"
+        "messageSenderChat" => "chat:${number_of(sender, "chat_id")}"
+        _ => ""
+    }
+}
+
+priv fn sender_key(holder: std.json.DocNode, key: str) -> str {
+    let .Some(sender) = field(holder, key) else { return "" }
+    sender_of(sender)
+}
+
+/// The message of the same chat that this message answers.
+priv fn reply_of(message: std.json.DocNode) -> Option<str> {
+    let .Some(reply) = field(message, "reply_to") else { return .None }
+    let chat = number_of(message, "chat_id")
+    if kind_of(reply) != "messageReplyToMessage" || number_of(reply, "chat_id") != chat { return .None }
+    .Some(message_id(chat, number_of(reply, "message_id")))
+}
+
+/// The rows of buttons of a markup, or none when it has no button.
+priv fn keyboard_of(markup: std.json.DocNode, inline: bool) -> Option<tw.Keyboard> {
+    let rows: Vec<Vec<tw.BotButton>> = []
+    let count: u64 = 0
+    each(markup, "rows") { line =>
+        let row: Vec<tw.BotButton> = []
+        each_in(line) { button =>
+            row.push(tw.BotButton { text: text_of(button, "text"), press: press_of(button, inline) })
+            count += 1
+        }
+        rows.push(row)
+    }
+    if count == 0 { .None } else { .Some(tw.Keyboard { rows }) }
+}
+
+/// What a button does. A kind that needs a Telegram client is off.
+priv fn press_of(button: std.json.DocNode, inline: bool) -> tw.Press {
+    let kind = kind_at(button, "type")
+    if !inline { return if kind == "keyboardButtonTypeText" { .SendText } else { .Unsupported } }
+    match kind {
+        "inlineKeyboardButtonTypeCallback" => .Callback(inner_text(button, "type", "data"))
+        "inlineKeyboardButtonTypeUrl" => {
+            let .Some(url) = web_address(inner_text(button, "type", "url")) else { return .Unsupported }
+            .Url(url)
+        }
+        "inlineKeyboardButtonTypeCopyText" => .Copy(inner_text(button, "type", "text"))
+        _ => .Unsupported
+    }
+}
+
+/// The buttons under a message.
+priv fn inline_keyboard(message: std.json.DocNode) -> Option<tw.Keyboard> {
+    let .Some(markup) = field(message, "reply_markup") else { return .None }
+    if kind_of(markup) == "replyMarkupInlineKeyboard" { keyboard_of(markup, true) } else { .None }
+}
+
+/// The buttons that a message puts over the compose field.
+priv fn reply_keyboard(message: std.json.DocNode) -> Option<tw.ReplyKeyboard> {
+    let .Some(markup) = field(message, "reply_markup") else { return .None }
+    if kind_of(markup) != "replyMarkupShowKeyboard" { return .None }
+    let .Some(keyboard) = keyboard_of(markup, false) else { return .None }
+    let id = message_id(number_of(message, "chat_id"), number_of(message, "id"))
+    .Some(tw.ReplyKeyboard { message: id, keyboard, one_time: flag_of(markup, "one_time") })
+}

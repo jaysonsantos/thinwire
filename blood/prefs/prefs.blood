@@ -1,0 +1,415 @@
+/// The settings file (`settings.toml`): the keys and the words of the Rust program.
+/// A file of the Rust program is not always valid TOML (`theme = dark`), so this package reads lines.
+/// The caller reads and writes the file.
+namespace prefs
+
+/// The most recent emoji that the settings keep.
+pub const RECENT_EMOJI_MAX: u64 = 16
+/// The longest emoji that the settings keep, in bytes.
+const EMOJI_MAX_BYTES: u64 = 64
+
+const FIRST_LINE: str = "# thinwire settings. Missing file means System theme, notifications on."
+
+const KEYS: [str; 20] = [
+    "theme", "notifications", "notification_preview", "rail_collapsed", "inbox_all", "send_typing",
+    "link_previews", "unread_badge", "local_control", "local_control_ui", "local_control_send",
+    "person_colors", "media_download", "signal_notice_version", "whatsapp_gate_version", "accounts",
+    "account_order", "recent_emoji", "whatsapp_helper", "signal_helper",
+]
+
+/// The colors of the window.
+@derive(Copy, Eq, Show)
+pub enum Theme {
+    /// Follows the desktop.
+    System
+    Light
+    Dark
+}
+
+/// The word in the settings file.
+pub fn Theme.word(t: Theme) -> str {
+    match t {
+        .System => "system"
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+/// Reads a word of the settings file. Quotes, spaces, and case do not matter.
+pub fn Theme.parse(raw: str) -> Option<Theme> {
+    match plain_word(raw) {
+        "system" => .Some(.System)
+        "light" => .Some(.Light)
+        "dark" => .Some(.Dark)
+        _ => .None
+    }
+}
+
+/// When photos and videos download with no click.
+@derive(Copy, Eq, Show)
+pub enum MediaDownload {
+    Never
+    Unmetered
+    Always
+}
+
+/// The word in the settings file.
+pub fn MediaDownload.word(m: MediaDownload) -> str {
+    match m {
+        .Never => "never"
+        .Unmetered => "unmetered"
+        .Always => "always"
+    }
+}
+
+/// The text of the choice in the window.
+pub fn MediaDownload.label(m: MediaDownload) -> str {
+    match m {
+        .Never => "Never"
+        .Unmetered => "On unmetered networks"
+        .Always => "Always"
+    }
+}
+
+/// Reads a word of the settings file. Quotes, spaces, and case do not matter.
+pub fn MediaDownload.parse(raw: str) -> Option<MediaDownload> {
+    match plain_word(raw) {
+        "never" => .Some(.Never)
+        "unmetered" => .Some(.Unmetered)
+        "always" => .Some(.Always)
+        _ => .None
+    }
+}
+
+fn plain_word(raw: str) -> str { raw.trim().trim_matches("\"").ascii_lower_str() }
+
+/// Every setting. A field with no comment has the name of its key in the file.
+@derive(Eq)
+pub struct Prefs {
+    pub theme: Theme = .System
+    pub notifications: bool = true
+    /// The sender and the text show in a notification.
+    pub notification_preview: bool = true
+    /// The account sidebar shows only the icons.
+    pub rail_collapsed: bool = false
+    /// The chat list shows the chats of every account.
+    pub inbox_all: bool = false
+    pub send_typing: bool = true
+    pub link_previews: bool = true
+    pub unread_badge: bool = true
+    pub local_control: bool = false
+    /// Acts only with `local_control` on.
+    pub local_control_ui: bool = false
+    /// Acts only with `local_control` on.
+    pub local_control_send: bool = false
+    pub person_colors: bool = false
+    pub media_download: MediaDownload = .Unmetered
+    /// The Signal notice that the user accepted. 0 is none.
+    pub signal_notice_version: u64 = 0
+    /// The WhatsApp gate that the user accepted. 0 is none.
+    pub whatsapp_gate_version: u64 = 0
+    /// The accounts after the first one of each protocol, in the order of their arrival.
+    pub accounts: Vec<tw.Account> = []
+    /// The order of the sidebar. Empty is the order of the build.
+    pub account_order: Vec<tw.Account> = []
+    /// The newest first.
+    pub recent_emoji: Vec<str> = []
+    /// The path of a helper program. Empty is none. Only the file sets it.
+    pub whatsapp_helper: str = ""
+    pub signal_helper: str = ""
+}
+
+/// The settings with no file.
+pub fn Prefs.new() -> Prefs { Prefs {} }
+
+/// Remembers one more account. The first account of a protocol and a known account change nothing.
+pub fn Prefs.add_account(mut p: Prefs, account: tw.Account) {
+    if account.slot > 0 && !p.accounts.contains(account) { p.accounts.push(account) }
+}
+
+/// Forgets an account.
+pub fn Prefs.remove_account(mut p: Prefs, account: tw.Account) { p.accounts.retain { a => a != account } }
+
+/// Puts `emoji` first in the recent emoji. A text that is no emoji changes nothing.
+pub fn Prefs.use_emoji(mut p: Prefs, emoji: str) {
+    if !storable_emoji(emoji) { return }
+    let recent: Vec<str> = [emoji.clone()]
+    for known in p.recent_emoji {
+        if known != emoji && recent.len() < RECENT_EMOJI_MAX { recent.push(known.clone()) }
+    }
+    p.recent_emoji = recent
+}
+
+/// Short, with no space, letter, or digit, and with no character that has a meaning in the file.
+fn storable_emoji(emoji: str) -> bool {
+    if emoji.is_empty() || emoji.len() > EMOJI_MAX_BYTES { return false }
+    for c in emoji.chars() {
+        if c < 32 || (c >= 127 && c < 160) || std.text.is_whitespace(c) || std.text.is_alphanumeric(c) { return false }
+        if c == '"' || c == '\\' || c == ',' || c == '\'' || c == '#' || c == '=' { return false }
+    }
+    true
+}
+
+/// Where a `key = value` line has its parts. `end` is after the value, before a comment.
+struct Entry {
+    key: str
+    start: u64
+    end: u64
+}
+
+fn entry(line: str) -> Option<Entry> {
+    let equals = line.find("=") catch { std.NotFound {} => return .None }
+    let key = line[0..equals].trim()
+    if key.is_empty() || key.starts_with("#") { return .None }
+    let start = line.skip_bytes(equals + 1) { b => std.text.is_ascii_space(b) }
+    let end = value_end(line, start)
+    .Some(Entry { key, start, end })
+}
+
+fn value_end(line: str, start: u64) -> u64 {
+    let bare = line.trim_end().len()
+    if start >= bare { return start }
+    let quote = line.byte(start)
+    if quote != '"' && quote != '\'' {
+        let hash = line.find_from("#", start) ?? bare
+        // A comment in the place of the value: the value is empty.
+        return std.num.max(start, line.rskip_bytes(hash) { b => std.text.is_ascii_space(b) })
+    }
+    let at = start + 1
+    while at < bare {
+        let b = line.byte(at)
+        if b == quote { return at + 1 }
+        at += if b == '\\' && quote == '"' { 2 } else { 1 }
+    }
+    bare
+}
+
+/// A `[table]` line. A setting is never below one.
+fn is_table(line: str) -> bool {
+    let end = line.find("#") ?? line.len()
+    let head = line[0..end].trim()
+    head.starts_with("[") && head.ends_with("]") && !head.contains(",") && !head.contains("=")
+}
+
+/// Reads the settings. A bad value, an unknown key, and a broken line change nothing else.
+/// The first good value of a key counts.
+pub fn read(text: str) -> Prefs {
+    let p = Prefs.new()
+    let done: Vec<str> = []
+    for line in text.lines() {
+        if is_table(line) { break }
+        let .Some(e) = entry(line) else { continue }
+        if !done.contains(e.key) && set(mut p, e.key, line[e.start..e.end]) { done.push(e.key.clone()) }
+    }
+    p
+}
+
+fn set(mut p: Prefs, key: str, raw: str) -> bool {
+    match key {
+        "theme" => {
+            let .Some(theme) = Theme.parse(raw) else { return false }
+            p.theme = theme
+            true
+        }
+        "media_download" => {
+            let .Some(when) = MediaDownload.parse(raw) else { return false }
+            p.media_download = when
+            true
+        }
+        "notifications" => set_bool(mut p.notifications, raw)
+        "notification_preview" => set_bool(mut p.notification_preview, raw)
+        "rail_collapsed" => set_bool(mut p.rail_collapsed, raw)
+        "inbox_all" => set_bool(mut p.inbox_all, raw)
+        "send_typing" => set_bool(mut p.send_typing, raw)
+        "link_previews" => set_bool(mut p.link_previews, raw)
+        "unread_badge" => set_bool(mut p.unread_badge, raw)
+        "local_control" => set_bool(mut p.local_control, raw)
+        "local_control_ui" => set_bool(mut p.local_control_ui, raw)
+        "local_control_send" => set_bool(mut p.local_control_send, raw)
+        "person_colors" => set_bool(mut p.person_colors, raw)
+        "signal_notice_version" => set_number(mut p.signal_notice_version, raw)
+        "whatsapp_gate_version" => set_number(mut p.whatsapp_gate_version, raw)
+        "accounts" => {
+            p.accounts = accounts_of(raw, false)
+            true
+        }
+        "account_order" => {
+            p.account_order = accounts_of(raw, true)
+            true
+        }
+        "recent_emoji" => {
+            p.recent_emoji = emoji_of(raw)
+            true
+        }
+        "whatsapp_helper" => set_path(mut p.whatsapp_helper, raw)
+        "signal_helper" => set_path(mut p.signal_helper, raw)
+        _ => false
+    }
+}
+
+fn set_bool(mut slot: bool, raw: str) -> bool {
+    if raw != "true" && raw != "false" { return false }
+    slot = raw == "true"
+    true
+}
+
+fn set_number(mut slot: u64, raw: str) -> bool {
+    let n = std.text.parse_u64(raw) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    slot = n
+    true
+}
+
+fn set_path(mut slot: str, raw: str) -> bool {
+    let n = raw.len()
+    if n <= 2 { return false }
+    let quote = raw.byte(0)
+    if raw.byte(n - 1) != quote { return false }
+    if quote == '\'' {
+        slot = raw[1..n - 1].clone()
+    } else if quote == '"' {
+        slot = unescape(raw[1..n - 1])
+    } else { return false }
+    true
+}
+
+/// The accounts of `telegram#1,whatsapp#2`. A bad name and a repeat are left out.
+fn accounts_of(raw: str, with_first: bool) -> Vec<tw.Account> {
+    let found: Vec<tw.Account> = []
+    for name in raw.trim_matches("\"").split(",") {
+        if tw.Account.parse(name.trim()) is .Some(account) {
+            if (with_first || account.slot > 0) && !found.contains(account) { found.push(account) }
+        }
+    }
+    found
+}
+
+fn emoji_of(raw: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for part in raw.trim_matches("\"").split(",") {
+        let emoji = part.trim()
+        if found.len() < RECENT_EMOJI_MAX && storable_emoji(emoji) && !found.contains(emoji) { found.push(emoji) }
+    }
+    found
+}
+
+fn quoted(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        if c == '"' || c == '\\' {
+            out.push("\\")
+            out.push_char(c)
+        } else if c < 32 || c == 127 {
+            out.push("\\u")
+            out.push_hex_u64(c.to_u64(), 4)
+        } else { out.push_char(c) }
+    }
+    out.push("\"")
+    out
+}
+
+/// Undoes `quoted`. A character after a backslash that starts no escape stands for itself.
+fn unescape(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let got = text.decode_char(at)
+        at += got.len
+        if got.c != '\\' || at >= text.len() {
+            out.push_char(got.c)
+            continue
+        }
+        let next = text.decode_char(at)
+        at += next.len
+        if next.c == 'u' && at + 4 <= text.len() && std.json.decode_hex4(std.bytes.of_str(text), at) is .Some(code) {
+            out.push_scalar(code)
+            at += 4
+        } else { out.push_char(next.c) }
+    }
+    out
+}
+
+/// The value of `key` as the file has it.
+fn show(p: Prefs, key: str) -> str {
+    match key {
+        "theme" => quoted(p.theme.word())
+        "media_download" => quoted(p.media_download.word())
+        "notifications" => "${p.notifications}"
+        "notification_preview" => "${p.notification_preview}"
+        "rail_collapsed" => "${p.rail_collapsed}"
+        "inbox_all" => "${p.inbox_all}"
+        "send_typing" => "${p.send_typing}"
+        "link_previews" => "${p.link_previews}"
+        "unread_badge" => "${p.unread_badge}"
+        "local_control" => "${p.local_control}"
+        "local_control_ui" => "${p.local_control_ui}"
+        "local_control_send" => "${p.local_control_send}"
+        "person_colors" => "${p.person_colors}"
+        "signal_notice_version" => "${p.signal_notice_version}"
+        "whatsapp_gate_version" => "${p.whatsapp_gate_version}"
+        "accounts" => show_accounts(p.accounts)
+        "account_order" => show_accounts(p.account_order)
+        "recent_emoji" => quoted(std.text.join(p.recent_emoji, ","))
+        "whatsapp_helper" => quoted(p.whatsapp_helper)
+        "signal_helper" => quoted(p.signal_helper)
+        _ => ""
+    }
+}
+
+fn show_accounts(accounts: Vec<tw.Account>) -> str {
+    let keys: Vec<str> = [a.key() for a in accounts]
+    quoted(std.text.join(keys, ","))
+}
+
+fn is_known(key: str) -> bool {
+    for known in KEYS {
+        if known == key { return true }
+    }
+    false
+}
+
+/// The three keys that the file always has.
+fn always(key: str) -> bool { key == "theme" || key == "notifications" || key == "notification_preview" }
+
+/// The new text of the file. It keeps comments, unknown keys, the order, and each line whose value
+/// is still right. A key that is not in the file comes only when it is not the default.
+pub fn write(old: str, p: Prefs) -> str {
+    let base = Prefs.new()
+    let ending = if old.contains("\r\n") { "\r\n" } else { "\n" }
+    let top: Vec<str> = []
+    let rest: Vec<str> = []
+    let seen: Vec<str> = []
+    let below = false
+    for line in old.lines() {
+        below = below || is_table(line)
+        if below {
+            rest.push(line.clone())
+            continue
+        }
+        let .Some(e) = entry(line) else {
+            top.push(line.clone())
+            continue
+        }
+        if !is_known(e.key) {
+            top.push(line.clone())
+            continue
+        }
+        if seen.contains(e.key) { continue }
+        seen.push(e.key.clone())
+        let want = show(p, e.key)
+        // A default value keeps a word that this program does not know: a newer one can know it.
+        if show(read(line), e.key) == want {
+            top.push(line.clone())
+        } else { top.push("${line[0..e.start]}$want${line[e.end..]}") }
+    }
+    if top.is_empty() && rest.is_empty() { top.push(FIRST_LINE.clone()) }
+    for key in KEYS {
+        if !seen.contains(key) {
+            let value = show(p, key)
+            if always(key) || value != show(base, key) { top.push("$key = $value") }
+        }
+    }
+    top.append_move(move rest)
+    let out = std.text.join(top, ending)
+    out.push(ending)
+    out
+}

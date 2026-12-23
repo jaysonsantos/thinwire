@@ -1,0 +1,313 @@
+/// The JSON of the Slack Web API and of Socket Mode as values. A part that is missing or odd has
+/// its empty value, and no answer of the server can stop the program.
+namespace slack
+
+/// The messages of one history page.
+const PAGE: u64 = 50
+const NO_TEXT: str = "(no text)"
+
+/// A file of a message.
+@derive(Eq)
+pub struct Incoming {
+    pub mime: str = ""
+    pub filetype: str = ""
+    pub name: str = ""
+    pub url: str = ""
+}
+
+/// A message of a channel, as Slack has it.
+@derive(Eq)
+pub struct Post {
+    pub channel: str
+    pub ts: str
+    pub user: str = ""
+    /// The name that an app gives to this message.
+    pub username: str = ""
+    /// The text in the format of Slack.
+    pub text: str = ""
+    pub client_id: str = ""
+    pub files: Vec<Incoming> = []
+    pub edited: bool = false
+}
+
+/// A page of a channel, newest first.
+@derive(Eq)
+pub struct History {
+    pub posts: Vec<Post> = []
+    /// The rank of the oldest message of the page, also of a kind that does not show. -1 for no message.
+    pub oldest: i64 = -1
+    /// The page has every message of its time.
+    pub complete: bool = false
+    pub more: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChannelKind {
+    Public
+    Private
+    Direct
+    GroupDirect
+}
+
+/// A channel that the app is in.
+@derive(Eq)
+pub struct Listed {
+    pub channel: str
+    pub name: str = ""
+    pub kind: ChannelKind = .Public
+    pub member: bool = false
+    pub can_post: bool = false
+    /// The other person of a direct message.
+    pub peer: str = ""
+}
+
+@derive(Eq)
+pub struct ListPage {
+    pub channels: Vec<Listed> = []
+    pub cursor: str = ""
+}
+
+/// The workspace that the bot token opens.
+@derive(Eq)
+pub struct Identity {
+    pub team_id: str
+    pub team: str = ""
+    pub bot: str = ""
+}
+
+/// What an install gives.
+@derive(Eq)
+pub struct Grant {
+    pub token: str
+    pub team_id: str = ""
+    pub app_id: str = ""
+}
+
+/// A line of Socket Mode.
+@derive(Eq)
+pub enum Frame {
+    Hello
+    /// Slack closes this socket. `off` says that Socket Mode is off for the app.
+    Goodbye { off: bool }
+    /// `foreign` is an event of another install: it gets no answer, so its owner can have it.
+    Envelope { id: str, foreign: bool, news: Option<News> }
+    Unknown
+}
+
+/// What happened in the workspace.
+@derive(Eq)
+pub enum News {
+    Posted { post: Post }
+    Changed { post: Post }
+    Deleted { channel: str, ts: str }
+    /// The app left the workspace.
+    Removed
+}
+
+fn text(node: std.json.DocNode, key: str) -> str {
+    let Some(n) = node.get(key) else { return "" }
+    n.as_str() ?? ""
+}
+
+fn flag(node: std.json.DocNode, key: str) -> Option<bool> {
+    let Some(n) = node.get(key) else { return .None }
+    n.as_bool()
+}
+
+fn is_set(node: std.json.DocNode, key: str) -> bool { flag(node, key) ?? false }
+
+fn text_in(node: std.json.DocNode, part: str, key: str) -> str {
+    let Some(n) = node.get(part) else { return "" }
+    text(n, key)
+}
+
+/// The fault of an answer, or none when Slack says `"ok": true`.
+pub fn fault_of(status: u32, body: Vec<u8>) -> Option<Fault> {
+    if status == 429 { return .Some(.Limited) }
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .Some(.Network) }
+    let root = doc.root()
+    let Some(ok) = flag(root, "ok") else { return .Some(.Network) }
+    if !ok {
+        let code = text(root, "error")
+        return .Some(if code == "ratelimited" { .Limited } else { Fault.of(code) })
+    }
+    if status >= 200 && status < 300 { .None } else { .Some(.Network) }
+}
+
+/// The answer of `auth.test`. Only the token of a bot has a bot id.
+pub fn parse_identity(body: Vec<u8>) -> Option<Identity> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if text(root, "bot_id").is_empty() { return .None }
+    .Some(Identity { team_id: text(root, "team_id"), team: text(root, "team"), bot: text(root, "user_id") })
+}
+
+/// The answer of `oauth.v2.access`, or none when the token is not one of a bot.
+pub fn parse_grant(body: Vec<u8>) -> Option<Grant> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let token = text(root, "access_token")
+    if text(root, "token_type") != "bot" || token.trim().is_empty() { return .None }
+    .Some(Grant { token, team_id: text_in(root, "team", "id"), app_id: text(root, "app_id") })
+}
+
+/// The address of a new web socket.
+pub fn parse_socket_url(body: Vec<u8>) -> Option<str> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let url = text(doc.root(), "url")
+    if url.starts_with("wss://") { .Some(url) } else { .None }
+}
+
+/// The channels of `conversations.list`.
+pub fn parse_list(body: Vec<u8>) -> ListPage {
+    let page = ListPage {}
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return page }
+    let root = doc.root()
+    page.cursor = text_in(root, "response_metadata", "next_cursor")
+    let Some(list) = root.get("channels") else { return page }
+    let it = list.elems()
+    while it.next(list) is .Some(n) { if listed_of(n) is .Some(row) { page.channels.push(row) } }
+    page
+}
+
+/// The channel of `conversations.info`.
+pub fn parse_info(body: Vec<u8>) -> Option<Listed> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let Some(channel) = doc.root().get("channel") else { return .None }
+    listed_of(channel)
+}
+
+fn listed_of(n: std.json.DocNode) -> Option<Listed> {
+    let channel = text(n, "id")
+    if channel_of(conversation_id(channel)) is .None { return .None }
+    let kind: ChannelKind = if is_set(n, "is_im") { .Direct }
+        else if is_set(n, "is_mpim") { .GroupDirect }
+        else if is_set(n, "is_private") || is_set(n, "is_group") { .Private }
+        else { .Public }
+    // A direct message has no `is_member`: the bot is always in it.
+    let member = flag(n, "is_member") ?? (kind is .Direct | .GroupDirect)
+    let closed = is_set(n, "is_read_only") || is_set(n, "is_thread_only") || is_set(n, "is_frozen") || is_set(n, "is_archived")
+    .Some(Listed { channel, name: text(n, "name"), kind, member, can_post: !closed && (member || kind is .Public), peer: if kind is .Direct { text(n, "user") } else { "" } })
+}
+
+/// The first person of `conversations.members` that is not the bot.
+pub fn parse_peer(body: Vec<u8>, bot: str) -> str {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return "" }
+    let Some(list) = doc.root().get("members") else { return "" }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let user = n.as_str() ?? ""
+        if !user.is_empty() && user != bot { return user }
+    }
+    ""
+}
+
+/// The name of the person of `users.info`, or none when the answer has no person.
+pub fn parse_name(body: Vec<u8>) -> Option<str> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let Some(user) = doc.root().get("user") else { return .None }
+    for name in [text_in(user, "profile", "display_name"), text_in(user, "profile", "real_name"), text(user, "real_name"), text(user, "name"), text(user, "id")] {
+        if !name.trim().is_empty() { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// A page of `conversations.history`. It keeps the messages that the channel shows.
+pub fn parse_history(body: Vec<u8>, channel: str) -> Option<History> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let Some(list) = root.get("messages") else { return .None }
+    if !list.is_array() { return .None }
+    let page = History { more: is_set(root, "has_more") || !text_in(root, "response_metadata", "next_cursor").is_empty() }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        page.oldest = rank_of(text(n, "ts"))
+        if is_shown(n) && post_of(n, channel) is .Some(post) { page.posts.push(post) }
+    }
+    page.complete = !page.more || page.posts.len() >= PAGE
+    .Some(page)
+}
+
+/// The message that `chat.postMessage` made.
+pub fn parse_sent(body: Vec<u8>, channel: str, sent: str, bot: str) -> Option<Post> {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let ts = text(root, "ts")
+    if rank_of(ts) == 0 { return .None }
+    let user = text_in(root, "message", "user")
+    let echo = text_in(root, "message", "text")
+    .Some(Post {
+        channel: channel.clone(),
+        ts,
+        user: if user.is_empty() { bot.clone() } else { user },
+        text: if echo.is_empty() { sent.clone() } else { echo },
+    })
+}
+
+/// A message that the channel shows. An answer in a thread shows only when it also went to the channel.
+fn is_shown(n: std.json.DocNode) -> bool {
+    let subtype = text(n, "subtype")
+    if subtype == "thread_broadcast" { return true }
+    let thread = text(n, "thread_ts")
+    if !thread.is_empty() && thread != text(n, "ts") { return false }
+    subtype.is_empty() || subtype == "bot_message" || subtype == "me_message" || subtype == "file_share"
+}
+
+fn post_of(n: std.json.DocNode, channel: str) -> Option<Post> {
+    let ts = text(n, "ts")
+    if rank_of(ts) == 0 { return .None }
+    let post = Post {
+        channel: channel.clone(),
+        ts,
+        user: text(n, "user"),
+        username: text(n, "username"),
+        text: text(n, "text"),
+        client_id: text(n, "client_msg_id"),
+        edited: if n.get("edited") is .Some(edited) { edited.is_object() } else { false },
+    }
+    let Some(list) = n.get("files") else { return .Some(post) }
+    let it = list.elems()
+    while it.next(list) is .Some(f) {
+        post.files.push(Incoming { mime: text(f, "mimetype"), filetype: text(f, "filetype"), name: text(f, "name"), url: text(f, "url_private") })
+    }
+    .Some(post)
+}
+
+/// Reads a line of Socket Mode for the install of `team` and `app`. With no `app`, only the team counts.
+pub fn parse_frame(line: str, team: str, app: str) -> Frame {
+    let doc = std.json.Doc.parse(line) catch { std.json.Bad { .. } => return .Unknown }
+    let root = doc.root()
+    let kind = text(root, "type")
+    if kind == "hello" { return .Hello }
+    if kind == "disconnect" { return .Goodbye { off: text(root, "reason") == "link_disabled" } }
+    let id = text(root, "envelope_id")
+    if id.is_empty() { return .Unknown }
+    let silent: Frame = .Envelope { id: id.clone(), foreign: false, news: .None }
+    if kind != "events_api" { return silent }
+    let Some(payload) = root.get("payload") else { return silent }
+    let (event_team, event_app) = (text(payload, "team_id"), text(payload, "api_app_id"))
+    if event_team.is_empty() { return silent }
+    if event_team != team || (!app.is_empty() && event_app != app) { return .Envelope { id, foreign: true, news: .None } }
+    let Some(event) = payload.get("event") else { return silent }
+    .Envelope { id, foreign: false, news: news_of(event) }
+}
+
+fn news_of(event: std.json.DocNode) -> Option<News> {
+    let kind = text(event, "type")
+    if kind == "app_uninstalled" { return .Some(.Removed) }
+    let channel = text(event, "channel")
+    if kind != "message" || channel_of(conversation_id(channel)) is .None { return .None }
+    let subtype = text(event, "subtype")
+    if subtype == "message_changed" {
+        let Some(message) = event.get("message") else { return .None }
+        let post = post_of(message, channel) ?? return .None
+        return .Some(.Changed { post })
+    }
+    if subtype == "message_deleted" {
+        let ts = text(event, "deleted_ts")
+        return if rank_of(ts) == 0 { .None } else { .Some(.Deleted { channel, ts }) }
+    }
+    if !is_shown(event) { return .None }
+    let post = post_of(event, channel) ?? return .None
+    .Some(.Posted { post })
+}

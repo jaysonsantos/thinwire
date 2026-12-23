@@ -1,0 +1,197 @@
+/// The channel list, and which channels take posts.
+namespace slack
+
+/// Pages of the channel list in one load. The next load goes on after them.
+const LIST_PAGES: u32 = 50
+const CHANNEL_PAGE: str = "200"
+const CHANNEL_TYPES: str = "public_channel,private_channel,im,mpim"
+
+/// A row of the chat list.
+@derive(Eq)
+struct Row {
+    channel: str
+    chat: tw.Conversation
+}
+
+/// How far the channel list is.
+@derive(Eq)
+struct Walked {
+    done: bool = false
+    cursor: str = ""
+    /// The channels of the pages so far.
+    seen: Vec<str> = []
+}
+
+/// Posts that Slack refused.
+@derive(Eq)
+struct Posting {
+    /// Channels that took no post. A later list does not open them again.
+    closed: Vec<str> = []
+    /// A policy of the workspace refuses every channel.
+    workspace: bool = false
+    /// The channels that open again when the policy ends.
+    waiting: Vec<str> = []
+}
+
+fn Adapter.row_at(a: Adapter, channel: str) -> Option<u64> { a.rows.find_index({ r => r.channel == channel }) }
+
+fn Adapter.tell_row(a: Adapter, at: u64, mut out: tw.Out) { out.tell(.Chat { chat: a.rows[at].chat.clone() }) }
+
+/// `mpdm-ana--bo--cy-1` is "ana, bo, cy".
+pub fn group_title(name: str) -> str {
+    let start: u64 = if name.starts_with("mpdm-") { 5 } else { 0 }
+    let end = name.len()
+    while end > start && is_digit(name.byte(end - 1)) { end -= 1 }
+    // Only a number after a dash goes away.
+    end = if end > start && name.byte(end - 1) == '-' { end - 1 } else { name.len() }
+    let people = name[start..end].clone()
+    std.text.join(people.split("--"), ", ")
+}
+
+fn Adapter.title_of(a: Adapter, row: Listed) -> str {
+    match row.kind {
+        .Public | .Private => "#${row.name}"
+        .GroupDirect => group_title(row.name)
+        .Direct => if row.peer.is_empty() { "Direct message" } else { a.name_of(row.peer) }
+    }
+}
+
+fn kind_words(kind: ChannelKind) -> str {
+    match kind {
+        .Public => "channel"
+        .Private => "private channel"
+        .Direct => "direct message"
+        .GroupDirect => "group message"
+    }
+}
+
+/// Loads the list, or joins the load that waits already.
+fn Adapter.load_chats(mut a: Adapter) {
+    for task in mut a.queue {
+        if task is .Walk { step } {
+            task = .Walk { step: WalkStep { announce: true, ..step } }
+            return
+        }
+    }
+    if a.running is .Some(run) && run.task is .Walk { step } {
+        a.running = .Some(Running { task: .Walk { step: WalkStep { announce: true, ..step } }, ..run.clone() })
+        return
+    }
+    a.queue.push(.Walk { step: WalkStep { refresh: a.walk.done, announce: true } })
+}
+
+fn Adapter.begin_walk(mut a: Adapter, step: WalkStep, mut out: tw.Out) {
+    if !(a.phase is .Live) {
+        out.tell(.Failed { conversation: .None, detail: NOT_READY })
+        return a.tell_walked(step, mut out)
+    }
+    if step.refresh && step.pages == 0 { a.walk = Walked {} }
+    a.get(.Main, "conversations.list", [
+        ("cursor", a.walk.cursor.clone()), ("limit", CHANNEL_PAGE), ("exclude_archived", "true"), ("types", CHANNEL_TYPES),
+    ], mut out)
+    a.run_main(.Walk { step }, .Main)
+}
+
+/// A page is there. It waits for the people of its direct messages.
+fn Adapter.list_came(mut a: Adapter, run: Running, page: ListPage) {
+    for row in page.channels {
+        if row.member && row.kind is .Direct && row.peer.is_empty() { a.lookups.push(.Peer { channel: row.channel.clone() }) }
+    }
+    a.running = .Some(Running { stage: .Peers, list: page.clone(), ..run.clone() })
+}
+
+fn Adapter.end_walk(mut a: Adapter, page: ListPage, step: WalkStep, mut out: tw.Out) {
+    a.walk.done = page.cursor.is_empty()
+    a.walk.cursor = page.cursor.clone()
+    for row in page.channels { if row.member { a.list_row(row, mut out) } }
+    if !a.walk.done && step.pages + 1 < LIST_PAGES {
+        // The page goes to the end of the line, so an open or a send does not wait for a long list.
+        a.queue.push(.Walk { step: WalkStep { pages: step.pages + 1, ..step } })
+        return
+    }
+    if a.walk.done { a.drop_left(mut out) }
+    a.tell_walked(step, mut out)
+}
+
+fn Adapter.tell_walked(a: Adapter, step: WalkStep, mut out: tw.Out) {
+    if step.refresh && a.phase is .Live { a.tell_ready(mut out) }
+    if step.announce { out.tell(.ChatListLoaded) }
+}
+
+fn Adapter.list_row(mut a: Adapter, row: Listed, mut out: tw.Out) {
+    if !a.walk.seen.contains(row.channel) { a.walk.seen.push(row.channel.clone()) }
+    let open = row.can_post && !a.posting.closed.contains(row.channel)
+    if a.posting.workspace { a.note_waiting(row.channel, open) }
+    let chat = tw.Conversation {
+        id: conversation_id(row.channel),
+        title: a.title_of(row),
+        participant: kind_words(row.kind),
+        group: !(row.kind is .Direct),
+        writable: open && !a.posting.workspace,
+    }
+    if a.row_at(row.channel) is .Some(i) {
+        // The live events know the newest message, and the list does not.
+        let old = a.rows[i].chat.clone()
+        a.rows[i].chat = tw.Conversation { preview: old.preview, unread: old.unread, order: old.order, last_at: old.last_at, ..chat }
+        return a.tell_row(i, mut out)
+    }
+    a.rows.push(Row { channel: row.channel.clone(), chat })
+    a.tell_row(a.rows.len() - 1, mut out)
+}
+
+/// Drops the channels that the complete list does not have.
+fn Adapter.drop_left(mut a: Adapter, mut out: tw.Out) {
+    let kept: Vec<Row> = []
+    for row in std.mem.replace(mut a.rows, []) {
+        if a.walk.seen.contains(row.channel) {
+            kept.push(row.clone())
+            continue
+        }
+        let channel = row.channel.clone()
+        a.threads.retain { t => t.channel != channel }
+        // After a new join, the list says again whether the channel takes posts.
+        a.posting.closed.retain { c => c != channel }
+        a.posting.waiting.retain { c => c != channel }
+        out.tell(.ChatRemoved { conversation: row.chat.id.clone() })
+    }
+    a.rows = kept
+}
+
+// Which channels take posts.
+
+fn Adapter.set_writable(mut a: Adapter, channel: str, writable: bool, mut out: tw.Out) {
+    let i = a.row_at(channel) ?? return
+    if a.rows[i].chat.writable == writable { return }
+    a.rows[i].chat.writable = writable
+    a.tell_row(i, mut out)
+}
+
+fn Adapter.close_channel(mut a: Adapter, channel: str, mut out: tw.Out) {
+    if !a.posting.closed.contains(channel) { a.posting.closed.push(channel.clone()) }
+    a.set_writable(channel, false, mut out)
+}
+
+/// A policy of the workspace closes every channel. The open ones open again when it ends.
+fn Adapter.close_workspace(mut a: Adapter, mut out: tw.Out) {
+    if !a.posting.workspace { a.posting.waiting = [row.channel.clone() for row in a.rows if row.chat.writable] }
+    a.posting.workspace = true
+    for row in a.rows.clone() { a.set_writable(row.channel, false, mut out) }
+}
+
+/// Remembers whether a channel that came during the policy opens after it.
+fn Adapter.note_waiting(mut a: Adapter, channel: str, open: bool) {
+    if !open { a.posting.waiting.retain { c => c != channel } }
+    else if !a.posting.waiting.contains(channel) { a.posting.waiting.push(channel.clone()) }
+}
+
+/// Slack took a post in `channel`, or says that it takes one. That also ends the policy.
+fn Adapter.open_posting(mut a: Adapter, channel: str, mut out: tw.Out) {
+    a.posting.closed.retain { c => c != channel }
+    if a.posting.workspace {
+        a.posting.workspace = false
+        for id in std.mem.replace(mut a.posting.waiting, []) {
+            if !a.posting.closed.contains(id) { a.set_writable(id, true, mut out) }
+        }
+    }
+    a.set_writable(channel, true, mut out)
+}

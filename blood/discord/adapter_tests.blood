@@ -1,0 +1,596 @@
+namespace discord
+
+/// The adapter with a server that the test plays.
+struct Rig {
+    a: Adapter
+    now: i64 = 1700000000000
+    /// Requests with no answer yet.
+    sent: Vec<tw.Request> = []
+    effects: Vec<tw.Effect> = []
+    events: Vec<tw.Event> = []
+}
+
+const GENERAL: str = "discord:1:10"
+const NEWS: str = "discord:1:11"
+const TOKEN_HEADER: str = "Bot secret-token"
+
+fn rig() -> Rig { Rig { a: Adapter.new(tw.first(.Discord)) } }
+
+fn Rig.take(mut r: Rig, move out: tw.Out) {
+    for effect in out.take_effects() {
+        if effect is .Http { request } { r.sent.push(request.clone()) } else { r.effects.push(effect.clone()) }
+    }
+    for event in out.take_events() { r.events.push(event.clone()) }
+}
+
+fn Rig.ask(mut r: Rig, move command: tw.Command) {
+    let out = tw.Out.new()
+    r.a.ask(move command, r.now, mut out)
+    r.take(move out)
+}
+
+fn Rig.wake(mut r: Rig, move event: tw.HostEvent) {
+    let out = tw.Out.new()
+    r.a.wake(move event, r.now, mut out)
+    r.take(move out)
+}
+
+/// The first request of `method` whose address has `part`.
+fn Rig.find(r: Rig, method: str, part: str) -> Option<u64> {
+    r.sent.find_index({ q => q.method == method && q.url.contains(part) })
+}
+
+fn Rig.waits(r: Rig, method: str, part: str) -> bool { r.find(method, part) is .Some(_) }
+
+/// Answers one request. The test fails when there is none.
+fn Rig.reply(mut r: Rig, method: str, part: str, status: u32, json: str) {
+    r.reply_with(method, part, status, [], json)
+}
+
+fn Rig.reply_with(mut r: Rig, method: str, part: str, status: u32, headers: Vec<tw.Header>, json: str) {
+    assert r.waits(method, part)
+    let request = r.sent.remove(r.find(method, part) ?? 0) catch { std.NotFound {} => return }
+    r.wake(.Http { id: request.id, status, headers: headers.clone(), body: std.bytes.of_str(json) })
+}
+
+fn Rig.clear(mut r: Rig) {
+    r.events = []
+    r.effects = []
+}
+
+fn Rig.has(r: Rig, event: tw.Event) -> bool { r.events.any({ e => e == event }) }
+
+fn Rig.at(r: Rig, event: tw.Event) -> u64 { r.events.find_index({ e => e == event }) ?? 999999 }
+
+fn Rig.rows(r: Rig) -> Vec<tw.Message> {
+    let rows: Vec<tw.Message> = []
+    for e in r.events { if e is .Message { message } { rows.push(message.clone()) } }
+    rows
+}
+
+fn Rig.detail(r: Rig, status: tw.Status) -> str {
+    let last = ""
+    for e in r.events { if e is .Status { status: s, detail } && s == status { last = detail.clone() } }
+    last
+}
+
+const GUILDS: str = "[{\"id\":\"1\",\"name\":\"Club\",\"owner\":false,\"permissions\":\"68608\"}]"
+const CHANNELS: str = "[{\"id\":\"10\",\"name\":\"general\",\"type\":0,\"last_message_id\":\"900\"},{\"id\":\"11\",\"name\":\"news\",\"type\":5,\"permission_overwrites\":[{\"id\":\"1\",\"type\":0,\"allow\":\"0\",\"deny\":\"2048\"}]},{\"id\":\"12\",\"name\":\"secret\",\"type\":0,\"permission_overwrites\":[{\"id\":\"1\",\"type\":0,\"allow\":\"0\",\"deny\":\"1024\"}]},{\"id\":\"13\",\"name\":\"voice\",\"type\":2}]"
+
+fn Rig.serve_list(mut r: Rig) {
+    r.reply("GET", "/users/@me", 200, "{\"id\":\"7\",\"username\":\"bot\"}")
+    r.reply("GET", "/users/@me/guilds", 200, GUILDS)
+    r.reply("GET", "/guilds/1/members/7", 200, "{\"roles\":[]}")
+    r.reply("GET", "/guilds/1/channels", 200, CHANNELS)
+}
+
+fn Rig.token(mut r: Rig, value: Option<str>) {
+    r.wake(.Secret { name: "discord.bot_token", value: value.clone(), denied: false })
+}
+
+/// A linked account with two channels.
+fn linked() -> Rig {
+    let r = rig()
+    r.wake(.Start { data_dir: "/d", cache_dir: "/c" })
+    r.token(.Some("secret-token"))
+    r.serve_list()
+    r.reply("GET", "?limit=1", 200, "[]")
+    r.clear()
+    r
+}
+
+fn text_message(id: u64, author: u64, content: str) -> str {
+    "{\"id\":\"$id\",\"type\":0,\"content\":\"$content\",\"author\":{\"id\":\"$author\",\"username\":\"ada\",\"global_name\":\"Ada\"}}"
+}
+
+fn send(body: str, request: u64) -> tw.Command {
+    .SendText { conversation: GENERAL, topic: .None, body: body.clone(), request, reply_to: .None }
+}
+
+test "a missing token is not linked" {
+    let r = rig()
+    r.wake(.Start { data_dir: "/d", cache_dir: "/c" })
+    assert r.effects[0] == .Delete { paths: ["/c/discord/voice"] }
+    assert r.effects[1] == .SecretGet { name: "discord.bot_token" }
+    r.token(.None)
+    assert r.detail(.NotSetUp).contains("bot token is not in the OS keychain")
+    assert r.has(.Link { state: .Unlinked })
+    r.ask(.LoadChats)
+    assert r.detail(.Error).contains("is not connected")
+    assert r.sent.is_empty()
+}
+
+test "a user token never goes out" {
+    for token in ["Bearer abc", "mfa.abc", "User abc"] {
+        let r = rig()
+        r.wake(.Start { data_dir: "/d", cache_dir: "/c" })
+        r.token(.Some(token.clone()))
+        assert r.detail(.Refused).contains("user-account tokens are refused") && !r.detail(.Refused).contains("abc")
+        assert r.has(.Link { state: .Unlinked }) && r.sent.is_empty()
+    }
+}
+
+test "the list shows the text channels that the bot can read" {
+    let r = rig()
+    r.wake(.Start { data_dir: "/d", cache_dir: "/c" })
+    r.token(.Some("secret-token"))
+    assert r.has(.Status { status: .Connecting, detail: CONNECTING })
+    assert r.sent[0].headers.contains(tw.Header { name: "Authorization", value: TOKEN_HEADER })
+    r.serve_list()
+    assert r.at(.Link { state: .Linked }) < r.at(.ChatListLoaded)
+    assert r.detail(.Ready) == "Discord bot inbox. 2 guild channels the bot can read. bot token is in the OS keychain. Not a personal Discord client."
+    let chats: Vec<tw.Conversation> = []
+    for e in r.events { if e is .Chat { chat } { chats.push(chat.clone()) } }
+    assert chats.len() == 2
+    assert chats[0].id == GENERAL && chats[0].title == "#general" && chats[0].participant == "Club" && chats[0].writable && chats[0].group
+    assert chats[1].id == NEWS && !chats[1].writable
+    // Only a channel with a message has a preview.
+    assert r.sent.len() == 1
+    r.clear()
+    r.reply("GET", "/channels/10/messages?limit=1", 200, "[${text_message(900, 3, "hello")}]")
+    assert r.events.len() == 1 && r.events[0] is .Chat { chat } && chat.preview == "hello"
+    assert r.a.invite() == .Some("https://discord.com/oauth2/authorize?client_id=7&permissions=68672&scope=bot")
+}
+
+test "a server with no access is skipped and a bad list is an error" {
+    let r = rig()
+    r.wake(.Start { data_dir: "/d", cache_dir: "/c" })
+    r.token(.Some("secret-token"))
+    r.reply("GET", "/users/@me", 200, "{\"id\":\"7\"}")
+    r.reply("GET", "/users/@me/guilds", 200, GUILDS)
+    r.reply("GET", "/guilds/1/members/7", 403, "{}")
+    assert r.has(.ChatListLoaded)
+    r.clear()
+    r.ask(.LoadChats)
+    // The late answer of the first load does nothing.
+    r.reply("GET", "/guilds/1/channels", 200, CHANNELS)
+    assert r.events.is_empty()
+    r.reply("GET", "/users/@me", 500, "")
+    assert r.detail(.Error) == "Discord bot inbox did not load: Discord rejected the request"
+    assert r.has(.Failed { conversation: .None, detail: "Discord bot inbox did not load: Discord rejected the request" })
+}
+
+test "a second page of servers comes after the last id" {
+    let r = rig()
+    r.wake(.Start { data_dir: "/d", cache_dir: "/c" })
+    r.token(.Some("secret-token"))
+    r.reply("GET", "/users/@me", 200, "{\"id\":\"7\"}")
+    let page = "["
+    for i in 1..201 {
+        if i > 1 { page.push(",") }
+        page.push("{\"id\":\"$i\",\"name\":\"g\",\"permissions\":\"0\"}")
+    }
+    page.push("]")
+    r.reply("GET", "/users/@me/guilds?limit=200", 200, page)
+    assert r.waits("GET", "/users/@me/guilds?limit=200&after=200")
+}
+
+test "a refused token on the list unlinks" {
+    let r = rig()
+    r.wake(.Start { data_dir: "/d", cache_dir: "/c" })
+    r.token(.Some("secret-token"))
+    r.clear()
+    r.reply("GET", "/users/@me", 401, "{}")
+    let reason = "Discord rejected the bot token. Replace discord.bot_token in the OS keychain."
+    assert r.events.len() == 3
+    assert r.events[0] == .Link { state: .Unlinked }
+    assert r.events[1] == .Notice { text: reason.clone() }
+    assert r.events[2] == .Status { status: .Error, detail: "Discord bot inbox did not load: $reason" }
+}
+
+test "a reload removes a channel that left the list" {
+    let r = linked()
+    r.ask(.LoadChats)
+    r.reply("GET", "/users/@me", 200, "{\"id\":\"7\"}")
+    r.reply("GET", "/users/@me/guilds", 200, GUILDS)
+    r.reply("GET", "/guilds/1/members/7", 200, "{\"roles\":[]}")
+    r.reply("GET", "/guilds/1/channels", 200, "[{\"id\":\"11\",\"name\":\"news\",\"type\":5}]")
+    assert r.has(.ChatRemoved { conversation: GENERAL }) && !r.has(.ChatRemoved { conversation: NEWS })
+}
+
+test "a chat opens oldest first and drops the rows that are gone" {
+    let r = linked()
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.reply("GET", "/channels/10/messages?limit=50", 200, "[${text_message(3, 7, "mine")},${text_message(2, 3, "two")}]")
+    let rows = r.rows()
+    assert rows.len() == 2 && rows[0].id == "discord:2" && rows[0].sender == "Ada" && !rows[0].outbound
+    assert rows[1].outbound && rows[1].arrival is .History
+    assert r.events[r.events.len() - 1] == .HistoryLoaded { conversation: GENERAL, cursor: .None }
+    r.clear()
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.reply("GET", "/channels/10/messages?limit=50", 200, "[${text_message(3, 7, "mine")}]")
+    assert r.events[0] == .Removed { conversation: GENERAL, messages: ["discord:2"] }
+}
+
+test "a history that fails says why and ends its spinner" {
+    let r = linked()
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.reply("GET", "limit=50", 403, "{}")
+    assert r.events[0] == .Failed { conversation: .Some(GENERAL), detail: "History did not load: the bot does not have permission for that channel." }
+    assert r.events[1] == .HistoryLoaded { conversation: GENERAL, cursor: .None }
+    r.clear()
+    r.ask(.OpenChat { conversation: "discord:1:99" })
+    assert r.has(.Notice { text: UNKNOWN_CHANNEL }) && r.has(.HistoryLoaded { conversation: "discord:1:99", cursor: .None })
+}
+
+test "older pages go before the oldest row" {
+    let r = linked()
+    r.ask(.LoadOlder { conversation: GENERAL, topic: .None, before: "discord:900", cursor: .None })
+    let page = "["
+    for i in 0..50 { page.push("${if i > 0 { "," } else { "" }}${text_message(899 - i, 3, "x")}") }
+    page.push("]")
+    r.reply("GET", "?limit=50&before=900", 200, page)
+    assert r.rows().len() == 50 && r.rows()[49].id == "discord:899"
+    assert r.has(.OlderLoaded { conversation: GENERAL, topic: .None, before: "discord:900", more: true, note: .None, cursor: .None })
+    r.clear()
+    r.ask(.LoadOlder { conversation: GENERAL, topic: .None, before: "discord:850", cursor: .None })
+    r.reply("GET", "before=850", 500, "")
+    assert r.events[0] == .OlderLoaded { conversation: GENERAL, topic: .None, before: "discord:850", more: false, note: .Some("Discord rejected the request"), cursor: .None }
+    r.clear()
+    r.ask(.LoadOlder { conversation: GENERAL, topic: .None, before: "discord:pending:1:1", cursor: .None })
+    assert r.events.len() == 1 && r.sent.is_empty()
+}
+
+const FILES_MESSAGE: str = "{\"id\":\"5\",\"content\":\"\",\"flags\":8192,\"author\":{\"id\":\"3\",\"username\":\"ada\"},\"attachments\":[{\"id\":\"61\",\"filename\":\"voice-message.ogg\",\"content_type\":\"audio/ogg\",\"size\":900,\"duration_secs\":2.6,\"url\":\"https://cdn.discordapp.com/a/voice-message.ogg?ex=1\"},{\"id\":\"62\",\"filename\":\"c.mp4\",\"content_type\":\"video/mp4\",\"size\":9000,\"width\":1280,\"height\":720,\"url\":\"https://cdn.discordapp.com/a/c.mp4\"},{\"id\":\"63\",\"filename\":\"../plan.pdf\",\"content_type\":\"application/pdf\",\"size\":10,\"url\":\"https://cdn.discordapp.com/a/plan.pdf\"}]}"
+
+test "voice, video, and documents download when the user asks" {
+    let r = linked()
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.reply("GET", "limit=50", 200, "[$FILES_MESSAGE]")
+    let row = r.rows()[0].clone()
+    assert row.body == "[voice message] [video]"
+    assert row.audio == .Some(tw.Audio { secs: 3, file: 61 })
+    assert row.video == .Some(tw.Video { secs: 0, width: 1280, height: 720, file: 62 })
+    assert row.file is .Some(file) && file.name == "../plan.pdf" && file.file == 63 && file.size == 10
+    assert r.sent.is_empty()
+    r.ask(.DownloadVoice { file: 61 })
+    let request = r.sent[0].clone()
+    assert request.save_as == "/c/discord/voice/61.audio" && request.max_bytes == VOICE_MAX && request.public_only
+    assert !request.headers.any({ h => h.name == "Authorization" })
+    // A second ask waits for the same download.
+    r.ask(.DownloadVoice { file: 61 })
+    assert r.sent.len() == 1
+    r.reply("GET", "voice-message", 200, "")
+    assert r.has(.VoiceReady { file: 61, path: "/c/discord/voice/61.audio" })
+    r.ask(.DownloadVideo { file: 62 })
+    r.reply("GET", "c.mp4", 404, "")
+    assert r.has(.VideoFailed { file: 62 })
+    r.ask(.DownloadDocument { file: 63 })
+    assert r.sent[0].save_as == "/c/discord/voice/63-plan.pdf"
+    r.ask(.DownloadVoice { file: 404 })
+    assert r.has(.VoiceFailed { file: 404, stop: .Unplayable })
+    // A download that ends after the unlink leaves no file.
+    r.ask(.DownloadVideo { file: 62 })
+    r.ask(.Unlink)
+    r.clear()
+    r.reply("GET", "c.mp4", 200, "")
+    assert r.effects.contains(.Delete { paths: ["/c/discord/voice/62.video"] }) && r.events.is_empty()
+}
+
+fn picture(id: u64) -> str {
+    "{\"id\":\"$id\",\"content\":\"\",\"author\":{\"id\":\"3\",\"username\":\"a\"},\"attachments\":[{\"id\":\"${id + 1000}\",\"filename\":\"a.png\",\"content_type\":\"image/png\",\"size\":5,\"width\":8,\"height\":9,\"url\":\"https://cdn.discordapp.com/p$id.png\"}]}"
+}
+
+test "photos of a page download four at a time" {
+    let r = linked()
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.reply("GET", "limit=50", 200, "[${picture(1)},${picture(2)},${picture(3)},${picture(4)},${picture(5)}]")
+    assert r.rows()[0].body == "" && r.rows()[0].photo is .Some(p) && p.width == 8 && p.sizes[0].file == .Some(1005)
+    assert r.sent.len() == 4
+    r.reply("GET", "p5.png", 200, "")
+    assert r.has(.PhotoReady { file: 1005, path: "/c/discord/voice/1005.photo", bytes: [] })
+    assert r.sent.len() == 4
+    r.reply("GET", "p4.png", 500, "")
+    assert r.has(.PhotoFailed { file: 1004 })
+    // The next page has the state of each photo.
+    r.clear()
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.reply("GET", "limit=50", 200, "[${picture(4)},${picture(5)}]")
+    assert r.rows()[0].photo is .Some(p) && p.sizes[0].path == "/c/discord/voice/1005.photo"
+    assert r.rows()[1].photo is .Some(p) && p.failed
+}
+
+fn parsed(json: str) -> tw.Message {
+    let message = parse_message(std.bytes.of_str(json), GENERAL, 7)
+    assert message is .Some(_)
+    let Some(m) = message else { return tw.Message { conversation: "", id: "", sender: "", body: "" } }
+    m.row.clone()
+}
+
+fn of(rest: str) -> str { "{\"id\":\"5\",\"content\":\"\"$rest}" }
+
+test "a message with no text has labels" {
+    assert parsed(of("")).body == "[no text]"
+    assert parsed(of(",\"embeds\":[{}]")).body == "[embed]"
+    let lottie = parsed(of(",\"sticker_items\":[{\"id\":\"42\",\"format_type\":3}]"))
+    assert lottie.body == "[sticker]" && lottie.photo is .None
+    let png = parsed(of(",\"sticker_items\":[{\"id\":\"42\",\"format_type\":2}]"))
+    assert png.body == "" && png.photo is .Some(p) && p.sizes[0].file == .Some(42)
+    let gif = parsed(of(",\"attachments\":[{\"id\":\"8\",\"filename\":\"a.gif\",\"content_type\":\"image/gif\",\"size\":3,\"url\":\"https://cdn.discordapp.com/a.gif\"}]"))
+    assert gif.body == "[GIF]" && gif.video is .Some(v) && v.clip is .Gif && gif.photo is .None
+}
+
+test "a reply, an edit, and reactions of a message" {
+    let row = parsed("{\"id\":\"5\",\"type\":19,\"content\":\"yes\",\"edited_timestamp\":\"2026-01-01\",\"message_reference\":{\"message_id\":\"4\"},\"reactions\":[{\"count\":2,\"me\":true,\"emoji\":{\"id\":null,\"name\":\"👍\"}},{\"count\":1,\"emoji\":{\"id\":\"9\",\"name\":\"own\"}}]}")
+    assert row.reply_to == .Some("discord:4") && row.edited
+    assert row.reactions == [tw.Reaction { emoji: "👍", count: 2, mine: true }]
+    // A pinned message notice also has a reference, but it is not a reply.
+    assert parsed("{\"id\":\"5\",\"type\":6,\"message_reference\":{\"message_id\":\"4\"}}").reply_to is .None
+}
+
+test "a send shows at once and gets its id" {
+    let r = linked()
+    r.ask(.SendText { conversation: GENERAL, topic: .None, body: "hi \"you\"", request: 4, reply_to: .Some("discord:900") })
+    let row = r.rows()[0].clone()
+    assert row.delivery is .Pending && row.outbound && row.sent_at == 1700000000 && row.reply_to == .Some("discord:900")
+    let request = r.sent[0].clone()
+    assert request.method == "POST" && std.text.from_utf8_lossy(request.body) == "{\"content\":\"hi \\\"you\\\"\",\"message_reference\":{\"message_id\":\"900\"}}"
+    // An answer with no text keeps the text that went out.
+    r.reply("POST", "/channels/10/messages", 200, text_message(901, 7, ""))
+    assert r.events[1] == .SendAccepted { conversation: GENERAL, request: 4 }
+    assert r.events[2] is .Replaced { old, message, .. } && old == row.id && message.id == "discord:901" && message.body == "hi \"you\"" && message.outbound
+}
+
+test "a failed send can go out again" {
+    let r = linked()
+    r.ask(send("again", 1))
+    let row = r.rows()[0].id.clone()
+    r.reply("POST", "/channels/10/messages", 403, "{}")
+    assert r.has(.Delivery { conversation: GENERAL, message: row.clone(), delivery: .Failed }) && r.has(.SendRejected { conversation: GENERAL, request: 1 })
+    assert r.detail(.Ready).contains("Send failed: the bot does not have permission for that channel.")
+    r.clear()
+    // Also after a reconnect.
+    r.ask(.Connect)
+    r.token(.Some("secret-token"))
+    r.serve_list()
+    r.ask(.Resend { conversation: GENERAL, message: row.clone(), request: 2 })
+    assert std.text.from_utf8_lossy(r.sent[r.sent.len() - 1].body) == "{\"content\":\"again\"}"
+    r.reply("POST", "/channels/10/messages", 200, text_message(902, 7, "again"))
+    assert r.has(.SendAccepted { conversation: GENERAL, request: 2 })
+    r.clear()
+    r.ask(.Resend { conversation: GENERAL, message: row, request: 3 })
+    assert r.events[0] == .SendRejected { conversation: GENERAL, request: 3 }
+}
+
+test "a send that cannot go out says why" {
+    let r = linked()
+    r.ask(send("  ", 1))
+    assert r.has(.Notice { text: "A message needs text." }) && r.has(.SendRejected { conversation: GENERAL, request: 1 })
+    r.ask(.SendText { conversation: NEWS, topic: .None, body: "x", request: 2, reply_to: .None })
+    assert r.has(.Notice { text: READ_ONLY }) && r.has(.SendRejected { conversation: NEWS, request: 2 })
+    r.ask(.SendText { conversation: "discord:1:77", topic: .None, body: "x", request: 3, reply_to: .None })
+    assert r.has(.Notice { text: UNKNOWN_CHANNEL }) && r.has(.SendRejected { conversation: "discord:1:77", request: 3 })
+    assert r.rows().is_empty() && r.sent.is_empty()
+}
+
+test "photos go out ten in one message" {
+    let r = linked()
+    let files: Vec<tw.Outgoing> = []
+    for i in 0..12 { files.push(tw.Outgoing { path: "/p/$i.png", name: "$i.png", kind: .Photo }) }
+    r.ask(.SendMedia { conversation: GENERAL, topic: .None, files, caption: "", request: 5 })
+    assert r.rows()[0].body == "[12 files]"
+    assert r.sent.len() == 1 && r.sent[0].form.len() == 11 && r.sent[0].form[1].path == "/p/0.png" && r.sent[0].form[1].name == "files[0]"
+    r.reply("POST", "/channels/10/messages", 200, text_message(910, 7, ""))
+    assert r.has(.SendAccepted { conversation: GENERAL, request: 5 })
+    assert r.sent.len() == 1 && r.sent[0].form.len() == 3
+}
+
+test "delete, edit, and react change the message at the server" {
+    let r = linked()
+    r.ask(.Delete { conversation: GENERAL, message: "discord:900", for_everyone: true })
+    r.reply("DELETE", "/channels/10/messages/900", 204, "")
+    assert r.events[0] == .Removed { conversation: GENERAL, messages: ["discord:900"] }
+    r.ask(.Delete { conversation: GENERAL, message: "discord:900", for_everyone: true })
+    r.reply("DELETE", "/channels/10/messages/900", 403, "{}")
+    assert r.has(.Failed { conversation: .Some(GENERAL), detail: DELETE_FAILED })
+    r.ask(.Edit { conversation: GENERAL, message: "discord:901", body: "new" })
+    r.reply("PATCH", "/channels/10/messages/901", 200, text_message(901, 7, "new"))
+    assert r.has(.Content { conversation: GENERAL, message: "discord:901", content: tw.Content { body: "new" } })
+    assert r.has(.Edited { conversation: GENERAL, message: "discord:901" })
+    r.clear()
+    r.ask(.React { conversation: GENERAL, message: "discord:901", emoji: "👍", add: true })
+    r.reply("PUT", "/channels/10/messages/901/reactions/%F0%9F%91%8D/@me", 403, "{}")
+    assert r.has(.Failed { conversation: .Some(GENERAL), detail: REACT_FAILED })
+    r.reply("GET", "/channels/10/messages/901", 200, text_message(901, 7, "new"))
+    assert r.has(.Reactions { conversation: GENERAL, message: "discord:901", reactions: [] })
+}
+
+test "typing asks one time and stops alone" {
+    let r = linked()
+    r.ask(.SetTyping { conversation: GENERAL, topic: .None, typing: true })
+    r.reply("POST", "/channels/10/typing", 500, "")
+    r.ask(.SetTyping { conversation: GENERAL, topic: .None, typing: false })
+    assert r.sent.is_empty() && r.events.is_empty()
+}
+
+test "a 429 waits and goes out again" {
+    let r = linked()
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.reply("GET", "limit=50", 429, "{\"retry_after\":2.0}")
+    assert r.sent.is_empty() && r.events.is_empty()
+    assert r.effects[0] is .Timer { id: 1, after_ms } && after_ms >= 2000 && after_ms <= 2002
+    r.now += 2002
+    r.wake(.Timer { id: 1 })
+    r.reply("GET", "limit=50", 429, "{\"retry_after\":0.5}")
+    r.now += 600
+    r.wake(.Timer { id: 1 })
+    r.reply("GET", "limit=50", 429, "{\"retry_after\":0.5}")
+    assert r.has(.Failed { conversation: .Some(GENERAL), detail: "History did not load: Discord rate limit. Try again later." })
+}
+
+test "a disconnect lets a send end first" {
+    let r = linked()
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.ask(send("bye", 6))
+    r.clear()
+    r.ask(.Disconnect)
+    assert r.events == [tw.Event.HistoryLoaded { conversation: GENERAL, cursor: .None }]
+    assert r.effects.contains(.Timer { id: 2, after_ms: 1000 })
+    r.reply("POST", "/channels/10/messages", 200, text_message(920, 7, "bye"))
+    let last = r.events.len()
+    assert r.at(.SendAccepted { conversation: GENERAL, request: 6 }) < last - 2
+    assert r.events[last - 2] == .Status { status: .NotSetUp, detail: DISCONNECTED }
+    assert r.events[last - 1] == .Link { state: .Unlinked }
+    r.clear()
+    r.wake(.Timer { id: 2 })
+    r.reply("GET", "limit=50", 200, "[]")
+    assert r.events.is_empty()
+}
+
+test "a send with no answer is refused when the wait ends" {
+    let r = linked()
+    r.ask(send("bye", 6))
+    let row = r.rows()[0].id.clone()
+    r.ask(.Unlink)
+    assert r.effects.contains(.SecretDelete { name: "discord.bot_token" })
+    r.clear()
+    r.ask(send("late", 7))
+    assert r.events == [tw.Event.SendRejected { conversation: GENERAL, request: 7 }]
+    r.wake(.Timer { id: 2 })
+    assert r.at(.Removed { conversation: GENERAL, messages: [row] }) < r.at(.SendRejected { conversation: GENERAL, request: 6 })
+    assert r.has(.Status { status: .NotSetUp, detail: UNLINKED }) && r.has(.Link { state: .Unlinked })
+    assert r.effects.contains(.Delete { paths: ["/c/discord/voice"] })
+    r.clear()
+    r.reply("POST", "/channels/10/messages", 200, text_message(920, 7, "bye"))
+    assert r.events.is_empty()
+}
+
+test "a reconnect keeps a send and drops an old disconnect" {
+    let r = linked()
+    r.ask(send("still here", 6))
+    r.ask(.Disconnect)
+    r.ask(.Connect)
+    r.token(.Some("new-token"))
+    r.clear()
+    r.wake(.Timer { id: 2 })
+    assert r.events.is_empty()
+    // A 401 of the old session does not end the new one.
+    r.reply("POST", "/channels/10/messages", 401, "{}")
+    assert r.has(.SendRejected { conversation: GENERAL, request: 6 }) && !r.has(.Link { state: .Unlinked })
+    r.serve_list()
+    assert r.has(.Link { state: .Linked })
+}
+
+test "a refused token on a send ends the session" {
+    let r = linked()
+    r.ask(.OpenChat { conversation: GENERAL })
+    r.ask(send("x", 8))
+    r.clear()
+    r.reply("POST", "/channels/10/messages", 401, "{}")
+    assert r.at(.SendRejected { conversation: GENERAL, request: 8 }) < r.at(.HistoryLoaded { conversation: GENERAL, cursor: .None })
+    assert r.at(.HistoryLoaded { conversation: GENERAL, cursor: .None }) < r.at(.Link { state: .Unlinked })
+    r.clear()
+    r.ask(.OpenChat { conversation: GENERAL })
+    assert r.detail(.Error).contains("is not connected")
+}
+
+test "a close answers its sends and stops one time" {
+    let r = linked()
+    r.ask(send("x", 8))
+    r.ask(.Shutdown)
+    assert !r.has(.Stopped)
+    r.wake(.Timer { id: 2 })
+    assert r.at(.SendRejected { conversation: GENERAL, request: 8 }) < r.at(.Stopped)
+    r.clear()
+    r.ask(.Shutdown)
+    r.ask(.Connect)
+    r.reply("POST", "/channels/10/messages", 200, text_message(920, 7, "x"))
+    assert r.events.is_empty() && r.effects.is_empty()
+    let idle = rig()
+    idle.ask(.Shutdown)
+    assert idle.events == [tw.Event.Stopped]
+}
+
+test "a second account has its own folder" {
+    let r = Rig { a: Adapter.new(tw.Account { kind: .Discord, slot: 2 }) }
+    r.wake(.Start { data_dir: "/d", cache_dir: "/c" })
+    assert r.effects[0] == .Delete { paths: ["/c/discord-2/voice"] }
+}
+
+/// Parts of answers in an odd order, with odd values.
+fn odd_json(mut t: std.Tape, depth: u64) -> str {
+    let keys: [str; 24] = [
+        "id", "name", "roles", "type", "permissions", "permission_overwrites", "allow", "deny", "content", "author", "attachments",
+        "content_type", "size", "url", "duration_secs", "width", "reactions", "count", "emoji", "sticker_items", "format_type",
+        "message_reference", "retry_after", "filename",
+    ]
+    let plain: [str; 16] = [
+        "null", "true", "0", "-1", "19", "1e308", "18446744073709551616", "\"18446744073709551615\"", "\"\"", "\"7\"", "\"image/gif\"",
+        "\"audio/x\"", "\"video/mp4\"", "\"\\ud800\"", "\"https://cdn.discordapp.com/x\"", "2.5",
+    ]
+    if depth == 0 || t.pick(3) == 0 { return plain[t.pick(16)].clone() }
+    let list = t.bool()
+    let out = if list { "[" } else { "{" }
+    for i in 0..t.pick(5) {
+        if i > 0 { out.push(",") }
+        if !list { out.push("\"${keys[t.pick(24)]}\":") }
+        out.push(odd_json(mut t, depth - 1))
+    }
+    out.push(if list { "]" } else { "}" })
+    out
+}
+
+/// No answer stops the adapter, in any state, and each send gets one result.
+test "odd answers never stop the adapter" (seed: u64, mut t: std.Tape) {
+    let r = if t.bool() { linked() } else { rig() }
+    let status: [u32; 7] = [200, 200, 200, 204, 401, 403, 429]
+    let asked: u64 = 0
+    for _ in 0..t.pick(30) {
+        match t.pick(9) {
+            0 => {
+                asked += 1
+                r.ask(send("x", asked))
+            }
+            1 => r.ask(.OpenChat { conversation: GENERAL })
+            2 => r.ask(.LoadChats)
+            3 => r.ask(.Connect)
+            4 => r.token(.Some("t"))
+            5 => r.ask(if t.pick(3) == 0 { .Disconnect } else { .React { conversation: GENERAL, message: "discord:900", emoji: "x", add: true } })
+            6 => {
+                r.now += 1000
+                r.wake(.Timer { id: 1 + t.pick(2) })
+            }
+            _ => if !r.sent.is_empty() {
+                let request = r.sent.remove(t.pick(r.sent.len())) catch { std.NotFound {} => continue }
+                r.wake(.Http { id: request.id, status: status[t.pick(7)], headers: [], body: std.bytes.of_str(odd_json(mut t, 4)) })
+            }
+        }
+    }
+    r.ask(.Shutdown)
+    r.wake(.Timer { id: 2 })
+    let ended: u64 = 0
+    for e in r.events { if e is .SendAccepted { .. } | .SendRejected { .. } { ended += 1 } }
+    assert ended == asked
+    assert r.events[r.events.len() - 1] == .Stopped
+}
+
+/// A message with a real shape and odd parts gives rows whose files all have an address.
+test "odd messages keep their rules" (seed: u64, mut t: std.Tape) {
+    let page = "[{\"id\":\"5\",\"attachments\":${odd_json(mut t, 3)},\"author\":${odd_json(mut t, 1)},\"reactions\":${odd_json(mut t, 3)},\"sticker_items\":${odd_json(mut t, 2)},\"content\":${odd_json(mut t, 0)}}]"
+    let rows = parse_messages(std.bytes.of_str(page), GENERAL, 7) ?? []
+    for message in rows {
+        assert message.id == 5
+        for media in message.media { assert media.file > 0 && !media.url.is_empty() }
+        for reaction in message.row.reactions { assert reaction.count > 0 && !reaction.emoji.is_empty() }
+    }
+}

@@ -1,0 +1,6 @@
+/// `tw`: the types that every part of thinwire shares, and the pure rules on them.
+/// It does no I/O and knows no protocol library and no window.
+Package {
+    name: "tw"
+    test_deps: [Dep { name: "verify" }]
+}

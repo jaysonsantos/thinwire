@@ -1,0 +1,203 @@
+/// The text field of the window: its text, its caret, its selection, and its undo steps.
+namespace desk
+
+/// One state of the text to go back to.
+struct Step { text: str, base: u64, at: u64 }
+
+pub struct Editor {
+    text: str = ""
+    /// The selection is between `base` and `at`, and the caret is at `at`.
+    base: u64 = 0
+    at: u64 = 0
+    /// Enter can add a line.
+    lines: bool = false
+    /// How far the text is scrolled in its field.
+    scroll: f32 = 0.0
+    /// The column that Up and Down keep.
+    goal: Option<f32> = .None
+    undo: Vec<Step> = []
+    redo: Vec<Step> = []
+    /// The last change was typing, so the next letter is a part of it.
+    typing: bool = false
+}
+
+const MOST_STEPS: u64 = 200
+
+fn Editor.span(e: Editor) -> (u64, u64) { if e.base < e.at { (e.base, e.at) } else { (e.at, e.base) } }
+
+fn Editor.has_span(e: Editor) -> bool { e.base != e.at }
+
+fn Editor.selected(e: Editor) -> str {
+    let (from, to) = e.span()
+    e.text[from..to].clone()
+}
+
+/// Takes the text from outside. The caret goes to its end when the text is another one.
+fn Editor.sync(mut e: Editor, text: str) {
+    if e.text == text { return }
+    e.text = text.clone()
+    e.base = text.len()
+    e.at = text.len()
+    e.undo.clear()
+    e.redo.clear()
+    e.typing = false
+    e.goal = .None
+}
+
+fn Editor.remember(mut e: Editor, typing: bool) {
+    if !(typing && e.typing) {
+        if e.undo.len() >= MOST_STEPS { e.undo.drop_front(1) }
+        e.undo.push(Step { text: e.text.clone(), base: e.base, at: e.at })
+    }
+    e.typing = typing
+    e.redo.clear()
+}
+
+/// Puts `new` in the place of `from..to`, and the caret after it.
+fn Editor.put(mut e: Editor, from: u64, to: u64, new: str) {
+    e.text = "${e.text[0..from]}$new${e.text[to..]}"
+    e.at = from + new.len()
+    e.base = e.at
+    e.goal = .None
+}
+
+/// Types or pastes a text in the place of the selection.
+fn Editor.insert(mut e: Editor, text: str, typed: bool) {
+    let new = clean(text, e.lines)
+    if new.is_empty() { return }
+    let one = typed && !e.has_span()
+    e.remember(one)
+    // A space starts a new undo step.
+    if new == " " { e.typing = false }
+    let (from, to) = e.span()
+    e.put(from, to, new)
+}
+
+/// The text with no control letters. A field with one line gets no line break.
+fn clean(text: str, lines: bool) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let d = text.decode_char(at)
+        let c: u32 = d.c
+        if c == '\n' || c == '\t' {
+            out.push(if c == '\n' && lines { "\n" } else { " " })
+        } else if c >= 0x20 && c != 0x7F {
+            out.push(text[at..at + d.len])
+        }
+        at += d.len
+    }
+    out
+}
+
+fn Editor.set_caret(mut e: Editor, at: u64, extend: bool) {
+    e.at = at
+    if !extend { e.base = at }
+    e.goal = .None
+    e.typing = false
+}
+
+/// Moves the caret. With a selection and no Shift, a letter step goes to its end.
+fn Editor.step(mut e: Editor, unit: ui.CaretUnit, right: bool, extend: bool) {
+    if !extend && e.has_span() && unit is .Grapheme {
+        let (from, to) = e.span()
+        e.set_caret(if right { to } else { from }, false)
+        return
+    }
+    let next = ui.edit_step(e.text, 0, e.text.len(), e.at, right, unit)
+    e.set_caret(next, extend)
+}
+
+/// Deletes the selection, or one step from the caret. `true` when the text changed.
+fn Editor.delete(mut e: Editor, unit: ui.CaretUnit, right: bool) -> bool {
+    let (from, to) = e.span()
+    if from == to {
+        let next = ui.edit_step(e.text, 0, e.text.len(), e.at, right, unit)
+        if next == e.at { return false }
+        if right { to = next } else { from = next }
+    }
+    e.remember(false)
+    e.put(from, to, "")
+    true
+}
+
+fn Editor.back(mut e: Editor, forward: bool) -> bool {
+    if (if forward { e.redo.is_empty() } else { e.undo.is_empty() }) { return false }
+    let step = if forward { e.redo.pop() catch { std.NotFound {} => return false } }
+        else { e.undo.pop() catch { std.NotFound {} => return false } }
+    let now = Step { text: e.text.clone(), base: e.base, at: e.at }
+    if forward { e.undo.push(move now) } else { e.redo.push(move now) }
+    e.text = step.text.clone()
+    e.base = step.base
+    e.at = step.at
+    e.typing = false
+    e.goal = .None
+    true
+}
+
+/// Selects the word around a letter.
+fn Editor.word(mut e: Editor, at: u64) {
+    let (from, to) = ui.edit_run(e.text, 0, e.text.len(), at)
+    e.base = from
+    e.at = to
+    e.typing = false
+}
+
+fn Editor.all(mut e: Editor) {
+    e.base = 0
+    e.at = e.text.len()
+    e.typing = false
+}
+
+test "undo takes typed words back in one step" {
+    let e = Editor {}
+    for c in ["h", "e", "y", " ", "y", "o"] { e.insert(c, true) }
+    assert e.text == "hey yo"
+    assert e.back(false)
+    assert e.text == "hey "
+    assert e.back(false)
+    assert e.text == ""
+    assert !e.back(false)
+    assert e.back(true) && e.back(true)
+    assert e.text == "hey yo"
+}
+
+test "a field with one line has no line break" {
+    let e = Editor {}
+    e.insert("a\nb\tc\u{1}", false)
+    assert e.text == "a b c"
+    let many = Editor { lines: true }
+    many.insert("a\r\nb", false)
+    assert many.text == "a\nb"
+}
+
+/// Random keys: the caret stays between two letters, and undo gives the first text back.
+test "every key keeps the caret on a letter, and undo goes back to the start" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let e = Editor { lines: true }
+    let first = ["", "one two", "日本 👍🏽 text\nmore"][t.pick(3)].clone()
+    e.sync(first)
+    let changes: u64 = 0
+    for _ in 0..t.pick(24) {
+        let unit: ui.CaretUnit = if t.bool() { .Grapheme } else { .Word }
+        match t.pick(6) {
+            0 => {
+                e.insert(["x", " ", "é", "👨‍👩‍👧", "a b\n"][t.pick(5)].clone(), t.bool())
+                changes += 1
+            }
+            1 => if e.delete(unit, t.bool()) { changes += 1 }
+            2 => e.word(e.at)
+            3 => e.all()
+            _ => e.step(unit, t.bool(), t.bool())
+        }
+        assert e.at <= e.text.len() && e.base <= e.text.len()
+        assert e.text.is_char_boundary(e.at) && e.text.is_char_boundary(e.base)
+    }
+    let last = e.text.clone()
+    let steps: u64 = 0
+    while e.back(false) { steps += 1 }
+    assert steps <= changes
+    assert e.text == first
+    while e.back(true) { }
+    assert e.text == last
+}

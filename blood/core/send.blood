@@ -1,0 +1,440 @@
+/// Sends, drafts, edits, replies, forwards, and typing.
+namespace core
+
+/// A send with no answer after this time shows as not sent.
+pub const SEND_TIMEOUT_MS: i64 = 30_000
+/// A late answer still counts for this long.
+const EXPIRED_KEEP_MS: i64 = 300_000
+const TYPING_EVERY_MS: i64 = 5_000
+pub const TYPING_SHOW_MS: i64 = 6_000
+
+fn Core.set_error(mut c: Core, happened: str, why: str, next: str) {
+    c.error = .Some(UserError { happened: happened.clone(), why: why.clone(), next: next.clone() })
+    c.timeout_shown = false
+}
+
+fn Core.is_open_thread(c: Core, account: tw.Account, chat: str, topic: Option<tw.Topic>) -> bool {
+    if c.pane.account != account || c.pane.topic != topic { return false }
+    if c.pane.chat is .Some(open) { open == chat } else { false }
+}
+
+/// Starts a send. One send for each chat at a time.
+fn Core.begin_send(mut c: Core, i: u64, chat: str, move kind: SendKind, now: i64) -> Option<u64> {
+    if c.inboxes[i].in_flight(chat) { return .None }
+    c.requests += 1
+    c.inboxes[i].sends.push(Send { chat: chat.clone(), request: c.requests, kind: move kind, since: now })
+    .Some(c.requests)
+}
+
+fn Core.send_compose(mut c: Core, now: i64) {
+    if !c.can_send(c.pane) { return }
+    if c.pane.editing is .Some(_) {
+        c.save_edit()
+        return
+    }
+    let .Some(chat) = c.pane.chat.clone() else { return }
+    let .Some(i) = c.pane_at() else { return }
+    let account = c.pane.account
+    let topic = c.pane.topic
+    let body = c.pane.compose.trim().clone()
+    let files: Vec<tw.Outgoing> = [f.clone() for f in c.files(c.pane)]
+    let .Some(request) = c.begin_send(i, chat, .Compose { topic, body: body.clone(), files: files.clone() }, now) else { return }
+    c.error = .None
+    c.attach_note = ""
+    c.typing_sent = .None
+    if files.is_empty() {
+        let reply_to = std.mem.replace(mut c.pane.reply, .None)
+        c.ask(account, .SendText { conversation: chat, topic, body, request, reply_to })
+    } else {
+        c.ask(account, .SendMedia { conversation: chat, topic, files, caption: body, request })
+    }
+}
+
+/// Sends the label of a bot button. The draft stays.
+fn Core.send_keyboard(mut c: Core, text: str, now: i64) {
+    let body = text.trim().clone()
+    if body.is_empty() || c.pane.editing is .Some(_) || !c.can_write(c.pane) { return }
+    let .Some(chat) = c.pane.chat.clone() else { return }
+    let .Some(i) = c.pane_at() else { return }
+    let topic = c.pane.topic
+    let .Some(request) = c.begin_send(i, chat, .Compose { topic, body: body.clone(), files: [] }, now) else { return }
+    if c.inboxes[i].note_at(chat) is .Some(n) {
+        let once = if c.inboxes[i].notes[n].keyboard is .Some(k) { k.one_time } else { false }
+        if once { c.inboxes[i].notes[n].keyboard = .None }
+    }
+    c.ask(c.pane.account, .SendText { conversation: chat, topic, body, request, reply_to: .None })
+}
+
+/// Why the command line cannot send.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    NoText
+    NoAccount
+    NoChat
+    HasTopics
+    ReadOnly
+    NotLinked
+    Busy
+}
+
+/// The send of the command line: no pane, no draft, and no read state changes.
+/// The answer comes in `take_answers` with the request number that this gives.
+pub fn Core.control_send(mut c: Core, account: Option<tw.Account>, chat: str, text: str, now: i64) -> Result<u64, Refusal> {
+    let body = text.trim().clone()
+    if body.is_empty() { return .Err(.NoText) }
+    let .Some(who) = account else { return .Err(.NoAccount) }
+    let .Some(i) = c.at(who) else { return .Err(.NoAccount) }
+    let .Some(j) = c.inboxes[i].chat_at(chat) else { return .Err(.NoChat) }
+    if c.inboxes[i].chats[j].placeholder || !c.inboxes[i].session || retained_slot(chat) is .Some(_) { return .Err(.NoChat) }
+    if c.inboxes[i].chats[j].topics { return .Err(.HasTopics) }
+    if !c.inboxes[i].chats[j].writable { return .Err(.ReadOnly) }
+    if !c.inboxes[i].linked() || !c.inboxes[i].caps.sends_text { return .Err(.NotLinked) }
+    let .Some(request) = c.begin_send(i, chat, .Control, now) else { return .Err(.Busy) }
+    c.ask(who, .SendText { conversation: chat.clone(), topic: .None, body, request, reply_to: .None })
+    .Ok(request)
+}
+
+fn Core.retry_send(mut c: Core, id: str, now: i64) {
+    if !c.can_write(c.pane) { return }
+    let .Some(chat) = c.pane.chat.clone() else { return }
+    let .Some(at) = c.open_thread(c.pane) else { return }
+    let .Some(r) = c.row_at(c.pane, id) else { return }
+    let row = c.inboxes[at.0].threads[at.1].rows[r].clone()
+    if !row.outbound || !(row.delivery is .Failed) { return }
+    let .Some(request) = c.begin_send(at.0, chat, .Retry { message: id.clone() }, now) else { return }
+    c.inboxes[at.0].threads[at.1].rows[r].delivery = .Pending
+    if c.pane.compose == row.body { c.pane.compose = "" }
+    c.error = .None
+    c.ask(c.pane.account, .Resend { conversation: chat, message: id.clone(), request })
+}
+
+fn Inbox.take_send(mut b: Inbox, chat: str, request: u64) -> Option<Send> {
+    let at = b.sends.find_index { s => s.request == request && s.chat == chat }
+    match at {
+        .Some(k) => .Some(b.sends.swap_remove(k) catch { std.NotFound {} => return .None })
+        .None => .None
+    }
+}
+
+/// Clears the text that went out, when the user did not change it.
+fn Core.clear_sent(mut c: Core, i: u64, chat: str, topic: Option<tw.Topic>, body: str, files: Vec<tw.Outgoing>) {
+    if c.is_open_thread(c.inboxes[i].account, chat, topic) && c.pane.editing is .None && c.pane.compose.trim() == body { c.pane.compose = "" }
+    if c.inboxes[i].draft_at(chat, topic) is .Some(d) {
+        if c.inboxes[i].drafts[d].text.trim() == body { c.inboxes[i].drafts[d].text = "" }
+        keep(mut c.inboxes[i].drafts[d].files) { f => !files.contains(f) }
+        c.inboxes[i].drafts[d].refused = ""
+    }
+}
+
+fn Core.send_accepted(mut c: Core, i: u64, chat: str, request: u64, now: i64) {
+    let .Some(s) = c.inboxes[i].take_send(chat, request) else { return }
+    let late = s.expired is .Some(_)
+    match s.kind {
+        .Compose { topic, body, files } => c.clear_sent(i, chat, topic, body, files)
+        .Retry { message } => if late { c.set_delivery(i, chat, message, .Sent, now) }
+        .Control => c.answers.push((request, .Done))
+    }
+    if late {
+        c.timed_out.retain { t => t.request != request }
+        if c.timeout_shown { c.show_timeouts() }
+    }
+}
+
+fn Core.send_rejected(mut c: Core, i: u64, chat: str, request: u64, now: i64) {
+    let .Some(s) = c.inboxes[i].take_send(chat, request) else { return }
+    if s.expired is .Some(_) { return }
+    let account = c.inboxes[i].account
+    let why = "${account.kind.name()} did not accept the message."
+    match s.kind {
+        .Compose { topic, body, .. } => {
+            if !body.is_empty() {
+                let d = c.inboxes[i].ensure_draft(chat, topic)
+                c.inboxes[i].drafts[d].refused = body.clone()
+            }
+            let next = c.resend_hint(account, chat, topic, false)
+            c.set_error("Message not sent.", why, next)
+        }
+        .Retry { message } => {
+            c.set_delivery(i, chat, message, .Failed, now)
+            let topic: Option<tw.Topic> = if c.inboxes[i].message_at(chat, message) is .Some(at) { c.inboxes[i].threads[at.0].topic } else { .None }
+            let next = c.resend_hint(account, chat, topic, true)
+            c.set_error("Message not sent.", why, next)
+        }
+        .Control => c.answers.push((request, .NotSent))
+    }
+}
+
+fn Core.chat_title(c: Core, account: tw.Account, chat: str) -> str {
+    if c.find_chat(account, chat) is .Some(r) { c.chat(r).title.clone() } else { chat.clone() }
+}
+
+fn Core.resend_hint(c: Core, account: tw.Account, chat: str, topic: Option<tw.Topic>, retry: bool) -> str {
+    let open = c.is_open_thread(account, chat, topic)
+    if retry { return if open { "Press Retry to send it again." } else { "Open ${c.chat_title(account, chat)} and press Retry to send it again." } }
+    if open { "The text is still in the compose field. Send it again." }
+    else { "The text is in the draft of ${c.chat_title(account, chat)}. Send it again." }
+}
+
+/// Ends the sends that waited too long.
+fn Core.expire_sends(mut c: Core, now: i64) {
+    let new: Vec<TimedOut> = []
+    let failed: Vec<(u64, str, str)> = []
+    for i in 0..c.inboxes.len() {
+        keep(mut c.inboxes[i].unconfirmed) { u => now - u.at < SEND_TIMEOUT_MS }
+        keep(mut c.inboxes[i].sends) { s => if s.expired is .Some(at) { now - at < EXPIRED_KEEP_MS } else { true } }
+        for k in 0..c.inboxes[i].sends.len() {
+            let s = c.inboxes[i].sends[k].request
+            if c.inboxes[i].sends[k].expired is .Some(_) || now - c.inboxes[i].sends[k].since < SEND_TIMEOUT_MS { continue }
+            c.inboxes[i].sends[k].expired = .Some(now)
+            let chat = c.inboxes[i].sends[k].chat.clone()
+            let account = c.inboxes[i].account
+            match c.inboxes[i].sends[k].kind.clone() {
+                .Compose { topic, .. } => new.push(TimedOut { account, chat, topic, request: s, retry: false })
+                .Retry { message } => {
+                    let topic: Option<tw.Topic> = if c.inboxes[i].message_at(chat, message) is .Some(at) { c.inboxes[i].threads[at.0].topic } else { .None }
+                    failed.push((i, chat.clone(), message))
+                    new.push(TimedOut { account, chat, topic, request: s, retry: true })
+                }
+                .Control => c.answers.push((s, .Unknown))
+            }
+        }
+    }
+    for f in failed { c.set_delivery(f.0, f.1, f.2, .Failed, now) }
+    if new.is_empty() { return }
+    if !c.timeout_shown { c.timed_out = [] }
+    c.timed_out.append_move(move new)
+    c.show_timeouts()
+}
+
+fn Core.show_timeouts(mut c: Core) {
+    if c.timed_out.is_empty() {
+        c.error = .None
+        c.timeout_shown = false
+        return
+    }
+    if c.timed_out.len() == 1 {
+        let t = c.timed_out[0].clone()
+        let next = c.resend_hint(t.account, t.chat, t.topic, t.retry)
+        c.set_error("Message not sent.", "${t.account.kind.name()} did not answer in time.", next)
+    } else {
+        let names: Vec<str> = ["${c.chat_title(t.account, t.chat)} (${t.account.kind.name()})" for t in c.timed_out]
+        let n = c.timed_out.len()
+        c.set_error("$n messages not sent.", "No answer in time for ${std.text.join(names, ", ")}.", "Each text is still in its chat. Send it again, or press Retry.")
+    }
+    c.timeout_shown = true
+}
+
+/// The hint of the card names the open chat, so it changes with the selection.
+fn Core.sync_timeouts(mut c: Core) {
+    if c.timeout_shown && c.error is .None { c.timeout_shown = false }
+    if c.timeout_shown { c.show_timeouts() }
+}
+
+/// The message that a pane edits.
+pub fn Core.edited(c: Core, p: Pane) -> Option<u64> {
+    match p.editing {
+        .Some(e) => c.row_at(p, e.message)
+        .None => .None
+    }
+}
+
+fn Core.begin_edit(mut c: Core, id: str) {
+    if !c.actions(c.pane.account).edit { return }
+    let .Some(r) = c.row_at(c.pane, id) else { return }
+    if !can_edit(c.rows(c.pane)[r]) { return }
+    let body = c.rows(c.pane)[r].body.clone()
+    let draft = match c.pane.editing {
+        .Some(e) => e.draft.clone()
+        .None => c.pane.compose.clone()
+    }
+    c.pane.reply = .None
+    c.pane.editing = .Some(Edit { message: id.clone(), draft })
+    c.pane.compose = body
+    c.focus_compose = true
+}
+
+fn Core.cancel_edit(mut c: Core) {
+    let old = std.mem.replace(mut c.pane.editing, .None)
+    if old is .Some(e) { c.pane.compose = e.draft.clone() }
+}
+
+fn Core.save_edit(mut c: Core) {
+    let body = c.pane.compose.trim().clone()
+    let .Some(r) = c.edited(c.pane) else {
+        c.cancel_edit()
+        return
+    }
+    if body.is_empty() { return }
+    let row = c.rows(c.pane)[r].clone()
+    c.cancel_edit()
+    if row.body.trim() == body { return }
+    c.error = .None
+    c.ask(c.pane.account, .Edit { conversation: row.conversation, message: row.id, body })
+}
+
+fn Core.add_files(mut c: Core, files: Vec<tw.Outgoing>, refused: bool) {
+    let .Some(chat) = c.pane.chat.clone() else { return }
+    let .Some(i) = c.pane_at() else { return }
+    if !c.inboxes[i].linked() || !c.inboxes[i].caps.sends_media {
+        c.attach_note = "This account cannot send photos or videos."
+        return
+    }
+    let note = if refused { "Only photos and videos can be attached." } else { "" }
+    if !files.is_empty() {
+        let d = c.inboxes[i].ensure_draft(chat, c.pane.topic)
+        for f in files {
+            if c.inboxes[i].drafts[d].files.contains(f) { continue }
+            if c.inboxes[i].drafts[d].files.len() >= MAX_ATTACHMENTS {
+                note = "30 files at most in one send."
+                break
+            }
+            c.inboxes[i].drafts[d].files.push(f.clone())
+        }
+    }
+    c.attach_note = note
+}
+
+fn Core.remove_file(mut c: Core, at: u64) {
+    c.attach_note = ""
+    let .Some(chat) = c.pane.chat.clone() else { return }
+    let .Some(i) = c.pane_at() else { return }
+    let .Some(d) = c.inboxes[i].draft_at(chat, c.pane.topic) else { return }
+    if at < c.inboxes[i].drafts[d].files.len() { let _ = c.inboxes[i].drafts[d].files.try_remove(at) }
+}
+
+/// The text of the compose field changed.
+fn Core.set_draft(mut c: Core, text: str, now: i64) {
+    if c.pane.chat is .None { return }
+    c.pane.compose = text.clone()
+    if c.prefs.send_typing { c.type_state(now) }
+    c.ask_members()
+}
+
+/// Tells the other side that the user types, one time each 5 s, or stopped.
+fn Core.type_state(mut c: Core, now: i64) {
+    let .Some(chat) = c.pane.chat.clone() else { return }
+    let .Some(i) = c.pane_at() else { return }
+    if c.pane.editing is .Some(_) || !c.inboxes[i].caps.typing || !c.can_write(c.pane) || c.topic_closed(c.pane) { return }
+    let here = Viewed { account: c.pane.account, chat, topic: c.pane.topic }
+    let same = if c.typing_sent is .Some(t) { t.0 == here } else { false }
+    if c.pane.compose.trim().is_empty() {
+        if same { c.stop_typing(now) }
+        return
+    }
+    let recent = if c.typing_sent is .Some(t) { now - t.1 < TYPING_EVERY_MS } else { false }
+    if same && recent { return }
+    c.ask(here.account, .SetTyping { conversation: here.chat.clone(), topic: here.topic, typing: true })
+    c.typing_sent = .Some((move here, now))
+}
+
+fn Core.stop_typing(mut c: Core, now: i64) {
+    let old = std.mem.replace(mut c.typing_sent, .None)
+    let .Some(t) = old else { return }
+    if now - t.1 >= TYPING_SHOW_MS { return }
+    c.ask(t.0.account, .SetTyping { conversation: t.0.chat.clone(), topic: t.0.topic, typing: false })
+}
+
+/// Asks for the people of a group, one time, when the text has an "@".
+fn Core.ask_members(mut c: Core) {
+    if !c.pane.compose.contains("@") { return }
+    let .Some(r) = c.open_chat(c.pane) else { return }
+    if !c.chat(r).group || !c.inboxes[r.inbox].linked() || !c.inboxes[r.inbox].caps.mentions { return }
+    let id = c.chat(r).id.clone()
+    let n = c.inboxes[r.inbox].ensure_note(id)
+    if c.inboxes[r.inbox].notes[n].members_asked || c.inboxes[r.inbox].notes[n].members is .Some(_) { return }
+    c.inboxes[r.inbox].notes[n].members_asked = true
+    c.ask(c.pane.account, .LoadMembers { conversation: id })
+}
+
+fn Core.begin_reply(mut c: Core, id: str) {
+    if !c.actions(c.pane.account).reply || c.row_at(c.pane, id) is .None { return }
+    c.cancel_edit()
+    c.pane.reply = .Some(id.clone())
+    c.focus_compose = true
+}
+
+fn Core.delete(mut c: Core, id: str, for_everyone: bool) {
+    let actions = c.actions(c.pane.account)
+    let .Some(r) = c.row_at(c.pane, id) else { return }
+    let row = c.rows(c.pane)[r].clone()
+    let allowed = if for_everyone { actions.delete_for_everyone && row.outbound } else { actions.delete_for_me }
+    if !allowed { return }
+    if c.pane.reply == .Some(id.clone()) { c.pane.reply = .None }
+    c.ask(c.pane.account, .Delete { conversation: row.conversation, message: id.clone(), for_everyone })
+}
+
+fn Core.react(mut c: Core, id: str, emoji: str, add: bool) {
+    let actions = c.actions(c.pane.account)
+    if !actions.react || emoji.is_empty() || emoji.len() > MAX_EMOJI_BYTES { return }
+    let .Some(at) = c.open_thread(c.pane) else { return }
+    let .Some(r) = c.row_at(c.pane, id) else { return }
+    tw.toggle_reaction(mut c.inboxes[at.0].threads[at.1].rows[r].reactions, emoji, add, actions.one_reaction)
+    let conversation = c.inboxes[at.0].threads[at.1].chat.clone()
+    c.ask(c.pane.account, .React { conversation, message: id.clone(), emoji: emoji.clone(), add })
+}
+
+fn Core.forwardable(c: Core, id: str) -> bool {
+    if !c.actions(c.pane.account).forward { return false }
+    if c.row_at(c.pane, id) is .Some(r) { can_forward(c.rows(c.pane)[r]) } else { false }
+}
+
+fn Core.toggle_selected(mut c: Core, id: str) {
+    if !c.forwardable(id) { return }
+    if c.pane.selected.contains(id) { c.pane.selected.retain { s => s != id } } else { c.pane.selected.push(id.clone()) }
+}
+
+fn Core.open_forward(mut c: Core, message: Option<str>) {
+    let .Some(from) = c.pane.chat.clone() else { return }
+    let ids: Vec<str> = match message {
+        .Some(id) => [id.clone()]
+        .None => c.pane.selected.clone()
+    }
+    for id in ids {
+        if !c.forwardable(id) { return }
+    }
+    if ids.is_empty() { return }
+    c.forward = .Some(Forward { account: c.pane.account, from, messages: ids })
+}
+
+fn Core.forward_to(mut c: Core, chat: str) {
+    let .Some(f) = c.forward.clone() else { return }
+    let .Some(r) = c.find_chat(f.account, chat) else { return }
+    if c.chat(r).placeholder || retained_slot(chat) is .Some(_) { return }
+    if c.chat(r).topics {
+        c.forward = .Some(Forward { topic_chat: .Some(chat.clone()), ..f })
+        return
+    }
+    c.send_forward(chat, .Chat)
+}
+
+fn Core.forward_to_topic(mut c: Core, move to: tw.ForwardTo) {
+    let .Some(f) = c.forward.clone() else { return }
+    let .Some(chat) = f.topic_chat.clone() else { return }
+    let .Some(i) = c.at(f.account) else { return }
+    match to {
+        .Topic(topic) => {
+            let open = c.forward_topics(f).any { t => c.inboxes[i].topics[t].topic == topic }
+            if open { c.send_forward(chat, .Topic(topic)) }
+        }
+        .New(name) => {
+            let clean = name.trim().clone()
+            if !clean.is_empty() { c.send_forward(chat, .New(clean)) }
+        }
+        .Chat => ()
+    }
+}
+
+fn Core.send_forward(mut c: Core, to: str, move topic: tw.ForwardTo) {
+    let old = std.mem.replace(mut c.forward, .None)
+    let .Some(f) = old else { return }
+    c.pane.selected = []
+    c.ask(f.account, .Forward { from: f.from.clone(), messages: f.messages.clone(), to: to.clone(), topic: move topic })
+}
+
+fn Core.press_button(mut c: Core, id: str, data: str) {
+    let .Some(chat) = c.pane.chat.clone() else { return }
+    if c.row_at(c.pane, id) is .None { return }
+    c.button_notice = .None
+    c.pressed = .Some(Pressed { account: c.pane.account, message: id.clone(), data: data.clone() })
+    c.ask(c.pane.account, .PressButton { conversation: chat, message: id.clone(), data: data.clone() })
+}

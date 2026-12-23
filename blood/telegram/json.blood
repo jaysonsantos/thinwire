@@ -1,0 +1,101 @@
+/// Safe reads of TDLib JSON, and the start of a request. A field that is missing or has another
+/// type reads as empty: a line of TDLib never ends the program.
+namespace telegram
+
+/// A field of an object.
+priv fn field(n: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { n } {
+    let .Some(found) = n.get(key) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+/// The `@type` of an object, or "".
+priv fn kind_of(n: std.json.DocNode) -> str { text_of(n, "@type") }
+
+/// The `@type` of a field that holds an object, or "".
+priv fn kind_at(n: std.json.DocNode, key: str) -> str {
+    let .Some(found) = field(n, key) else { return "" }
+    kind_of(found)
+}
+
+priv fn text_of(n: std.json.DocNode, key: str) -> str {
+    let .Some(found) = field(n, key) else { return "" }
+    found.as_str() ?? ""
+}
+
+/// A number. TDLib writes a number of 64 bits as text.
+priv fn number_of(n: std.json.DocNode, key: str) -> i64 {
+    let .Some(found) = field(n, key) else { return 0 }
+    as_number(found)
+}
+
+priv fn as_number(n: std.json.DocNode) -> i64 {
+    if n.as_i64() is .Some(value) { return value }
+    let .Some(text) = n.as_str() else { return 0 }
+    parse_number(text) ?? 0
+}
+
+/// A number with an optional "-" and digits only.
+priv fn parse_number(text: str) -> Option<i64> {
+    let digits = if text.starts_with("-") { 1 } else { 0 }
+    if text.len() == digits { return .None }
+    for i in digits..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return .None }
+    }
+    let value = std.text.parse_i64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(value)
+}
+
+/// A number that is 0 when it is negative or too large.
+priv fn size_of(n: std.json.DocNode, key: str) -> u32 { to_size(number_of(n, key)) }
+
+priv fn to_size(value: i64) -> u32 {
+    if value < 0 || value > 4294967295 { 0 } else { value.to_u32() }
+}
+
+priv fn flag_of(n: std.json.DocNode, key: str) -> bool {
+    let .Some(found) = field(n, key) else { return false }
+    found.as_bool() ?? false
+}
+
+/// Calls `f` with each object of an array field. TDLib writes null for a message that it does not have.
+priv fn each(n: std.json.DocNode, key: str, f: std.json.DocNode -> ()) {
+    let .Some(list) = field(n, key) else { return }
+    each_in(list, f)
+}
+
+/// Calls `f` with each element of an array.
+priv fn each_in(list: std.json.DocNode, f: std.json.DocNode -> ()) {
+    if !list.is_array() { return }
+    let it = list.elems()
+    while it.next(list) is .Some(row) {
+        if !row.is_null() { f(row) }
+    }
+}
+
+/// A request with its `@type`. `send` ends the object.
+priv fn request(kind: str) -> std.json.Writer {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("@type", kind)
+    w
+}
+
+/// Opens an object field with its `@type`. The caller ends the object.
+priv fn begin(mut w: std.json.Writer, key: str, kind: str) {
+    w.key(key)
+    w.begin_object()
+    w.field_str("@type", kind)
+}
+
+/// An object field that has only its `@type`.
+priv fn tag(mut w: std.json.Writer, key: str, kind: str) {
+    begin(mut w, key, kind)
+    w.end_object()
+}
+
+priv fn numbers(mut w: std.json.Writer, key: str, values: Vec<i64>) {
+    w.key(key)
+    w.begin_array()
+    for value in values { w.i64(value) }
+    w.end_array()
+}

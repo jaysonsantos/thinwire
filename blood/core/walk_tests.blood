@@ -1,0 +1,179 @@
+/// A random user and a random service against the real core.
+namespace core
+
+const TEXTS: [str; 5] = ["hi", "", "See @", "long text with a word", "👍"]
+
+/// Half of the time the open chat, so that most steps meet a loaded message.
+fn any_chat(mut t: std.Tape, open: str) -> str {
+    if !open.is_empty() && t.bool() { return open.clone() }
+    let ids: [str; 6] = [ADA, BOOK_CLUB, MILO, NORA, CAMP, SLACK_GENERAL]
+    ids[t.pick(6)].clone()
+}
+
+fn any_message(mut t: std.Tape, chat: str) -> str { "$chat:${t.pick(5)}" }
+
+fn any_account(mut t: std.Tape) -> tw.Account { tw.Account { kind: tw.KINDS[t.pick(5)], slot: t.pick(2).to_u8() } }
+
+fn any_topic(mut t: std.Tape) -> Option<tw.Topic> { if t.bool() { .Some(.Forum(t.pick(3).to_i64() + 1)) } else { .None } }
+
+fn any_intent(mut t: std.Tape, open: str, mut story: Vec<str>) -> Intent {
+    let chat = any_chat(mut t, open)
+    let message = any_message(mut t, chat)
+    let kind = t.pick(44)
+    if kind is 0 | 1 | 3 | 4 && t.pick(12) != 0 { kind = 28 }
+    story.push("i$kind ${message.replace("telegram:demo-", "")}")
+    match kind {
+        0 => .SelectAccount(any_account(mut t))
+        1 => .SelectAll
+        2 => .AddAccount(tw.KINDS[t.pick(5)])
+        3 => .RemoveAccount(any_account(mut t))
+        4 => .UnlinkAccount(any_account(mut t))
+        5 => .MoveAccount { account: any_account(mut t), up: t.bool() }
+        6 | 7 | 8 => .SelectChat { row: chat }
+        9 => .JumpToChat { account: any_account(mut t), chat }
+        10 => .SelectTopic { chat, topic: .Forum(t.pick(3).to_i64() + 1) }
+        11 => .CloseTopic
+        12 => .MoveInbox { down: t.bool() }
+        13 => .SetSearch(TEXTS[t.pick(5)].clone())
+        14 | 15 => .SetDraft(TEXTS[t.pick(5)].clone())
+        16 | 17 => .SendDraft
+        18 => .Retry { message }
+        19 | 20 => .LoadOlder
+        21 => .ReplyTo { message }
+        22 => .JumpToMessage { message }
+        23 => .OpenFound { account: any_account(mut t), chat, topic: any_topic(mut t), message }
+        24 => .Delete { message, for_everyone: t.bool() }
+        25 => .React { message, emoji: "👍", add: t.bool() }
+        26 => .Edit { message }
+        27 => .CancelEdit
+        28 | 29 => .Select { message }
+        30 => .OpenForward { message: .None }
+        31 => .ForwardTo { chat }
+        32 => .ForwardToNew { name: TEXTS[t.pick(5)].clone() }
+        33 => .SetMute { account: any_account(mut t), id: chat, muted: t.bool() }
+        34 => .OpenSplit(any_account(mut t))
+        35 => .CloseSplit
+        36 => .FocusOther
+        37 => .WindowFocus(t.bool())
+        38 => .SeenNewest
+        39 => .OpenNotification { account: any_account(mut t), chat, topic: any_topic(mut t) }
+        40 => .OpenGate(tw.KINDS[t.pick(5)])
+        41 => .AcceptGate(tw.KINDS[t.pick(5)])
+        42 => .CloseGate(tw.KINDS[t.pick(5)])
+        _ => .SetFind(TEXTS[t.pick(5)].clone())
+    }
+}
+
+fn any_event(mut t: std.Tape, now: i64, open: str, mut story: Vec<str>) -> tw.Event {
+    let chat = any_chat(mut t, open)
+    let id = any_message(mut t, chat)
+    let kind = t.pick(20)
+    // The end of a session hides the rest, so it is rare.
+    if kind is 8 | 9 | 10 | 18 && t.pick(12) != 0 { kind = 0 }
+    story.push("e$kind ${id.replace("telegram:demo-", "")}")
+    match kind {
+        0 | 1 | 2 | 3 => {
+            let m = tw.Message { conversation: chat, id, sender: "Ada", body: TEXTS[t.pick(5)].clone(), outbound: t.pick(4) == 0, sent_at: now / 1000 - t.pick(5000).to_i64() }
+            m.arrival = if t.bool() { .Live } else { .History }
+            m.topic = any_topic(mut t)
+            m.delivery = [tw.Delivery.Sent, tw.Delivery.Pending, tw.Delivery.Failed, tw.Delivery.Read][t.pick(4)]
+            .Message { message: m }
+        }
+        4 => .Removed { conversation: chat, messages: [id] }
+        5 => .ChatRemoved { conversation: chat }
+        6 | 7 => {
+            let row = row(.Telegram, chat, TEXTS[t.pick(5)], "text", t.pick(6).to_i64(), t.bool())
+            row.unread = t.pick(4).to_u32()
+            row.topics = chat == CAMP && t.bool()
+            row.last_at = now / 1000 - t.pick(500).to_i64()
+            .Chat { chat: row }
+        }
+        8 => .SessionEnded
+        9 => .Link { state: [tw.LinkState.Unlinked, tw.LinkState.Linking, tw.LinkState.Linked][t.pick(3)] }
+        10 => .Helper { state: [tw.HelperState.Running, tw.HelperState.Restarting, tw.HelperState.Stopped(.Crashed), tw.HelperState.Missing][t.pick(4)] }
+        11 => .HistoryLoaded { conversation: chat, cursor: .None }
+        12 => .OlderLoaded { conversation: chat, topic: any_topic(mut t), before: id, more: t.bool(), note: .None, cursor: .None }
+        13 => .SendAccepted { conversation: chat, request: t.pick(8) }
+        14 => .SendRejected { conversation: chat, request: t.pick(8) }
+        15 => .Delivery { conversation: chat, message: id, delivery: [tw.Delivery.Sent, tw.Delivery.Failed][t.pick(2)] }
+        16 => .Typing { conversation: chat, topic: .None, who: "ada", sender: "Ada", typing: t.bool() }
+        17 => .Topic { topic: topic_row(t.pick(3).to_i64() + 1, "Trail", t.pick(3).to_u32(), 5, t.bool()) }
+        18 => .LoginPhase { phase: [tw.LoginPhase.NeedPhone, tw.LoginPhase.NeedCode, tw.LoginPhase.Ready, tw.LoginPhase.Failed][t.pick(4)] }
+        _ => .Qr { code: "qr", generation: t.pick(3) }
+    }
+}
+
+/// The first rule that does not hold, or none.
+fn broken_rule(c: Core, now: i64) -> str {
+    if c.at(c.pane.account) is .None { return "the pane has an account" }
+    if c.other is .Some(p) {
+        if c.at(p.account) is .None { return "the other pane has an account" }
+        if !p.compose.is_empty() && p.editing is .None { return "the text of the other pane is a draft" }
+    }
+    if c.pane.chat is .None && (!c.pane.compose.is_empty() || c.pane.topic is .Some(_)) { return "no chat, no text" }
+    let rows = c.rows(c.pane)
+    if !c.pane.selected.all({ id => rows.any({ m => m.id == id }) }) { return "a selected message is loaded" }
+    if c.pane.reply is .Some(id) && !rows.any({ m => m.id == id }) { return "the answered message is loaded" }
+    if c.pane.editing is .Some(e) && !rows.any({ m => m.id == e.message }) { return "the edited message is loaded" }
+    for b in c.inboxes {
+        for i in 0..b.chats.len() {
+            if b.chat_at(b.chats[i].id) != .Some(i) { return "one row for a chat" }
+        }
+        for i in 0..b.sends.len() {
+            for j in 0..i {
+                if b.sends[i].expired is .None && b.sends[j].expired is .None && b.sends[i].chat == b.sends[j].chat { return "one send for a chat" }
+            }
+        }
+        if !b.session && (!b.sends.is_empty() || !b.typing.is_empty()) { return "no session, no send" }
+        for th in b.threads {
+            for r in 1..th.rows.len() {
+                if th.rows[r - 1].sent_at > th.rows[r].sent_at { return "messages in time order" }
+            }
+        }
+    }
+    if c.viewed is .Some(v) {
+        if !c.window_focused { return "a window with no focus views nothing" }
+        if c.pane.account != v.account || c.pane.chat != .Some(v.chat.clone()) { return "the viewed thread is open" }
+    }
+    for l in c.linkers {
+        if !l.qr.is_empty() && !(l.accepted && l.gate is .Pair) { return "no code before the gate" }
+    }
+    let list = c.list(c.pane)
+    if c.pane.all {
+        for i in 1..list.len() {
+            if c.chat(list[i - 1]).last_at < c.chat(list[i]).last_at { return "the newest chat is first" }
+        }
+    }
+    if c.next_wake() is .Some(at) && at <= now { return "the next wake is later" }
+    ""
+}
+
+test "any user and any service leave the core in order" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let c = two_chats()
+    link(mut c, .Slack, [row(.Slack, SLACK_GENERAL, "#general", "Lunch", 1, true)])
+    let camp = row(.Telegram, CAMP, "Camp", "Ridge", 5, true)
+    camp.topics = true
+    tell(mut c, .Telegram, .Chat { chat: camp })
+    tell(mut c, .Telegram, .Topic { topic: topic_row(1, "General", 1, 5, false) })
+    let now = T0
+    let story: Vec<str> = []
+    for _ in 0..40 + t.pick(80) {
+        now += t.pick(4).to_i64() * 2_500 + 1
+        let open = c.pane.chat ?? ""
+        if t.pick(5) < 3 {
+            let account = if t.pick(4) == 0 { any_account(mut t) } else { tw.first(.Telegram) }
+            c.apply(tw.Tell { account, event: any_event(mut t, now, open, mut story) }, now)
+        } else { c.dispatch(any_intent(mut t, open, mut story), now) }
+        c.tick(now)
+        let rule = broken_rule(c, now)
+        if !rule.is_empty() {
+            while story.len() > 7 { let _ = story.try_remove(0) }
+            std.test.fail_msg("$rule: ${std.text.join(story, "; ")}")
+        }
+        let _ = c.take_asks()
+        let _ = c.take_notes()
+        let _ = c.take_answers()
+    }
+    assert broken_rule(c, now).is_empty()
+}

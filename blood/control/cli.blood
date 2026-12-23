@@ -1,0 +1,266 @@
+namespace control
+
+/// What a command line asks for.
+@derive(Eq)
+pub enum Action {
+    /// Print `USAGE`.
+    Help
+    /// Send one request. A picture goes to `file`.
+    Ask { command: Command, file: str }
+    /// Run the MCP server on stdin and stdout.
+    Mcp
+}
+
+@derive(Eq)
+pub struct Invocation {
+    pub action: Action
+    pub json: bool = false
+    /// The path of the `instance.lock` of the app, or empty for the default one.
+    pub instance: str = ""
+}
+
+@derive(Eq)
+pub enum Parsed {
+    /// No command: start the app.
+    App
+    Run { invocation: Invocation }
+    /// A wrong command line: print the text to stderr and exit with 2.
+    Wrong { text: str }
+}
+
+struct Usage { text: str }
+
+struct Args {
+    list: Vec<str>
+    at: u64 = 0
+}
+
+fn Args.next(mut a: Args) -> Option<str> {
+    if a.at >= a.list.len() { return .None }
+    a.at += 1
+    .Some(a.list[a.at - 1].clone())
+}
+
+fn Args.value(mut a: Args, flag: str) -> str fails { Usage } { a.next() ?? fail Usage { text: "${flag} needs a value." } }
+
+fn Args.number(mut a: Args, flag: str) -> i64 fails { Usage } {
+    std.text.parse_i64(a.value(flag)?) ?? fail Usage { text: "${flag} needs a number." }
+}
+
+/// Reads the arguments after the program name. An option as the first argument is for the app. A
+/// word that is no command is a typing error, and it must not start the app.
+pub fn parse_args(args: Vec<str>) -> Parsed {
+    if args.is_empty() { return .App }
+    let rest = Args { list: args.clone(), at: 1 }
+    let invocation = match args[0] {
+        "status" | "chats" | "messages" | "screenshot" | "send" | "mcp" | "help" | "--help" | "-h" => try parse_command(args[0], mut rest)
+        "ui" => try parse_ui(mut rest)
+        _ => {
+            if args[0].starts_with("-") { return .App }
+            return .Wrong { text: "Unknown command: ${args[0]}\n\n${USAGE}" }
+        }
+    }
+    match move invocation {
+        .Ok(invocation) => .Run { invocation }
+        .Err(wrong) => .Wrong { text: "${wrong.text}\n\n${USAGE}" }
+    }
+}
+
+fn parse_command(name: str, mut args: Args) -> Invocation fails { Usage } {
+    let out = Invocation { action: .Help }
+    let account: Option<str> = .None
+    let chat: Option<str> = .None
+    let limit: Option<u32> = .None
+    let file = ""
+    let body: Option<str> = .None
+    let options = true
+    let reads = name == "chats" || name == "messages"
+    while args.next() is .Some(arg) {
+        if name == "send" && body is .None {
+            if options && arg == "--" {
+                options = false
+                continue
+            }
+            if !options || !arg.starts_with("-") {
+                body = .Some(arg.clone())
+                continue
+            }
+        }
+        if arg == "--json" { out.json = true }
+        else if arg == "--instance" { out.instance = args.value(arg)? }
+        else if arg == "--account" && (reads || name == "send") { account = .Some(args.value(arg)?) }
+        else if arg == "--chat" && (name == "messages" || name == "send") { chat = .Some(args.value(arg)?) }
+        else if arg == "--limit" && reads {
+            let n = args.number(arg)?
+            if n < 0 || n > std.u32.MAX.to_i64() { fail Usage { text: "--limit needs a number." } }
+            limit = .Some(n.to_u32())
+        }
+        else if name == "screenshot" && file.is_empty() && !arg.starts_with("--") { file = arg.clone() }
+        else { fail Usage { text: "Unknown argument: ${arg}" } }
+    }
+    out.action = match name {
+        "status" => ask(.Status)
+        "chats" => ask(.Chats { account, limit })
+        "messages" => {
+            if account is .None || chat is .None { fail Usage { text: "messages needs --account and --chat." } }
+            ask(.Messages { account: account ?? "", chat: chat ?? "", limit })
+        }
+        "send" => {
+            if account is .None || chat is .None || body is .None { fail Usage { text: "send needs --account, --chat, and the text." } }
+            ask(.Send { account: account ?? "", chat: chat ?? "", text: body ?? "" })
+        }
+        "screenshot" => .Ask { command: .Screenshot, file: if file.is_empty() { "thinwire.png" } else { file } }
+        "mcp" => .Mcp
+        _ => .Help
+    }
+    out
+}
+
+fn ask(move command: Command) -> Action { .Ask { command, file: "" } }
+
+fn parse_ui(mut args: Args) -> Invocation fails { Usage } {
+    let sub = args.next() ?? fail Usage { text: "ui needs a command: tree, click, type, key, or scroll." }
+    if sub != "tree" && sub != "click" && sub != "type" && sub != "key" && sub != "scroll" { fail Usage { text: "Unknown ui command: ${sub}" } }
+    let out = Invocation { action: .Help }
+    let target = Target {}
+    let word: Option<str> = .None
+    let into: Option<str> = .None
+    let button: Option<str> = .None
+    let modifiers: Vec<str> = []
+    let dx: i32 = 0
+    let dy: i32 = 0
+    let aims = sub != "tree" && sub != "key"
+    while args.next() is .Some(arg) {
+        if arg == "--json" { out.json = true }
+        else if arg == "--instance" { out.instance = args.value(arg)? }
+        else if arg == "--id" && aims {
+            let n = args.number(arg)?
+            if n < 0 { fail Usage { text: "--id is 0 or more." } }
+            target.id = .Some(n.to_u64())
+        }
+        else if arg == "--index" && aims {
+            let n = args.number(arg)?
+            if n < 0 || n > std.u32.MAX.to_i64() { fail Usage { text: "--index is 0 or more." } }
+            target.index = .Some(n.to_u32())
+        }
+        else if arg == "--button" && sub == "click" { button = .Some(args.value(arg)?) }
+        else if arg == "--into" && sub == "type" { into = .Some(args.value(arg)?) }
+        else if sub == "key" && (arg == "--ctrl" || arg == "--shift" || arg == "--alt" || arg == "--command") { modifiers.push(arg[2..].clone()) }
+        else if arg == "--dx" && sub == "scroll" { dx = points(arg, args.number(arg)?)? }
+        else if arg == "--dy" && sub == "scroll" { dy = points(arg, args.number(arg)?)? }
+        else if sub != "tree" && word is .None && !arg.starts_with("--") { word = .Some(arg.clone()) }
+        else { fail Usage { text: "Unknown argument: ${arg}" } }
+    }
+    out.action = ask(match sub {
+        "tree" => .UiTree
+        "click" => {
+            target.name = word
+            if target.is_none() { fail Usage { text: "ui click needs a name or --id." } }
+            .UiClick { target, button }
+        }
+        "type" => {
+            target.name = into
+            .UiType { text: word ?? fail Usage { text: "ui type needs the text." }, target }
+        }
+        "key" => .UiKey { key: word ?? fail Usage { text: "ui key needs a key name." }, modifiers }
+        _ => {
+            target.name = word
+            .UiScroll { target, dx, dy }
+        }
+    })
+    out
+}
+
+fn points(flag: str, n: i64) -> i32 fails { Usage } {
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail Usage { text: "${flag} is too large." } }
+    n.to_i32()
+}
+
+/// What a finished command prints. Each text is one print with a line end.
+@derive(Eq)
+pub struct Shown {
+    pub out: str = ""
+    pub err: str = ""
+    pub code: u8 = 0
+    /// Write these bytes to `path` before the print, when there is a path. When the write fails, show
+    /// `not_written` in place of this.
+    pub path: str = ""
+    pub bytes: Vec<u8> = []
+}
+
+/// The text for a system with no data folder and no `--instance`.
+pub const NO_FOLDER: str = "thinwire has no data folder on this system."
+
+/// The times, in Unix seconds, that `show` prints, in order. The caller gives the offset of the
+/// local time from UTC for each, in seconds.
+pub fn times(result: Result<Reply, AskError>) -> Vec<i64> {
+    if result is .Ok(.Messages { messages, .. }) { [m.sent_at for m in messages] } else { [] }
+}
+
+/// The end of one command. The text of an error goes to stderr. With `json`, each reply goes to
+/// stdout, because a program reads it.
+pub fn show(result: Result<Reply, AskError>, json: bool, file: str, offsets: Vec<i64>) -> Shown {
+    let reply = match result {
+        .Ok(reply) => reply.clone()
+        .Err(e) => return Shown { err: e.text(), code: 1 }
+    }
+    let code: u8 = if reply is .Error { .. } { 1 } else { 0 }
+    if json { return Shown { out: reply_line(reply), code } }
+    match reply {
+        .Error { message, .. } => Shown { err: message.clone(), code }
+        .Screenshot { width, height, png_base64, .. } => {
+            let bytes = std.enc.base64_decode_vec(std.bytes.of_str(png_base64), .Standard) ?? return Shown { err: "The picture in the reply is not valid.", code: 1 }
+            Shown { out: "${file} (${width} x ${height})", path: file.clone(), bytes }
+        }
+        _ => Shown { out: lines(reply, offsets) }
+    }
+}
+
+/// The end of a command whose picture was not written. `why` is the text of the system.
+pub fn not_written(path: str, why: str) -> Shown { Shown { err: "${path} was not written: ${why}", code: 1 } }
+
+fn lines(reply: Reply, offsets: Vec<i64>) -> str {
+    let rows: Vec<str> = []
+    match reply {
+        .Status { accounts, unread, .. } => {
+            rows.push("Unread chats: ${unread}")
+            for a in accounts { rows.push("${a.account}\t${a.name}\t${a.state}\tunread chats ${a.unread}") }
+        }
+        .Chats { chats } => {
+            for c in chats { rows.push("${c.account}\t${c.id}\t${c.unread}\t${one_line(c.title)}\t${one_line(c.preview)}") }
+            if rows.is_empty() { rows.push("No chats.") }
+        }
+        .Messages { loaded: false, .. } => rows.push("This chat is not loaded. Open it in the thinwire window first.")
+        .Messages { messages, .. } => {
+            for i in 0..messages.len() {
+                let m = messages[i]
+                let who = if m.outbound { "You" } else { one_line(m.sender) }
+                let media = if m.media is .Some(kind) { " [${kind}]" } else { "" }
+                let offset: i64 = if i < offsets.len() { offsets[i] } else { 0 }
+                rows.push("${time(m.sent_at, offset)}\t${who}\t${one_line(m.text)}${media}")
+            }
+        }
+        .UiTree { widgets } => {
+            for w in widgets {
+                let value = if w.value is .Some(v) { " = ${one_line(v)}" } else { "" }
+                let marks = "${if w.focused { " focused" } else { "" }}${if w.disabled { " disabled" } else { "" }}"
+                rows.push("${w.id}\t${w.role}\t${one_line(w.name)}${value}\t${whole(w.x)},${whole(w.y)} ${whole(w.width)}x${whole(w.height)}${marks}\t${std.text.join(w.actions, ",")}")
+            }
+        }
+        .Done => rows.push("Done.")
+        .Screenshot { .. } | .Error { .. } => ()
+    }
+    std.text.join(rows, "\n")
+}
+
+fn whole(x: f32) -> str { std.text.fmt_f64_fixed_ties_even(x.to_f64(), 0) }
+
+/// A row of the output is one chat or one message.
+fn one_line(text: str) -> str { text.replace("\n", " ").replace("\r", " ").replace("\t", " ") }
+
+/// The local date and time of Unix seconds. A time far outside of any calendar is its number.
+fn time(seconds: i64, offset: i64) -> str {
+    if seconds < -9000000000 || seconds > 9000000000 { return "${seconds}" }
+    let at = std.time.at_offset(std.time.Timestamp { ns: seconds * 1000000000 }, std.num.clamp(offset, -86400, 86400))
+    std.time.format_civil(at, "%Y-%m-%d %H:%M")
+}

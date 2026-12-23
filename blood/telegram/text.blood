@@ -1,0 +1,142 @@
+/// The ids of chats and messages, and the text helpers. TDLib counts text in UTF-16 units.
+/// The app counts it in UTF-8 bytes.
+namespace telegram
+
+const PREVIEW_CHARS: u64 = 80
+
+priv fn conversation_id(chat: i64) -> str { "telegram:$chat" }
+
+priv fn message_id(chat: i64, message: i64) -> str { "telegram:$chat:$message" }
+
+/// The TDLib chat of a conversation, or none when it is not a Telegram chat.
+priv fn parse_chat(conversation: str) -> Option<i64> {
+    let rest = conversation.strip_prefix("telegram:") catch { std.NotFound {} => return .None }
+    let .Some(chat) = parse_number(rest) else { return .None }
+    // One chat has one name: "telegram:007" is not chat 7.
+    if conversation_id(chat) == conversation { .Some(chat) } else { .None }
+}
+
+/// The TDLib chat and message of a message id.
+priv fn parse_message(id: str) -> Option<(i64, i64)> {
+    let rest = id.strip_prefix("telegram:") catch { std.NotFound {} => return .None }
+    let colon = rest.find(":") catch { std.NotFound {} => return .None }
+    let .Some(chat) = parse_number(rest[0..colon]) else { return .None }
+    let .Some(message) = parse_number(rest[colon + 1..]) else { return .None }
+    if message_id(chat, message) == id { .Some((chat, message)) } else { .None }
+}
+
+/// The number of UTF-16 units of a text.
+priv fn utf16_len(text: str) -> u64 {
+    let units: u64 = 0
+    for i in 0..text.len() { units += units_of(text.byte(i)) }
+    units
+}
+
+/// The UTF-16 units of the character that starts with this byte. 0 for a byte inside a character.
+priv fn units_of(b: u8) -> u64 {
+    if b & 0xC0 == 0x80 { 0 } else if b >= 0xF0 { 2 } else { 1 }
+}
+
+/// The byte range of a UTF-16 range. None when it is empty, does not fit, or cuts a character.
+priv fn utf16_range(text: str, offset: i64, length: i64) -> Option<(u64, u64)> {
+    if offset < 0 || length <= 0 { return .None }
+    let from = offset.to_u64()
+    let to = from.wrapping_add(length.to_u64())
+    if to <= from { return .None }
+    let start: Option<u64> = .None
+    let units: u64 = 0
+    for i in 0..text.len() {
+        let step = units_of(text.byte(i))
+        if step > 0 {
+            if units == from { start = .Some(i) }
+            if units == to { return pair(start, i) }
+        }
+        units += step
+    }
+    if units == to { pair(start, text.len()) } else { .None }
+}
+
+priv fn pair(start: Option<u64>, end: u64) -> Option<(u64, u64)> {
+    let .Some(start) = start else { return .None }
+    .Some((start, end))
+}
+
+/// The address that a click on an address in a text opens. Text with no scheme gets `https://`.
+priv fn web_address(label: str) -> Option<str> {
+    let text = label.trim()
+    if text.is_empty() { return .None }
+    if has_scheme(text) || text.ascii_lower_str().starts_with("www.") { return tw.openable_url(text) }
+    tw.openable_url("https://$text")
+}
+
+/// "example.com:443" is a host and a port. "javascript:1" has a scheme.
+priv fn has_scheme(text: str) -> bool {
+    let colon = text.find(":") catch { std.NotFound {} => return false }
+    let name = text[0..colon].clone()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return false }
+    }
+    if name.is_empty() { return false }
+    let host = name.contains(".") || name.ascii_lower_str() == "localhost"
+    !(host && starts_with_port(text[colon + 1..]))
+}
+
+priv fn starts_with_port(rest: str) -> bool {
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { return i > 0 }
+        if !std.text.is_ascii_digit(b) { return false }
+    }
+    !rest.is_empty()
+}
+
+/// The web links of TDLib text entities.
+priv fn entity_links(text: str, holder: std.json.DocNode) -> Vec<tw.Link> {
+    let links: Vec<tw.Link> = []
+    each(holder, "entities") { entity =>
+        let kind = kind_at(entity, "type")
+        if kind == "textEntityTypeUrl" || kind == "textEntityTypeTextUrl" {
+            if utf16_range(text, number_of(entity, "offset"), number_of(entity, "length")) is .Some(at) {
+                let address = if kind == "textEntityTypeUrl" { text[at.0..at.1].clone() } else { inner_text(entity, "type", "url") }
+                if web_address(address) is .Some(url) {
+                    links.push(tw.Link { start: at.0, end: at.1, target: .Web(url.clone()) })
+                }
+            }
+        }
+    }
+    links.sort_by { a, b => a.start.cmp(b.start) }
+    links
+}
+
+/// The text of field `key` of the object in field `outer`.
+priv fn inner_text(n: std.json.DocNode, outer: str, key: str) -> str {
+    let .Some(found) = field(n, outer) else { return "" }
+    text_of(found, key)
+}
+
+/// The text with each white space as one space.
+priv fn one_line(text: str) -> str { std.text.join(text.split_whitespace(), " ") }
+
+/// The first `most` characters.
+priv fn first_chars(text: str, most: u64) -> str {
+    let count: u64 = 0
+    for (at, _) in text.char_indices() {
+        if count == most { return text[0..at].clone() }
+        count += 1
+    }
+    text.clone()
+}
+
+/// One line of 80 characters at most, for the chat list.
+priv fn preview_line(text: str) -> str {
+    let flat = one_line(text)
+    let cut = first_chars(flat, PREVIEW_CHARS)
+    if cut.len() < flat.len() { "$cut…" } else { flat }
+}
+
+/// `text`, cut to `most` characters with "…" at its end.
+priv fn clip(text: str, most: u64) -> str {
+    if first_chars(text, most).len() == text.len() { return text.clone() }
+    "${first_chars(text, most - 1)}…"
+}

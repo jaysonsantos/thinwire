@@ -1,0 +1,180 @@
+/// A random walk through the window with no screen: clicks, keys, text, scrolls, and new sizes on the demo
+/// scenarios. The arithmetic of Blood is checked, so a wrong index or an overflow ends the program, and after
+/// each step the walk looks at rules that must always hold.
+///
+///     thinwire --walk SEED STEPS [SCENARIO [show]]
+///
+/// Each scenario gets STEPS steps. The scenario `all` is each of them. `show` writes every step, to find the one that ended the program.
+namespace desk
+
+struct Walk {
+    seed: u64
+    show: bool
+}
+
+/// A number below `n`.
+fn Walk.below(mut k: Walk, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    // xorshift64
+    k.seed = k.seed ^ (k.seed << 13)
+    k.seed = k.seed ^ (k.seed >> 7)
+    k.seed = k.seed ^ (k.seed << 17)
+    k.seed % n
+}
+
+fn Walk.say(k: Walk, text: str) needs { std.sys.Stdio } { if k.show { std.sys.Stdio.eprintln(text) } }
+
+fn walk(args: Vec<str>) -> u8 needs { std.sys.Host, ui.WindowHost, emoji.Native } {
+    let seed = if args.len() > 1 { std.text.parse_u64(args[1]) ?? 1 } else { 1 }
+    let steps = if args.len() > 2 { std.text.parse_u64(args[2]) ?? 400 } else { 400 }
+    if args.len() > 3 && args[3] != "all" && core.Scenario.parse(args[3]) is .None {
+        std.sys.Stdio.eprintln("No scenario has the name ${args[3]}.")
+        return 2
+    }
+    let k = Walk { seed: seed * 2_654_435_761 + 1, show: args.len() > 4 }
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+    defer r.close()
+    let assets = assets_folder()
+    for i in 0u8..3 { r.font(REGULAR + i, "$assets/Inter.ttf", i) }
+    let empty = App { core: core.Core.new([]) }
+    let code: u8 = 0
+    let turns: u64 = 0
+    while r.next(mut empty,
+        { _s, mut sh => sh.window(ui.app.MAIN, "thinwire", 1084.0, 704.0) },
+        { _id, _s, mut v => v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut _v => () } },
+        { mut _s, move _m, mut _c => () }) {
+        r.with_window(ui.app.MAIN) { mut win =>
+            if turns == 0 {
+                for scenario in core.SCENARIOS {
+                    let name = scenario.name()
+                    if args.len() > 3 && args[3] != "all" && args[3] != name { continue }
+                    if !walk_in(mut k, name, steps, mut win) { code = 1 }
+                }
+            }
+        }
+        turns += 1
+        r.request_quit()
+    }
+    if turns == 0 { return 1 }
+    code
+}
+
+const KEYS: [ui.KeyIn; 14] = [.Tab, .Enter, .Escape, .Backspace, .Space, .Delete, .Home, .End, .PageUp, .PageDown, .Left, .Right, .Up, .Down]
+const LETTERS: str = "akfzyxcv"
+const WORDS: [str; 9] = ["a", " ", "hello there", "@", "@a", "👩‍👩‍👧 e\u{301}", "שלום עולם", "line\nline two", "https://example.com/a?b=c#d"]
+
+/// One walk. `false` when a rule did not hold.
+fn walk_in(mut k: Walk, name: str, steps: u64, mut win: ui.Window) -> bool needs { std.sys.Host, ui.WindowHost } {
+    let .Some(a) = shot_app(name, true, 1084.0, 704.0) else { return false }
+    let _ = a.p.ink.attach(win.host_text())
+    k.say("== $name")
+    for n in 0..steps {
+        let now = a.now_ms + k.below(400).to_i64()
+        let mono = a.ui.ms + k.below(400).to_i64()
+        a.tick(now, mono)
+        a.step(mut k)
+        a.pump_demo(now)
+        a.after_core()
+        a.ui.errands.clear()
+        let _ = a.core.take_notes()
+        a.stale = true
+        a.lay_out()
+        let wrong = a.wrong()
+        if !wrong.is_empty() {
+            std.sys.Stdio.eprintln("$name, step $n: $wrong")
+            return false
+        }
+    }
+    true
+}
+
+fn App.step(mut a: App, mut k: Walk) needs { ui.WindowHost, std.sys.Stdio, std.sys.Clock } {
+    let mods = ui.Mods { cmd: k.below(5) == 0, shift: k.below(5) == 0 }
+    let zones = a.p.scene.zones.len()
+    // The middle of a part, or anywhere.
+    let (x, y) = if zones > 0 && k.below(8) > 0 {
+        let z = a.p.scene.zones[k.below(zones)].at
+        (z.x + z.w / 2.0, z.y + z.h / 2.0)
+    } else { (k.below(1200).to_f32() - 20.0, k.below(800).to_f32() - 20.0) }
+    match k.below(16) {
+        0 | 1 | 2 | 3 | 4 => {
+            let clicks: u32 = if k.below(6) == 0 { 2 } else { 1 }
+            k.say("click $x $y $clicks ${a.part_at(x, y)}")
+            a.left_down(x, y, clicks, mods)
+            a.left_up(x, y)
+        }
+        5 => {
+            k.say("right $x $y ${a.part_at(x, y)}")
+            a.right_click(x, y)
+        }
+        6 => {
+            k.say("move $x $y")
+            a.move_to(x, y)
+        }
+        7 => {
+            let (dx, dy) = (k.below(400).to_f32() - 200.0, k.below(400).to_f32() - 200.0)
+            k.say("drag $x $y by $dx $dy")
+            a.left_down(x, y, 1, mods)
+            a.move_to(x + dx, y + dy)
+            a.lay_out_now()
+            a.left_up(x + dx, y + dy)
+        }
+        8 | 9 => {
+            let by = k.below(3000).to_f32() - 1500.0
+            k.say("wheel $x $y $by")
+            a.wheel(x, y, by)
+        }
+        10 | 11 | 12 => {
+            let key = KEYS[k.below(KEYS.len())]
+            k.say("key $key $mods")
+            a.key(key, mods)
+        }
+        13 => {
+            let ch = LETTERS.byte(k.below(LETTERS.len())).to_u32()
+            k.say("ctrl $ch")
+            a.key(.Char { ch }, ui.Mods { cmd: true, shift: mods.shift })
+        }
+        14 => {
+            let text = WORDS[k.below(WORDS.len())]
+            k.say("text $text")
+            a.type_text(text)
+        }
+        _ => {
+            a.ui.w = 640.0 + k.below(900).to_f32()
+            a.ui.h = 420.0 + k.below(600).to_f32()
+            k.say("size ${a.ui.w} ${a.ui.h}")
+        }
+    }
+}
+
+fn App.lay_out_now(mut a: App) needs { ui.WindowHost, std.sys.Clock } {
+    a.stale = true
+    a.lay_out()
+}
+
+fn App.part_at(a: App, x: f32, y: f32) -> str { if a.zone_under(x, y) is .Some(i) { a.p.scene.zones[i].name.clone() } else { "nothing" } }
+
+fn real(r: ui.Rect) -> bool {
+    // NaN is equal to nothing.
+    let n = r.x + r.y + r.w + r.h
+    n == n && r.w >= 0.0 && r.h >= 0.0 && std.f32.abs(n) < 1.0e7
+}
+
+/// What is wrong now, or nothing.
+fn App.wrong(a: App) -> str {
+    for z in a.p.scene.zones { if !real(z.at) { return "the part ${z.name} has no real place" } }
+    for g in a.p.scene.groups {
+        if !real(g.clip) { return "a level has no real place" }
+        for f in g.fills { if !real(f.at) { return "a fill has no real place: ${f.at.w} x ${f.at.h}" } }
+    }
+    for f in a.ui.fields {
+        let len = f.e.text.len()
+        if f.e.at > len || f.e.base > len { return "a caret is after its text" }
+        if !f.e.text.is_char_boundary(f.e.at) || !f.e.text.is_char_boundary(f.e.base) { return "a caret is inside a letter" }
+    }
+    if a.core.pane.chat is .Some(id) && a.core.open_chat(a.core.pane) is .None && !id.is_empty() && a.core.center() is .Thread {
+        return "the open chat is not in the list"
+    }
+    if a.ui.dialog is .Some(_) && a.ui.menu is .Some(_) { return "a menu is under a box" }
+    ""
+}

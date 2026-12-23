@@ -1,0 +1,364 @@
+namespace host
+
+/// A server on 127.0.0.1 that the test itself plays, one connection after the other.
+priv linear struct Server {
+    fd: std.os.Fd
+    port: u16
+}
+
+priv fn Server.new() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let port = std.sys.Net.local_port(fd)?
+    Server { fd: move fd, port }
+}
+
+/// Takes one connection, reads until `end` is there, answers, and gives what came.
+priv fn Server.answer(s: Server, end: str, reply: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.accept(s.fd)?
+    defer std.sys.Net.close_quiet(move c)
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(c, mut got, 65536)? > 0 {
+        if std.bytes.Bytes.into_str_lossy(got.clone()).contains(end) { break }
+    }
+    std.sys.Net.send(c, reply)?
+    std.bytes.Bytes.into_str_lossy(move got)
+}
+
+priv fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// A port where nobody listens now.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let s = Server.new()?
+    let port = s.port
+    s.close()
+    port
+}
+
+priv fn failure(h: Host) -> str needs { Native } {
+    match event(h) {
+        .Some(.HttpFailed { error, .. }) => error.clone()
+        .Some(.Http { status, .. }) => "status ${status}"
+        _ => "nothing"
+    }
+}
+
+test "a request sends its headers and its body, and the answer has both too" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        let s = Server.new()?
+        defer s.close()
+        h.run(WHATSAPP, .Http(tw.Request {
+            id: 9, method: "PUT", url: "http://127.0.0.1:${s.port}/a?b=1", body: bytes_of("hello")
+            headers: [tw.Header { name: "X-One", value: "1" }, tw.Header { name: "X-Empty", value: "" }]
+        }))
+        let got = s.answer("hello", "HTTP/1.1 201 Made\r\nX-Two: a: b\r\nContent-Length: 3\r\n\r\nyes")?
+        assert got.starts_with("PUT /a?b=1 HTTP/1.1\r\n")
+        assert got.contains("X-One: 1\r\n") && got.contains("X-Empty:\r\n") && !got.contains("Expect")
+        assert event(h) == .Some(.Http {
+            id: 9, status: 201, body: bytes_of("yes")
+            headers: [tw.Header { name: "X-Two", value: "a: b" }, tw.Header { name: "Content-Length", value: "3" }]
+        })
+        h.close()
+    }
+}
+
+test "a form has its texts and its files" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        put("${t.path()}/photo.bin", "PIXELS")?
+        let s = Server.new()?
+        defer s.close()
+        let url = "http://127.0.0.1:${s.port}/"
+        let file = tw.FormPart { name: "file", path: "${t.path()}/photo.bin", filename: "a.png" }
+        h.run(WHATSAPP, .Http(tw.Request { id: 1, method: "POST", url: url.clone(), form: [tw.FormPart { name: "say", text: "hi" }, file.clone()] }))
+        let got = s.answer("PIXELS\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?
+        assert got.contains("POST / HTTP/1.1") && got.contains("multipart/form-data")
+        assert got.contains("name=\"say\"\r\n\r\nhi\r\n") && got.contains("filename=\"a.png\"")
+        if event(h) is .Some(.Http { status, .. }) { assert status == 200 } else { assert false }
+        file.path = "${t.path()}/missing"
+        h.run(WHATSAPP, .Http(tw.Request { id: 2, method: "POST", url: url.clone(), form: [file.clone()] }))
+        assert failure(h) == "file not readable"
+        h.close()
+    }
+}
+
+test "a saved answer is a private file below the folders of the account" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        let (data, _) = h.account_folders(WHATSAPP)
+        let cache = h.folders().cache
+        let s = Server.new()?
+        defer s.close()
+        let url = "http://127.0.0.1:${s.port}/"
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nclip"
+        for path in ["${data}/voice/1.ogg", "${cache}/voice/2.ogg"] {
+            let request = tw.Request { id: 1, url: url.clone(), save_as: path.clone() }
+            if path.starts_with(cache) { h.run_app(.Http(request)) } else { h.run(WHATSAPP, .Http(request)) }
+            let _ = s.answer("\r\n\r\n", ok)?
+            if event(h) is .Some(.Http { status, body, .. }) { assert status == 200 && body.is_empty() } else { assert false }
+            assert std.sys.Fs.read_text(path)? == "clip"
+            assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+            assert std.sys.Fs.stat(std.path.parent(path)?)?.mode & 0o777 == 0o700
+        }
+        // An error page is not the file.
+        h.run(WHATSAPP, .Http(tw.Request { id: 2, url: url.clone(), save_as: "${data}/voice/3.ogg" }))
+        let _ = s.answer("\r\n\r\n", "HTTP/1.1 404 No\r\nContent-Length: 4\r\n\r\ngone")?
+        if event(h) is .Some(.Http { status, body, .. }) { assert status == 404 && body == bytes_of("gone") } else { assert false }
+        h.run(WHATSAPP, .Http(tw.Request { id: 3, url: url.clone(), save_as: "${data}/voice/4.ogg", max_bytes: 3 }))
+        let _ = s.answer("\r\n\r\n", ok)?
+        assert failure(h) == "the answer is too long"
+        for path in ["${t.path()}/outside.ogg", "${cache}/voice/5.ogg", "${data}-2/6.ogg", "${data}/../7.ogg"] {
+            h.run(WHATSAPP, .Http(tw.Request { id: 4, url: url.clone(), save_as: path.clone() }))
+            let _ = s.answer("\r\n\r\n", ok)?
+            assert failure(h) == "the file cannot be written"
+        }
+        assert !std.sys.Fs.exists("${t.path()}/outside.ogg")?
+        assert std.sys.Fs.list("${data}/voice")?.len() == 1
+        h.close()
+    }
+}
+
+test "limits, redirects, and addresses that no request may open" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        let s = Server.new()?
+        defer s.close()
+        let url = "http://127.0.0.1:${s.port}/"
+        let there = "HTTP/1.1 302 Go\r\nLocation: /next\r\nX-Old: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        h.run(WHATSAPP, .Http(tw.Request { id: 1, url: url.clone() }))
+        let _ = s.answer("\r\n\r\n", there)?
+        assert failure(h) == "status 302"
+        h.run(WHATSAPP, .Http(tw.Request { id: 2, url: url.clone(), redirects: 2 }))
+        let _ = s.answer("\r\n\r\n", there)?
+        assert s.answer("\r\n\r\n", "HTTP/1.1 200 OK\r\nX-New: 1\r\nConnection: close\r\n\r\n")?.starts_with("GET /next ")
+        if event(h) is .Some(.Http { status, headers, .. }) {
+            assert status == 200 && headers.len() == 2 && headers[0].name == "X-New"
+        } else {
+            assert false
+        }
+        h.run(WHATSAPP, .Http(tw.Request { id: 3, url: url.clone(), redirects: 1 }))
+        let _ = s.answer("\r\n\r\n", there)?
+        let _ = s.answer("\r\n\r\n", there)?
+        assert failure(h) == "too many redirects"
+        h.run(WHATSAPP, .Http(tw.Request { id: 4, url: url.clone(), redirects: 1 }))
+        let _ = s.answer("\r\n\r\n", "HTTP/1.1 302 Go\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\n\r\n")?
+        assert failure(h) == "bad address"
+
+        for host in ["127.0.0.1", "localhost", "[::1]", "10.0.0.1", "192.168.0.1", "169.254.169.254", "0.0.0.0", "[::ffff:127.0.0.1]"] {
+            h.run_app(.Http(tw.Request { id: 5, url: "http://${host}:${s.port}/", public_only: true }))
+            assert failure(h) == "the address is not public"
+        }
+        h.run(WHATSAPP, .Http(tw.Request { id: 6, url: "file:///etc/passwd" }))
+        assert failure(h) == "bad address"
+        h.run(WHATSAPP, .Http(tw.Request { id: 7, url: url.clone(), headers: [tw.Header { name: "A", value: "1\r\nB: 2" }] }))
+        assert failure(h) == "bad header"
+        h.run(WHATSAPP, .Http(tw.Request { id: 8, url: url.clone(), timeout_ms: 100 }))
+        assert failure(h) == "timeout"
+        h.run(WHATSAPP, .Http(tw.Request { id: 9, url: "http://127.0.0.1:${free_port()?}/" }))
+        assert failure(h) == "no connection"
+        h.close()
+    }
+}
+
+priv fn read_some(c: std.os.Fd, len: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while got.len() < len {
+        if std.sys.Net.recv_upto(c, mut got, len - got.len())? == 0 { break }
+    }
+    move got
+}
+
+/// Reads a short masked frame of the client: its first byte and its text.
+priv fn read_frame(c: std.os.Fd) -> (u8, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = read_some(c, 2)?
+    let len = (head.view_of()[1] & 0x7F).to_u64()
+    let mask = read_some(c, 4)?
+    let data = read_some(c, len)?
+    let text = std.bytes.Bytes.new()
+    for i in 0..len { text.push_byte(data.view_of()[i] ^ mask.view_of()[i % 4]) }
+    (head.view_of()[0], std.bytes.Bytes.into_str_lossy(move text))
+}
+
+/// Takes a web socket and says yes to it.
+priv fn Server.accept_socket(s: Server) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.accept(s.fd)?
+    errdefer std.sys.Net.close_quiet(move c)
+    let got = std.bytes.Bytes.new()
+    while !std.bytes.Bytes.into_str_lossy(got.clone()).contains("\r\n\r\n") {
+        if std.sys.Net.recv_upto(c, mut got, 65536)? == 0 { break }
+    }
+    let text = std.bytes.Bytes.into_str_lossy(move got)
+    let key = ""
+    for line in text.split("\r\n") {
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..].clone() }
+    }
+    let hash = std.crypto.Sha1.new()
+    hash.update("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let digest = hash.finish()
+    let accept = std.enc.base64_str(digest, .Standard)
+    std.sys.Net.send(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n")?
+    move c
+}
+
+test "a web socket opens, joins its fragments, sends, and closes one time" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        let s = Server.new()?
+        defer s.close()
+        h.run(WHATSAPP, .WsOpen { id: 4, url: "ws://127.0.0.1:${s.port}/gateway" })
+        let c = s.accept_socket()?
+        defer std.sys.Net.close_quiet(move c)
+        assert event(h) == .Some(.WsOpened(4))
+        // "one", then "two" in two parts with a ping between them.
+        std.sys.Net.send(c, [0x81u8, 3, 0x6F, 0x6E, 0x65, 0x01, 1, 0x74, 0x89, 1, 0x70, 0x80, 2, 0x77, 0x6F])?
+        assert event(h) == .Some(.WsText { id: 4, text: "one" })
+        assert event(h) == .Some(.WsText { id: 4, text: "two" })
+        assert read_frame(c)? == (0x8A, "p")
+        h.run(WHATSAPP, .WsSend { id: 4, text: "hello" })
+        h.run(WHATSAPP, .WsSend { id: 4, text: "again" })
+        assert read_frame(c)? == (0x81, "hello")
+        assert read_frame(c)? == (0x81, "again")
+        h.run(WHATSAPP, .WsClose(4))
+        assert event(h) == .Some(.WsClosed(4))
+        assert read_frame(c)?.0 == 0x88
+        h.run(WHATSAPP, .WsSend { id: 4, text: "late" })
+        h.run(WHATSAPP, .WsClose(4))
+
+        h.run(WHATSAPP, .WsOpen { id: 5, url: "ws://127.0.0.1:${s.port}/" })
+        let other = s.accept_socket()?
+        std.sys.Net.close_quiet(move other)
+        assert event(h) == .Some(.WsOpened(5))
+        assert event(h) == .Some(.WsClosed(5))
+        h.run(WHATSAPP, .WsOpen { id: 6, url: "ws://127.0.0.1:${s.port}/" })
+        let _ = s.answer("\r\n\r\n", "HTTP/1.1 403 No\r\nContent-Length: 0\r\n\r\n")?
+        assert event(h) == .Some(.WsClosed(6))
+        h.run(WHATSAPP, .WsOpen { id: 7, url: "http://127.0.0.1:${s.port}/" })
+        assert event(h) == .Some(.WsClosed(7))
+        assert quiet(h)
+        h.close()
+    }
+}
+
+/// Sends a browser request to the loopback listener and gives the answer.
+priv fn browse(port: u16, target: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.connect(.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move c)
+    std.sys.Net.send(c, "GET ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(c, mut got, 65536)? > 0 {}
+    std.bytes.Bytes.into_str_lossy(move got)
+}
+
+test "the loopback listener takes one redirect and no other page" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        let s = Server.new()?
+        defer s.close()
+        h.run(WHATSAPP, .LoopbackOpen(s.port))
+        assert event(h) == .Some(.LoopbackFailed)
+        let port = free_port()?
+        h.run(WHATSAPP, .LoopbackOpen(port))
+        h.run(WHATSAPP, .LoopbackOpen(port))
+        h.run(WHATSAPP, .Timer { id: 1, after_ms: 0 })
+        assert event(h) == .Some(.Timer(1))
+        assert browse(port, "/favicon.ico")?.starts_with("HTTP/1.1 404")
+        assert browse(port, "/slack?state=code")?.starts_with("HTTP/1.1 404")
+        assert browse(port, "/slack?state=a&code=b")?.starts_with("HTTP/1.1 200")
+        assert event(h) == .Some(.Loopback("/slack?state=a&code=b"))
+        let after = browse(port, "/slack?code=c") catch { std.sys.IoError { .. } => "closed" }
+        assert after == "closed"
+        assert quiet(h)
+        h.close()
+    }
+}
+
+/// The client of the control endpoint, for another thread than the one of the host.
+priv shareable extern service Caller {
+    fn ask(path: [u8], line: [u8], limit_ms: u32, mut token: u64, mut len: u64) -> i32 = "thinwire_host_ask"
+    fn answer(token: u64, mut out: [u8]) = "thinwire_host_answer"
+}
+
+priv fn call(path: str, line: str, limit_ms: u32) -> str needs { Caller } {
+    let token: u64 = 0
+    let len: u64 = 0
+    let code = Caller.ask(path, line, limit_ms, mut token, mut len)
+    if code != 0 { return "code ${code}" }
+    let out = std.bytes.Bytes.zeroed(len)
+    Caller.answer(token, mut out.slice_mut(0, len))
+    text_of(move out)
+}
+
+test "a control request waits for the reply of the app" {
+    provide { Native, Caller, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        assert h.lock() == .Taken && h.serve_control()
+        let path = "${h.folders().data}/instance.control"
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        for size in [6u64, 60000, 3000000] {
+            scope {
+                let task = fork { call(path, "status", 5000) }
+                let request = desktop(h)
+                assert request is .Some(.Control { line: "status", .. })
+                if request is .Some(.Control { id, .. }) {
+                    h.reply(id + 100, "wrong")
+                    h.reply(id, "r".repeat(size))
+                }
+                assert std.tasks.Task.join_ok(move task) == "r".repeat(size)
+            }
+        }
+        // A line that is too long, and an app that closes before it answers.
+        assert call(path, "x".repeat(70000), 5000) == "code 2"
+        assert quiet(h)
+        scope {
+            let task = fork { call(path, "status", 5000) }
+            assert desktop(h) is .Some(.Control { .. })
+            h.close()
+            assert std.tasks.Task.join_ok(move task) == "code 2"
+        }
+    }
+}
+
+test "a second launch gets its answer, and the control endpoint is there only after serve" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        let data = h.folders().data
+        assert ask_show(data) == .Unanswered
+        assert h.lock() == .Taken
+        // A socket of a process that is gone, and a file that is no socket.
+        put("${data}/instance.control", "mine")?
+        assert h.serve_show()
+        assert !h.serve_control()
+        assert std.sys.Fs.read_text("${data}/instance.control")? == "mine"
+        std.sys.Fs.remove("${data}/instance.control")?
+        assert std.sys.Fs.stat("${data}/instance.show")?.mode & 0o777 == 0o600
+        assert ask_show(data) == .Shown
+        assert desktop(h) == .Some(.ShowRequested)
+        h.mark_closing()
+        assert ask_show(data) == .Closing
+        assert quiet(h)
+        let not_there = try { ask_control("${data}/instance.lock", "x")? } catch { AskError.NotRunning => "none", AskError.NoReply => "no" }
+        assert not_there == "none"
+        h.close()
+        assert !std.sys.Fs.exists("${data}/instance.show")?
+    }
+}

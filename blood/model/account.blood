@@ -1,0 +1,125 @@
+/// Accounts: a protocol kind and a slot from 0 to 8.
+namespace tw
+
+/// A chat protocol.
+@derive(Copy, Eq, Show, Hash)
+pub enum Kind {
+    Telegram
+    WhatsApp
+    Discord
+    Slack
+    Signal
+}
+
+/// Every protocol, in the order of the account sidebar.
+pub const KINDS: [Kind; 5] = [.Telegram, .WhatsApp, .Discord, .Slack, .Signal]
+
+/// The highest account slot of a protocol.
+pub const MAX_SLOT: u8 = 8
+
+/// The name that the user sees.
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Telegram => "Telegram"
+        .WhatsApp => "WhatsApp"
+        .Discord => "Discord"
+        .Slack => "Slack"
+        .Signal => "Signal"
+    }
+}
+
+/// The name in settings, on the command line, and on the helper pipe.
+pub fn Kind.key(k: Kind) -> str {
+    match k {
+        .Telegram => "telegram"
+        .WhatsApp => "whatsapp"
+        .Discord => "discord"
+        .Slack => "slack"
+        .Signal => "signal"
+    }
+}
+
+/// WhatsApp and Signal run in a helper process.
+pub fn Kind.has_helper(k: Kind) -> bool { k is .WhatsApp | .Signal }
+
+/// One account of a protocol. Slot 0 is the first account and has the plain names.
+@derive(Copy, Eq, Show, Hash)
+pub struct Account {
+    pub kind: Kind
+    pub slot: u8
+}
+
+/// The first account of `kind`.
+pub fn first(kind: Kind) -> Account { Account { kind, slot: 0 } }
+
+/// The account of `kind` in `slot`, or none past the highest slot.
+pub fn Account.at(kind: Kind, slot: u64) -> Option<Account> {
+    if slot > MAX_SLOT.to_u64() { .None } else { .Some(Account { kind, slot: slot.to_u8() }) }
+}
+
+/// The name of the account in the window: "Telegram", then "Telegram 2".
+pub fn Account.label(a: Account) -> str {
+    if a.slot == 0 { a.kind.name() } else { "${a.kind.name()} ${a.slot.to_u64() + 1}" }
+}
+
+/// The name of the account in files and on the command line: "telegram", then "telegram#1".
+pub fn Account.key(a: Account) -> str { a.scoped(a.kind.key()) }
+
+/// `name` for this account: unchanged for the first account, with "#n" for the others.
+pub fn Account.scoped(a: Account, name: str) -> str {
+    if a.slot == 0 { name.clone() } else { "$name#${a.slot}" }
+}
+
+/// A folder name for this account: unchanged for the first account, with "-n" for the others.
+pub fn Account.folder(a: Account, name: str) -> str {
+    if a.slot == 0 { name.clone() } else { "$name-${a.slot}" }
+}
+
+/// Reads what `Account.key` wrote.
+pub fn Account.parse(text: str) -> Option<Account> {
+    for kind in KINDS {
+        let key = kind.key()
+        if text == key { return .Some(tw.first(kind)) }
+        if text.len() == key.len() + 2 && text.starts_with(key) && text.byte(key.len()) == '#' {
+            let digit = text.byte(key.len() + 1)
+            if digit >= '1' && digit <= '9' { return Account.at(kind, (digit - '0').to_u64()) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// How well a protocol is supported.
+@derive(Copy, Eq, Show)
+pub enum Support {
+    Supported
+    Experimental
+    Constrained
+}
+
+/// What the message menu can offer for a protocol.
+@derive(Copy, Eq, Show)
+pub struct Actions {
+    pub reply: bool = false
+    pub react: bool = false
+    pub delete_for_me: bool = false
+    pub delete_for_everyone: bool = false
+    /// A person has one reaction for each message at most.
+    pub one_reaction: bool = false
+    pub edit: bool = false
+    pub forward: bool = false
+}
+
+/// What the adapter of a protocol can do.
+@derive(Copy, Eq, Show)
+pub struct Capabilities {
+    pub support: Support
+    pub sends_text: bool = true
+    pub pages_history: bool = true
+    pub sends_media: bool = false
+    pub actions: Actions = Actions {}
+    pub typing: bool = false
+    pub mentions: bool = false
+    pub message_search: bool = false
+    pub mark_read: bool = true
+}

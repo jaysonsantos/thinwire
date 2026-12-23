@@ -1,0 +1,232 @@
+namespace update
+
+const OURS: str = "0.1.0.r298.g0be7e95"
+const NEXT: str = "0.1.0.r300.gabcdef1"
+const START: tw.HostEvent = .Start { data_dir: "", cache_dir: "" }
+
+fn release(names: Vec<str>) -> Vec<u8> {
+    let list = [{ "{\"name\":\"${n}\"}" } for n in names]
+    std.bytes.of_str("{\"assets\":[${std.text.join(list, ",")}]}")
+}
+
+fn archive(build: str) -> str { "thinwire-linux-x86_64-${build}.tar.gz" }
+
+/// The id of the only request in `out`, or 0.
+fn asked(mut out: tw.Out) -> u64 {
+    let id: u64 = 0
+    for e in out.take_effects() {
+        if e is .Http { request } { id = request.id }
+    }
+    id
+}
+
+fn click(mut u: Updates, action: Action) -> u64 {
+    let out = tw.Out.new()
+    u.act(action, 0, mut out)
+    asked(mut out)
+}
+
+fn happen(mut u: Updates, event: tw.HostEvent) -> u64 {
+    let out = tw.Out.new()
+    u.wake(event, 0, mut out)
+    asked(mut out)
+}
+
+fn found(id: u64, names: Vec<str>) -> tw.HostEvent { .Http { id, status: 200, headers: [], body: release(names) } }
+
+test "the build count comes from a full build id only" {
+    assert build_count(OURS) == .Some(298) && build_count("0.1.0.r298.g0be7e95\n") == .Some(298)
+    for bad in ["", "dev", "0.1.0", "0.1.0.r298", "0.1.0.r298.gxyz1234", "0.1.0.rabc.g0be7e95", "0.1.r298.g0be7e95", "0.1.0.r298.g0be7e95.tar", "0..0.r298.g0be7e95", "0.1.0.r.g0be7e95", "0.1.0.r99999999999999999999999.g0be7e95"] {
+        assert build_count(bad) is .None
+    }
+}
+
+test "the newest archive for Linux wins" {
+    let json = "{\"assets\":[{\"name\":\"thinwire-linux-x86_64-0.1.0.r299.g1111111.tar.gz\"},{\"name\":\"thinwire-linux-x86_64-0.1.0.r1000.g2222222.tar.gz\",\"size\":3},{\"name\":\"thinwire-windows-x86_64-0.1.0.r2000.g3333333.tar.gz\"},{\"name\":\"thinwire-linux-x86_64-0.1.0.r3000.gbad.tar.gz\"},{\"name\":\"appcast.xml\"}]}"
+    assert newest_build(json) == .Some(.Some("0.1.0.r1000.g2222222"))
+    assert newest_build("{\"assets\":[]}") == .Some(.None)
+    for bad in ["not json", "{}", "[]", "{\"assets\":3}", "{\"assets\":[{}]}", "{\"assets\":[{\"name\":1}]}"] {
+        assert newest_build(bad) is .None
+    }
+}
+
+test "the request" {
+    let u = Updates.new(OURS)
+    let out = tw.Out.new()
+    u.wake(START, 7200001 + 5, mut out)
+    let effects = out.take_effects()
+    assert effects.len() == 2
+    assert effects[0] == .Timer { id: 1, after_ms: 7200000 + 5 }
+    let r = if effects[1] is .Http { request } { request } else { return assert false }
+    assert r.method == "GET" && r.url == "https://api.github.com/repos/jaysonsantos/thinwire/releases/tags/nightly"
+    assert r.redirects == 0 && r.max_bytes == 1048576 && r.timeout_ms == 30000
+    assert r.headers == [tw.Header { name: "accept", value: "application/vnd.github+json" }, tw.Header { name: "user-agent", value: "thinwire/0.1.0" }]
+}
+
+test "the timer stays between 2 and 4 hours" (seed: u64, mut t: std.Tape) {
+    let after = if recheck(t.draw<u64>()) is .Timer { after_ms, .. } { after_ms } else { 0 }
+    assert after >= 2 * 60 * 60 * 1000 && after <= 4 * 60 * 60 * 1000
+}
+
+test "a build with no build id says that it cannot check" {
+    for id in ["", "dev"] {
+        let u = Updates.new(id)
+        assert u.build() == "" && happen(mut u, START) == 0 && u.prompt() is .Quiet
+        assert click(mut u, .CheckNow) == 0
+        assert u.prompt().text() == "This build can't check for updates. Get Thinwire from the nightly release page."
+        assert u.prompt().buttons() == [Button { label: "Dismiss", action: .Dismiss }]
+        let _ = click(mut u, .Dismiss)
+        assert u.prompt() is .Quiet
+    }
+}
+
+test "a manual check with no newer build says up to date" {
+    let u = Updates.new("${OURS}\n")
+    assert u.build() == OURS
+    let id = click(mut u, .CheckNow)
+    assert id == 1 && u.prompt().text() == "Checking for updates…" && u.prompt().buttons()[0].label == "Hide"
+    let _ = happen(mut u, found(id, [archive(OURS)]))
+    assert u.prompt().text() == "Thinwire is up to date (build 0.1.0.r298.g0be7e95)."
+    assert u.prompt().buttons() == [Button { label: "OK", action: .Dismiss }]
+    let _ = click(mut u, u.prompt().closed())
+    assert u.prompt() is .Quiet
+}
+
+test "a newer build shows the download offer" {
+    let u = Updates.new(OURS)
+    let id = click(mut u, .CheckNow)
+    let _ = happen(mut u, found(id, [archive(NEXT)]))
+    assert u.prompt().title() == NEXT && u.prompt().text() == "A newer build is available. Download it from the nightly release page."
+    assert u.prompt().buttons()[0].label == "Open download page" && u.prompt().closed() is .Later
+    let out = tw.Out.new()
+    u.act(.OpenPage, 0, mut out)
+    assert out.take_effects() == [tw.Effect.OpenUrl { url: "https://github.com/jaysonsantos/thinwire/releases/tag/nightly" }]
+    assert u.prompt() is .Quiet
+}
+
+test "an automatic check is silent unless a newer build exists" {
+    let u = Updates.new(OURS)
+    let id = happen(mut u, START)
+    assert id == 1 && u.prompt() is .Quiet
+    let _ = happen(mut u, found(id, [archive(OURS)]))
+    assert u.prompt() is .Quiet
+    let next = happen(mut u, .Timer { id: 1 })
+    assert next == 2
+    let _ = happen(mut u, .HttpFailed { id: next, error: "timeout" })
+    assert u.prompt() is .Quiet
+    let last = happen(mut u, .Timer { id: 1 })
+    let _ = happen(mut u, found(last, [archive(NEXT)]))
+    assert u.prompt() is .Available { .. }
+}
+
+test "a build put off with Later does not come back on its own" {
+    let u = Updates.new(OURS)
+    let first = happen(mut u, START)
+    let _ = happen(mut u, found(first, [archive(NEXT)]))
+    let _ = click(mut u, .Later)
+    let second = happen(mut u, .Timer { id: 1 })
+    let _ = happen(mut u, found(second, [archive(NEXT)]))
+    assert u.prompt() is .Quiet
+    let third = click(mut u, .CheckNow)
+    let _ = happen(mut u, found(third, [archive(NEXT)]))
+    assert u.prompt() is .Available { .. }
+}
+
+test "a failed manual check can be tried again" {
+    let bad: Vec<tw.HostEvent> = [
+        .HttpFailed { id: 1, error: "timeout" }
+        .Http { id: 1, status: 403, headers: [], body: release([archive(NEXT)]) }
+        .Http { id: 1, status: 200, headers: [], body: b"<html>" }
+        .Http { id: 1, status: 200, headers: [], body: b"\xff" }
+    ]
+    for answer in bad {
+        let u = Updates.new(OURS)
+        let _ = click(mut u, .CheckNow)
+        let _ = happen(mut u, answer)
+        assert u.prompt().text() == "Couldn't check for updates." && u.prompt().buttons() == [Button { label: "Try again", action: .Retry }]
+        assert click(mut u, .Retry) == 2 && u.prompt() is .Checking
+    }
+}
+
+test "hiding a manual check keeps the check running" {
+    let u = Updates.new(OURS)
+    let id = click(mut u, .CheckNow)
+    assert click(mut u, .Dismiss) == 0 && u.prompt() is .Quiet
+    let _ = happen(mut u, found(id, []))
+    assert u.prompt() is .Quiet
+}
+
+test "any answer is a state and no trap" (seed: u64, mut t: std.Tape) {
+    let u = Updates.new(OURS)
+    let id = click(mut u, .CheckNow)
+    let body = release([archive(NEXT), t.ascii(20).replace("\"", "").replace("\\", "")])
+    if t.bool() { body.truncate(t.pick(body.len() + 1)) } else if t.bool() { body = t.bytes(60) }
+    let _ = happen(mut u, .Http { id, status: 200, headers: [], body })
+    assert u.prompt() is .Available { .. } | .UpToDate { .. } | .Failed { retry: true }
+}
+
+/// What a user and the release can do, with what the user saw.
+@derive(Eq, Hash)
+struct World {
+    state: State
+    /// Requests with no answer.
+    running: u64 = 0
+    /// The user asked for the running check and did not hide it.
+    wanted: bool = false
+    /// The build that the user put off, until a manual check ends with another box.
+    put_off: str = ""
+    wrong: str = ""
+}
+
+@derive(Copy)
+struct Check {}
+
+impl verify.Model<World, Input> for Check {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(World { state: .Quiet { skipped: "" } }) }
+
+    fn actions(_m: Self, s: World, mut out: Vec<Input>) {
+        out.push(.Recheck)
+        for action in [Action.CheckNow, .OpenPage, .Later, .Dismiss, .Retry] { out.push(.Act { action }) }
+        if s.running == 0 { return }
+        out.push(.Lost)
+        for newest in ["", "0.1.0.r1.g0000000", OURS, NEXT, "0.1.0.r301.g1111111"] { out.push(.Release { newest: newest.clone() }) }
+    }
+
+    fn step(_m: Self, s: World, a: Input) -> Option<World> {
+        let (state, ask) = step(OURS, s.state, a)
+        let n = World { state: state.clone(), running: s.running, wanted: s.wanted, put_off: s.put_off.clone() }
+        let answer = a is .Lost | .Release { .. }
+        if answer { n.running -= 1 }
+        if ask { n.running += 1 }
+        if a is .Act { action } {
+            if ask {
+                n.wanted = true
+            } else if action is .Dismiss | .Later {
+                n.wanted = false
+            }
+        } else if ask { n.wanted = false }
+        if s.state is .Available { newest } && state is .Quiet { .. } { n.put_off = newest.clone() }
+        if answer && !s.wanted {
+            if state is .UpToDate | .Failed { .. } { n.wrong = "an automatic check showed a box with no news" }
+            if state is .Available { newest } && newest == s.put_off { n.wrong = "a build that the user put off came back" }
+        }
+        if answer && s.wanted && state is .Quiet { .. } { n.wrong = "a manual check ended with no word" }
+        if state is .Available { newest } && (build_count(newest) ?? 0) <= 298 { n.wrong = "an old build was offered" }
+        // As in the Rust program, a manual check that ends with a box forgets the put-off build.
+        if state is .UpToDate | .Failed { .. } { n.put_off = "" }
+        if ask && a is .Act { .. } { n.put_off = if state is .Checking { skipped, .. } { skipped.clone() } else { "" } }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        if !s.wrong.is_empty() { broken.push(verify.FailureId.invariant("update", verify.FailureKind.Custom(s.wrong.clone()))) }
+        let checking = s.state is .Checking { .. }
+        if s.running != (if checking { 1 } else { 0 }) { broken.push(verify.FailureId.invariant("update", verify.FailureKind.Custom("one request for each check"))) }
+    }
+}
+
+test "every order of clicks, timers, and answers" {
+    let sp = verify.spec<Check, World, Input>(Check {})
+    let seen = sp.explore(.{ name: "update", deadlock: true })
+    assert seen.states.len() > 10
+}

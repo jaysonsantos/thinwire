@@ -1,0 +1,217 @@
+/// The order in which requests go to the Discord API, so that the program stays below the rate limits.
+///
+/// Discord counts requests for each route, and it answers 429 with a time to wait. So a route has one
+/// request on its way at a time, a pause holds a route or all of them, and a request that got a 429
+/// goes out again before the others of its route.
+namespace discord
+
+/// Requests on their way at one time.
+pub const MOST_SENT: u64 = 8
+/// Background requests on their way at one time.
+pub const MOST_BACKGROUND: u64 = 4
+/// How often a request goes out when Discord answers 429 each time.
+pub const MOST_TRIES: u32 = 3
+
+const WAIT_UNKNOWN_MS: u64 = 1000
+const WAIT_MAX_MS: u64 = 30000
+
+/// A request that waits, or that is on its way.
+@derive(Eq, Hash)
+pub struct Ticket {
+    pub id: u64
+    /// Requests with the same route share a limit.
+    pub route: str
+    /// Goes after the requests of the user.
+    pub background: bool = false
+    pub tries: u32 = 0
+}
+
+/// No request of `route` goes out before `until`.
+@derive(Eq, Hash)
+pub struct Pause {
+    pub route: str
+    pub until: i64
+}
+
+/// The requests of one account.
+@derive(Eq, Hash)
+pub struct Limiter {
+    pub waiting: Vec<Ticket> = []
+    pub sent: Vec<Ticket> = []
+    pub pauses: Vec<Pause> = []
+    /// Holds every request.
+    pub global: i64 = 0
+    /// Holds the background requests: a 429 for one of them stops the others too.
+    pub background: i64 = 0
+}
+
+/// What an answer means for its request.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// The answer is for the adapter.
+    Done
+    /// The request waits and goes out again.
+    Again
+}
+
+/// Adds a request at the end of the line.
+pub fn Limiter.add(mut l: Limiter, move ticket: Ticket) { l.waiting.push(move ticket) }
+
+/// When `ticket` can go out, as far as the pauses say.
+fn free_at(l: Limiter, ticket: Ticket) -> i64 {
+    let at = l.global
+    if ticket.background && l.background > at { at = l.background }
+    for p in l.pauses {
+        if p.route == ticket.route && p.until > at { at = p.until }
+    }
+    at
+}
+
+fn route_busy(l: Limiter, route: str) -> bool { l.sent.any { t => t.route == route } }
+
+fn background_sent(l: Limiter) -> u64 {
+    let n: u64 = 0
+    for t in l.sent { if t.background { n += 1 } }
+    n
+}
+
+/// The place in the line of the request that goes out now.
+fn next_index(l: Limiter, now: i64) -> Option<u64> {
+    if l.sent.len() >= MOST_SENT { return .None }
+    let room = background_sent(l) < MOST_BACKGROUND
+    let later: Option<u64> = .None
+    for i in 0..l.waiting.len() {
+        let t = l.waiting[i]
+        if t.background && (!room || later.is_some()) { continue }
+        if free_at(l, t) > now || route_busy(l, t.route) { continue }
+        if !t.background { return .Some(i) }
+        later = .Some(i)
+    }
+    later
+}
+
+/// Takes the request that goes out now, or none when each one waits.
+pub fn Limiter.next(mut l: Limiter, now: i64) -> Option<u64> {
+    l.pauses.retain { p => p.until > now }
+    let .Some(at) = next_index(l, now) else { return .None }
+    let ticket = l.waiting.remove(at) catch { std.NotFound {} => return .None }
+    let id = ticket.id
+    l.sent.push(move ticket)
+    .Some(id)
+}
+
+/// The time to the end of the first pause that holds a request, or none.
+pub fn Limiter.wake_after(l: Limiter, now: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for t in l.waiting {
+        let at = free_at(l, t)
+        if at <= now { continue }
+        let wait = (at - now).to_u64()
+        if best is .Some(b) && b <= wait { continue }
+        best = .Some(wait)
+    }
+    best
+}
+
+fn hold(mut l: Limiter, route: str, until: i64) {
+    for p in mut l.pauses {
+        if p.route == route {
+            if until > p.until { p.until = until }
+            return
+        }
+    }
+    l.pauses.push(Pause { route: route.clone(), until })
+}
+
+/// Takes the answer of a request. A 429 puts the request back at the front of the line, two times at most.
+pub fn Limiter.answer(mut l: Limiter, id: u64, status: u32, limits: Limits, now: i64) -> Verdict {
+    let at = l.sent.find_index({ t => t.id == id }) ?? return .Done
+    let ticket = l.sent.remove(at) catch { std.NotFound {} => return .Done }
+    if status != 429 {
+        if limits.pause_ms > 0 { hold(mut l, ticket.route, now + limits.pause_ms.to_i64()) }
+        return .Done
+    }
+    let until = now + limits.retry_ms.to_i64()
+    if limits.global {
+        if until > l.global { l.global = until }
+    } else {
+        hold(mut l, ticket.route, until)
+    }
+    if ticket.background && until > l.background { l.background = until }
+    ticket.tries += 1
+    if ticket.tries >= MOST_TRIES { return .Done }
+    l.waiting.insert(0, move ticket) catch { std.NotFound {} => return .Done }
+    .Again
+}
+
+/// Forgets a request. When it is on its way, its answer still frees the route.
+pub fn Limiter.forget(mut l: Limiter, id: u64) { l.waiting.retain { t => t.id != id } }
+
+/// What the headers and the body of an answer say about the limits.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// The route has no request left for this time.
+    pub pause_ms: u64 = 0
+    /// The time to wait after a 429: 1 ms to 30 s.
+    pub retry_ms: u64 = WAIT_UNKNOWN_MS
+    /// The limit is for every route.
+    pub global: bool = false
+}
+
+/// Reads seconds with a fraction, as "1.25". None for any other text.
+pub fn seconds_ms(value: str) -> Option<u64> {
+    let text = value.trim()
+    if text.is_empty() { return .None }
+    let ms: u64 = 0
+    let scale: u64 = 1000
+    let point = false
+    let digits: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '.' && !point {
+            point = true
+            continue
+        }
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        digits += 1
+        if point {
+            scale /= 10
+            ms += digit * scale
+        } else {
+            if ms > 1000000000 { return .None }
+            ms = ms * 10 + digit * 1000
+        }
+    }
+    if digits == 0 { .None } else { .Some(ms) }
+}
+
+fn capped(ms: u64) -> u64 { if ms > WAIT_MAX_MS { WAIT_MAX_MS } else { ms } }
+
+/// Reads the limits of an answer.
+pub fn read_limits(status: u32, headers: Vec<tw.Header>, body: Vec<u8>) -> Limits {
+    let limits = Limits {}
+    let left = ""
+    let reset: u64 = 0
+    let retry: u64 = 0
+    for h in headers {
+        let name = h.name.ascii_lower_str()
+        if name == "x-ratelimit-remaining" { left = h.value.trim().clone() }
+        if name == "x-ratelimit-reset-after" { reset = seconds_ms(h.value) ?? 0 }
+        if name == "retry-after" { retry = seconds_ms(h.value) ?? 0 }
+        if name == "x-ratelimit-global" { limits.global = h.value.trim() == "true" }
+    }
+    if left == "0" { limits.pause_ms = capped(reset) }
+    if status != 429 { return limits }
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => std.json.Doc.new() }
+    if !doc.is_empty() {
+        let root = doc.root()
+        if root.get("retry_after") is .Some(n) {
+            let secs = n.as_f64() ?? 0.0
+            if secs > 0.0 && secs < 1000000.0 { retry = (secs * 1000.0).to_u64() + 1 }
+        }
+        if root.get("global") is .Some(n) && n.as_bool() is .Some(true) { limits.global = true }
+    }
+    limits.retry_ms = if retry == 0 { WAIT_UNKNOWN_MS } else { capped(retry) }
+    limits
+}

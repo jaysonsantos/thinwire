@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""A helper with invented data, to try the window with no account.
+
+It speaks the wire protocol of `thinwire-ipc`, version 17, and it uses no network. Use it with
+`THINWIRE_HELPER_DIR=<this folder>` and folders of your own (see README.md). The media comes from
+`FAKE_MEDIA`, a folder with clip.mp4, loop.mp4, loop.gif, and voice.ogg. A file that is not there fails its
+download. After the link it says one live message each `FAKE_EVERY` seconds, `FAKE_LIVE` times.
+"""
+
+import json
+import os
+import sys
+import threading
+import time
+
+NAME = "whatsapp"
+MEDIA = os.environ.get("FAKE_MEDIA", "")
+FAMILY, ADA = "111-222@g.us", "15550001111@s.whatsapp.net"
+FILES = {1: "clip.mp4", 2: "loop.mp4", 3: "loop.gif", 4: "voice.ogg", 5: "loop.mp4"}
+NOW = int(time.time())
+# The app gives each helper its own data folder. This file there is the saved session.
+SESSION = os.path.join(os.environ["XDG_DATA_HOME"], "fake-session")
+lock = threading.Lock()
+count = 0
+
+
+def say(line):
+    with lock:
+        sys.stdout.write(json.dumps(line, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+def event(name, **fields):
+    say({"type": "event", "protocol": NAME, "event": {"name": name, **fields}})
+
+
+def chat(id, title, preview, unread, at):
+    event(
+        "conversation_upsert",
+        conversation={
+            "id": id, "title": title, "participant": title, "preview": preview, "unread": unread, "order": at,
+            "last_at": at, "is_group": id == FAMILY, "writable": True, "placeholder": False, "muted": False,
+        },
+    )
+
+
+def message(chat_id, id, sender, body, at, arrival="history", **more):
+    return {
+        "conversation_id": chat_id, "id": id, "sender": sender, "body": body, "outbound": sender == "me",
+        "delivery": "sent", "sent_at": at, "arrival": arrival, **more,
+    }
+
+
+def video(file_id, secs, **more):
+    return {"duration_secs": secs, "width": 320, "height": 240, "file_id": file_id, **more}
+
+
+def history(chat_id):
+    if chat_id == ADA:
+        rows = [message(ADA, f"a{i}", "me" if i % 3 == 0 else "Ada", f"Line {i} of an old talk.", NOW - 9000 + i * 60) for i in range(40)]
+    else:
+        rows = [
+            message(FAMILY, "f1", "Milo", "Who brings the tent?", NOW - 4000),
+            message(FAMILY, "f2", "me", "I do.", NOW - 3900, reply_to="f1", reactions=[{"emoji": "👍", "count": 2, "mine": True, "names": ["Milo"]}]),
+            message(FAMILY, "f3", "Nora", "[video]", NOW - 3000, video=video(1, 4)),
+            message(FAMILY, "f4", "Ada", "[audio]", NOW - 2500, audio={"duration_secs": 3, "file_id": 4}),
+            message(FAMILY, "f5", "Nora", "[GIF]", NOW - 2000, video=video(2, 2, gif=True)),
+            message(FAMILY, "f6", "Nora", "", NOW - 1500, file={"name": "loop.gif", "mime": "image/gif", "size": 20000, "file_id": 3}, video=video(3, 0, gif=True)),
+            message(FAMILY, "f7", "Milo", "[video message]", NOW - 1000, video=video(5, 2, note=True)),
+        ]
+    for row in rows:
+        event("message_received", message=row)
+    event("history_loaded", conversation_id=chat_id)
+
+
+def live():
+    global count
+    for _ in range(int(os.environ.get("FAKE_LIVE", "0"))):
+        time.sleep(float(os.environ.get("FAKE_EVERY", "3")))
+        count += 1
+        at = int(time.time())
+        chat(ADA, "Ada Park", f"Live message {count}", count, at)
+        event("message_received", message=message(ADA, f"live{count}", "Ada", f"Live message {count}", at, "live"))
+
+
+def linked():
+    event("status", status="ready", detail="Linked to invented data.")
+    event("account", state="linked")
+    chat(FAMILY, "Family", "Milo: [video message]", 0, NOW - 1000)
+    chat(ADA, "Ada Park", "Line 39 of an old talk.", 0, NOW - 6660)
+    event("chat_list_loaded")
+    threading.Thread(target=live, daemon=True).start()
+
+
+def command(c):
+    name = c["name"]
+    if name == "acknowledge_gate":
+        if os.path.exists(SESSION):
+            linked()
+    elif name == "begin_link":
+        event("account", state="linking")
+        with open(SESSION, "w"):
+            pass
+        linked()
+    elif name == "load_chats":
+        event("chat_list_loaded")
+    elif name == "open_chat":
+        history(c["conversation_id"])
+    elif name == "load_older_messages":
+        event("older_history_loaded", conversation_id=c["conversation_id"], before_message_id=c["before_message_id"], more=False, note=None)
+    elif name == "send_text":
+        at = int(time.time())
+        event("send_accepted", conversation_id=c["conversation_id"], request=c["request"])
+        event("message_received", message=message(c["conversation_id"], f"own{c['request']}", "me", c["body"], at, "live"))
+    elif name in ("download_video", "download_voice", "download_document"):
+        kind = {"download_video": "video", "download_voice": "voice", "download_document": "file"}[name]
+        path = os.path.join(MEDIA, FILES.get(c["file_id"], "none"))
+        if os.path.isfile(path):
+            event(f"{kind}_ready", file_id=c["file_id"], path=os.path.realpath(path))
+        else:
+            event(f"{kind}_failed", file_id=c["file_id"])
+    elif name in ("cancel_link", "unlink", "disconnect"):
+        if name == "unlink" and os.path.exists(SESSION):
+            os.remove(SESSION)
+        event("account", state="unlinked")
+        event("status", status="stubbed", detail="No session is running.")
+
+
+say({"type": "hello", "protocol_version": 17, "helper_version": "0.1.0", "protocols": [NAME]})
+for text in sys.stdin:
+    line = json.loads(text)
+    if line["type"] == "shutdown":
+        say({"type": "stopped", "protocol": NAME})
+        break
+    command(line["command"])
+    say({"type": "ack", "id": line["id"]})

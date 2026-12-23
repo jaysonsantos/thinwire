@@ -1,0 +1,2 @@
+# Libraries that keep memory until the process ends.
+leak:libfontconfig

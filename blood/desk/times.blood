@@ -1,0 +1,125 @@
+/// The words for days and times. `now` and the times are Unix seconds, and the zone is the zone of
+/// the computer.
+namespace desk
+
+const DAY_NAMES: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+/// The local date and time, or none for an unknown time.
+fn local(at: i64) -> Option<std.time.DateTime> needs { std.sys.Clock } {
+    if at <= 0 || at > 9_000_000_000 { return .None }
+    try { .Some(std.time.local(std.time.Timestamp { ns: at * 1_000_000_000 })?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The number of the local day.
+fn day_number(at: i64) -> Option<i64> needs { std.sys.Clock } {
+    match local(at) {
+        .Some(t) => .Some(std.time.days_from_civil(t.date))
+        .None => .None
+    }
+}
+
+/// A date with no leading zero: "2 March 2026".
+fn date_words(t: std.time.DateTime, long: bool, year: bool) -> str {
+    let out = "${t.date.day.to_u64()} "
+    std.time.push_civil(mut out, t, if long { "%B" } else { "%b" })
+    if year { std.time.push_civil(mut out, t, " %Y") }
+    out
+}
+
+pub fn clock_time(at: i64) -> str needs { std.sys.Clock } {
+    match local(at) {
+        .Some(t) => std.time.format_civil(t, "%H:%M")
+        .None => ""
+    }
+}
+
+/// The label over the first message of a day.
+pub fn day_label(at: i64, now: i64) -> str needs { std.sys.Clock } {
+    let .Some(t) = local(at) else { return "" }
+    let .Some(today) = local(now) else { return "" }
+    let age = std.time.days_from_civil(today.date) - std.time.days_from_civil(t.date)
+    if age == 0 { return "Today" }
+    if age == 1 { return "Yesterday" }
+    if t.date.year != today.date.year { return date_words(t, true, true) }
+    std.time.format_civil(t, "%A, ").concat(date_words(t, true, false))
+}
+
+/// The time of a chat row.
+pub fn list_time(at: i64, now: i64) -> str needs { std.sys.Clock } {
+    let .Some(t) = local(at) else { return "" }
+    let .Some(today) = local(now) else { return "" }
+    let age = std.time.days_from_civil(today.date) - std.time.days_from_civil(t.date)
+    if age == 0 { return std.time.format_civil(t, "%H:%M") }
+    if age == 1 { return "Yesterday" }
+    if age > 1 && age <= 6 { return std.time.format_civil(t, "%a") }
+    date_words(t, false, t.date.year != today.date.year)
+}
+
+/// What the protocol says about a chat, in words.
+pub fn status_words(status: tw.ChatStatus, now: i64) -> str needs { std.sys.Clock } {
+    match status {
+        .Online => "online"
+        .LastSeen(at) => last_seen(at, now)
+        .Recently => "last seen recently"
+        .LastWeek => "last seen in the last week"
+        .LastMonth => "last seen in the last month"
+        .LongAgo => "last seen a long time ago"
+        .Bot => "bot"
+        .Members(n) => counted(n.to_u64(), "member", "members")
+        .Subscribers(n) => counted(n.to_u64(), "subscriber", "subscribers")
+    }
+}
+
+fn last_seen(at: i64, now: i64) -> str needs { std.sys.Clock } {
+    let .Some(t) = local(at) else { return "last seen recently" }
+    let .Some(today) = local(now) else { return "last seen recently" }
+    let time = std.time.format_civil(t, "%H:%M")
+    let age = std.time.days_from_civil(today.date) - std.time.days_from_civil(t.date)
+    if age <= 0 {
+        let minutes = if now > at { (now - at) / 60 } else { 0 }
+        if minutes == 0 { return "last seen just now" }
+        if minutes == 1 { return "last seen 1 minute ago" }
+        if minutes < 60 { return "last seen $minutes minutes ago" }
+        return "last seen at $time"
+    }
+    if age == 1 { return "last seen yesterday at $time" }
+    if age <= 6 { return "last seen ${std.time.format_civil(t, "%A")} at $time" }
+    "last seen ${date_words(t, false, t.date.year != today.date.year)}"
+}
+
+/// "1,204 subscribers".
+pub fn counted(n: u64, one: str, many: str) -> str {
+    if n == 1 { return "1 $one" }
+    "${grouped(n)} $many"
+}
+
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+fn two(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// "0:07" or "1:02:03".
+pub fn length(secs: u64) -> str {
+    if secs >= 3600 { "${secs / 3600}:${two(secs / 60 % 60)}:${two(secs % 60)}" } else { "${secs / 60}:${two(secs % 60)}" }
+}
+
+pub fn file_size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let unit: u64 = 1000
+    for name in ["KB", "MB", "GB"] {
+        let tenths = (bytes * 10 + unit / 2) / unit
+        if tenths < 100 { return "${tenths / 10}.${tenths % 10} $name" }
+        if tenths < 10_000 || name == "GB" { return "${(tenths + 5) / 10} $name" }
+        unit *= 1000
+    }
+    "$bytes B"
+}

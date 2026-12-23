@@ -1,0 +1,131 @@
+/// A TDLib of the tests: it keeps the requests of the adapter and gives the answers of a test.
+/// JSON in a test has ' in place of ".
+namespace telegram
+
+const KEY: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+/// A request that has no answer yet.
+struct Sent {
+    extra: i64
+    kind: str
+    json: str
+}
+
+struct Rig {
+    a: Adapter
+    now: i64 = 1000000
+    sent: Vec<Sent> = []
+    events: Vec<tw.Event> = []
+    effects: Vec<tw.Effect> = []
+}
+
+/// Takes what the adapter put out.
+fn Rig.take(mut r: Rig, mut out: tw.Out) {
+    for event in out.take_events() { r.events.push(event.clone()) }
+    for effect in out.take_effects() {
+        if effect is .TdSend(json) {
+            let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => continue }
+            let root = doc.root()
+            r.sent.push(Sent { extra: number_of(root, "@extra"), kind: kind_of(root), json: json.clone() })
+        } else {
+            r.effects.push(effect.clone())
+        }
+    }
+}
+
+fn Rig.ask(mut r: Rig, move command: tw.Command) {
+    let out = tw.Out.new()
+    r.a.ask(move command, r.now, mut out)
+    r.take(mut out)
+}
+
+fn Rig.wake(mut r: Rig, move event: tw.HostEvent) {
+    let out = tw.Out.new()
+    r.a.wake(move event, r.now, mut out)
+    r.take(mut out)
+}
+
+fn quoted(json: str) -> str { json.replace("'", "\"") }
+
+/// A line of TDLib.
+fn Rig.td(mut r: Rig, json: str) { r.wake(.Td(quoted(json))) }
+
+/// Answers the oldest request of `kind`, and gives that request.
+fn Rig.reply(mut r: Rig, kind: str, json: str) -> str {
+    let at = r.sent.find_index({ s => s.kind == kind }) ?? return "no request $kind"
+    let request = r.sent.try_remove(at) ?? return ""
+    let text = quoted(json)
+    r.wake(.Td("{\"@extra\":${request.extra},${text[1..]}"))
+    request.json.clone()
+}
+
+fn Rig.ok(mut r: Rig, kind: str) -> str { r.reply(kind, "{'@type':'ok'}") }
+
+fn Rig.refuse(mut r: Rig, kind: str, code: i64, text: str) -> str {
+    r.reply(kind, "{'@type':'error','code':$code,'message':'$text'}")
+}
+
+fn Rig.state(mut r: Rig, name: str) { r.td("{'@type':'updateAuthorizationState','authorization_state':{'@type':'authorizationState$name'}}") }
+
+/// The events since the last call.
+fn Rig.told(mut r: Rig) -> Vec<tw.Event> { std.mem.replace(mut r.events, []) }
+
+fn Rig.did(mut r: Rig) -> Vec<tw.Effect> { std.mem.replace(mut r.effects, []) }
+
+/// The kinds of the requests that wait for an answer.
+fn Rig.waits(r: Rig) -> Vec<str> { [s.kind.clone() for s in r.sent] }
+
+/// The oldest waiting request of `kind`, or "".
+fn Rig.request(r: Rig, kind: str) -> str {
+    for s in r.sent { if s.kind == kind { return s.json.clone() } }
+    ""
+}
+
+fn secret(name: str, value: str) -> tw.HostEvent {
+    .Secret { name: name.clone(), value: if value.is_empty() { .None } else { .Some(value.clone()) }, denied: false }
+}
+
+/// An adapter whose host is ready, with no saved session.
+fn idle() -> Rig {
+    let r = Rig { a: Adapter.new(tw.first(.Telegram)) }
+    r.wake(.Start { data_dir: "/data", cache_dir: "/cache" })
+    r.wake(secret(SESSION, ""))
+    let _ = r.told()
+    let _ = r.did()
+    r
+}
+
+/// A client that runs and waits for its parameters.
+fn opened() -> Rig {
+    let r = idle()
+    r.ask(.Connect)
+    r.wake(secret(API_ID, "12345"))
+    r.wake(secret(API_HASH, "hash"))
+    r.wake(secret(DB_KEY, KEY))
+    r
+}
+
+/// A linked account with the id 1 and an empty chat list.
+fn linked() -> Rig {
+    let r = opened()
+    r.state("WaitTdlibParameters")
+    let _ = r.ok("setTdlibParameters")
+    r.td("{'@type':'updateOption','name':'my_id','value':{'@type':'optionValueInteger','value':'1'}}")
+    r.state("Ready")
+    let _ = r.refuse("loadChats", 404, "Not Found")
+    r.sent = []
+    let _ = r.told()
+    let _ = r.did()
+    r
+}
+
+fn told_status(events: Vec<tw.Event>, status: tw.Status, detail: str) -> bool {
+    events.contains(.Status { status, detail: detail.clone() })
+}
+
+test "the capabilities are those of the Rust adapter" {
+    let can = capabilities()
+    assert can.support is .Supported && can.sends_text && can.sends_media && can.pages_history
+    assert can.typing && can.mentions && can.message_search && can.mark_read
+    assert can.actions == tw.Actions { reply: true, react: true, delete_for_me: true, delete_for_everyone: true, one_reaction: true, edit: true, forward: true }
+}

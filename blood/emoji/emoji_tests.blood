@@ -1,0 +1,33 @@
+namespace emoji
+
+fn cut(text: str) -> str { text[0..end_at(text, 0) ?? 0].clone() }
+
+test "an emoji is one picture" {
+    assert cut("👍 ok") == "👍"
+    assert cut("👍🏽 ok") == "👍🏽"
+    assert cut("❤️!") == "❤️"
+    assert cut("👨‍👩‍👧x") == "👨‍👩‍👧"
+    assert cut("🇧🇷🇩🇪") == "🇧🇷"
+    assert cut("3️⃣") == "3️⃣"
+    for text in ["3", "a", "", "é", "日本", "❤", "©", "…", "🇧"] { assert cut(text) == "" }
+}
+
+test "a text of emoji only" {
+    assert only("👍👍", 3) == .Some(2)
+    assert only("👍 ❤️ 😂", 3) == .Some(3)
+    assert only("👍👍👍👍", 3) == .None
+    assert only("👍 ok", 3) == .None
+    assert only("", 3) == .None
+}
+
+test "the system draws an emoji in color" {
+    provide { Native } {
+        let .Some(pixels) = draw("👍", 32) else { return assert false }
+        let colored: u64 = 0
+        for i in 0..1024 {
+            if pixels[i * 4 + 3] > 200 && pixels[i * 4] != pixels[i * 4 + 2] { colored += 1 }
+        }
+        assert colored > 200
+        assert draw("", 32) is .None
+    }
+}

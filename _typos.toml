@@ -1,3 +1,7 @@
+[files]
+# Patches quote the code of another project.
+extend-exclude = ["blood/patches/*.patch", "blood/host/fixtures/"]
+
 [default]
 # An SSH host key fingerprint is base64, not words.
 extend-ignore-re = ["api_id", "api_hash", "SHA256:[A-Za-z0-9+/]{43}"]

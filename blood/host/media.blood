@@ -1,0 +1,125 @@
+/// Audio and video players. The app chooses the number of each player.
+namespace host
+
+/// Why a player does not play.
+@derive(Copy, Eq, Show)
+pub enum PlayError {
+    /// The system has no GStreamer element or decoder for the file.
+    NoDecoder
+    /// The file is missing or damaged.
+    Unplayable
+}
+
+/// What a player does.
+@derive(Copy, Eq, Show)
+pub enum PlayState {
+    /// The file opens. No position yet.
+    Opening
+    Playing
+    Paused
+    /// The end of the file. `Host.resume` starts it again from the start.
+    Ended
+    /// It does not play. `Host.stop_player` is still necessary.
+    Failed(PlayError)
+    /// No player has this number.
+    Gone
+}
+
+priv fn play_state(state: i32, reason: i32) -> PlayState {
+    match state {
+        1 => .Opening
+        2 => .Playing
+        3 => .Paused
+        4 => .Ended
+        5 => .Failed(if reason == 1 { .NoDecoder } else { .Unplayable })
+        _ => .Gone
+    }
+}
+
+/// How a file plays.
+@derive(Copy, Eq, Show)
+pub struct Play {
+    /// Pictures too, as RGBA. Without it, only the sound plays.
+    pub video: bool = false
+    /// No sound device opens. For GIFs.
+    pub silent: bool = false
+    /// Starts again at the end, with no `Ended`.
+    pub repeat: bool = false
+    /// Opens the file and waits for `Host.resume`.
+    pub paused: bool = false
+    /// The start speed in percent.
+    pub rate: u32 = 100
+    /// A larger picture gets smaller to fit. 0 keeps the size, up to 4096.
+    pub max_side: u32 = 1920
+}
+
+/// Where a player is.
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    pub state: PlayState
+    pub position_ms: i64
+    /// 0 until it is known.
+    pub duration_ms: i64
+}
+
+/// One picture of a video: rows with no gap, four bytes for each pixel.
+pub struct Frame {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Goes up with each picture of the player.
+    pub serial: u64 = 0
+    pub rgba: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Plays a file with the player `player`. A player with the same number stops first.
+pub fn Host.play(h: Host, player: u64, path: str, how: Play) needs { Native } {
+    let flags: u64 = 0
+    if how.video { flags += 1 }
+    if how.silent { flags += 2 }
+    if how.repeat { flags += 4 }
+    if how.paused { flags += 8 }
+    let side = if how.max_side == 0 || how.max_side > 4096 { 4096 } else { how.max_side }
+    send(h, OP_PLAY, NO_ACCOUNT, player, flags + side.to_u64() * 256 + clamp_rate(how.rate) * 16777216, path, "")
+}
+
+priv fn clamp_rate(percent: u32) -> u64 { std.num.clamp(percent.to_u64(), 25, 400) }
+
+pub fn Host.pause(h: Host, player: u64) needs { Native } { send(h, OP_PAUSE, NO_ACCOUNT, player, 0, "", "") }
+
+/// Plays on. After the end, it plays from the start.
+pub fn Host.resume(h: Host, player: u64) needs { Native } { send(h, OP_RESUME, NO_ACCOUNT, player, 0, "", "") }
+
+pub fn Host.seek(h: Host, player: u64, position_ms: u64) needs { Native } { send(h, OP_SEEK, NO_ACCOUNT, player, position_ms, "", "") }
+
+/// The speed in percent, from 25 to 400. The pitch stays.
+pub fn Host.set_rate(h: Host, player: u64, percent: u32) needs { Native } {
+    send(h, OP_RATE, NO_ACCOUNT, player, clamp_rate(percent), "", "")
+}
+
+/// The volume in percent, from 0 to 100.
+pub fn Host.set_volume(h: Host, player: u64, percent: u32) needs { Native } {
+    send(h, OP_VOLUME, NO_ACCOUNT, player, std.num.min(percent, 100).to_u64(), "", "")
+}
+
+/// Ends the player and frees it.
+pub fn Host.stop_player(h: Host, player: u64) needs { Native } { send(h, OP_STOP_PLAYER, NO_ACCOUNT, player, 0, "", "") }
+
+/// The state and the position now. It is cheap: call it in each frame.
+pub fn Host.progress(h: Host, player: u64) -> Progress needs { Native } {
+    let raw = RawProgress {}
+    if Native.progress(h.raw, player, mut raw) == 0 { return Progress { state: .Gone, position_ms: 0, duration_ms: 0 } }
+    Progress { state: play_state(raw.state, raw.reason), position_ms: raw.position_ms, duration_ms: raw.duration_ms }
+}
+
+/// Puts the newest picture into `frame`, when it is newer than `frame.serial`. `frame` keeps its buffer
+/// for the next call. Start a new player with a new `Frame`.
+pub fn Host.frame(h: Host, player: u64, mut frame: Frame) -> bool needs { Native } {
+    let raw = RawFrame {}
+    if Native.frame(h.raw, player, frame.serial, mut raw) == 0 { return false }
+    frame.rgba.resize(raw.len, 0)
+    if Native.pixels(h.raw, player, mut frame.rgba.slice_mut(0, raw.len)) == 0 { return false }
+    frame.width = raw.width
+    frame.height = raw.height
+    frame.serial = raw.serial
+    true
+}

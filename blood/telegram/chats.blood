@@ -1,0 +1,495 @@
+/// The chat list, the people, the groups, and the status line of each chat.
+namespace telegram
+
+/// The chats of one `loadChats`.
+const CHAT_PAGE: i64 = 30
+/// The error code at the end of the chat list.
+const LIST_END: i64 = 404
+
+/// Asks for more of the main chat list. The chats come as updates.
+priv fn load_chats(mut a: Adapter, mut out: tw.Out) {
+    if !a.authorized || a.list_asked { return }
+    a.list_asked = true
+    let w = request("loadChats")
+    tag(mut w, "chat_list", "chatListMain")
+    w.field_i64("limit", CHAT_PAGE)
+    send(mut a, w, .ChatList, mut out)
+}
+
+/// `code` is 0 when TDLib loaded a page: then the next page loads.
+priv fn chats_loaded(mut a: Adapter, code: i64, mut out: tw.Out) {
+    a.list_asked = false
+    match code {
+        0 => {
+            status(mut out, .Ready, "Telegram chat list loaded.")
+            load_chats(mut a, mut out)
+        }
+        LIST_END => status(mut out, .Ready, "Telegram chat list is up to date.")
+        _ => status(mut out, .Error, "Could not load Telegram chats (TDLib $code).")
+    }
+    out.tell(.ChatListLoaded)
+}
+
+/// Every listed chat, newest first, for a session that just opened.
+priv fn tell_chats(mut a: Adapter, mut out: tw.Out) {
+    let ids: Vec<(i64, i64)> = []
+    a.chats.for_each { id, chat => if chat.order > 0 { ids.push((id, chat.order)) } }
+    ids.sort_by { x, y => if x.1 == y.1 { x.0.cmp(y.0) } else { y.1.cmp(x.1) } }
+    for (id, _) in ids {
+        tell_chat(a, id, mut out)
+        let _ = a.chats.modify(id) { mut chat => chat.status = .None }
+        tell_status(mut a, id, mut out)
+    }
+    a.look_at_topics = true
+}
+
+priv fn chat_of(a: Adapter, id: i64) -> Chat { a.chats.lookup(id) ?? Chat {} }
+
+/// Changes a chat, and tells the core when it is in the list or leaves it.
+priv fn change_chat(mut a: Adapter, id: i64, mut out: tw.Out, f: (mut Chat) -> ()) {
+    if id == 0 { return }
+    if !a.chats.contains(id) { a.chats.insert(id, Chat {}) }
+    let was = listed(a, id)
+    let _ = a.chats.modify(id) { mut chat => f(mut chat) }
+    if listed(a, id) {
+        tell_chat(a, id, mut out)
+        if !was {
+            a.look_at_topics = true
+            tell_status(mut a, id, mut out)
+        }
+    } else if was {
+        out.tell(.ChatRemoved(conversation_id(id)))
+        a.older.remove(id)
+        forget_topics(mut a, id)
+        let _ = a.chats.modify(id) { mut chat => chat.status = .None }
+    }
+}
+
+priv fn listed(a: Adapter, id: i64) -> bool {
+    let .Some(chat) = a.chats.get_view(id) else { return false }
+    chat.order > 0
+}
+
+/// Sends the row of a listed chat.
+priv fn tell_chat(a: Adapter, id: i64, mut out: tw.Out) {
+    let chat = chat_of(a, id)
+    if chat.order <= 0 { return }
+    let group = match chat.peer {
+        .Basic(_) => true
+        .Super { id: _, channel } => !channel
+        _ => false
+    }
+    out.tell(.Chat(tw.Conversation {
+        id: conversation_id(id)
+        participant: chat.title.clone()
+        title: chat.title.clone()
+        preview: chat.preview.clone()
+        unread: chat.unread
+        order: chat.order
+        last_at: chat.last_at
+        group
+        writable: can_write(a, chat)
+        muted: chat.muted ?? a.muted_scopes.contains(scope_of(chat.peer))
+        topics: has_topics(a, id)
+        avatar: tw.Avatar { accent: .Some(chat.accent), file: chat.photo, mini: chat.mini.clone() }
+    }))
+}
+
+priv fn scope_of(peer: Peer) -> Scope {
+    match peer {
+        .Basic(_) => .Group
+        .Super { id: _, channel } => if channel { .Channel } else { .Group }
+        _ => .Private
+    }
+}
+
+/// A forum, or a bot chat with topics.
+priv fn has_topics(a: Adapter, id: i64) -> bool {
+    let .Some(chat) = a.chats.get_view(id) else { return false }
+    match chat.peer {
+        .User(user) => {
+            let .Some(person) = a.users.get_view(user) else { return false }
+            person.topics
+        }
+        .Super { id: group, channel } => {
+            let .Some(row) = a.supers.get_view(group) else { return false }
+            row.forum && !channel
+        }
+        _ => false
+    }
+}
+
+priv fn can_write(a: Adapter, chat: Chat) -> bool {
+    let writes = match chat.peer {
+        .Basic(id) => a.basics.lookup(id)
+        .Super { id, channel: _ } => a.supers.lookup(id)
+        _ => return true
+    }
+    let .Some(group) = writes else { return true }
+    match group.writes { .Always => true, .Never => false, .AsChat => chat.can_send }
+}
+
+/// `updateNewChat`. TDLib sends it before each other use of the id.
+priv fn on_new_chat(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let .Some(c) = field(u, "chat") else { return }
+    let id = number_of(c, "id")
+    let peer: Peer = .Unknown
+    if field(c, "type") is .Some(kind) {
+        peer = match kind_of(kind) {
+            "chatTypePrivate" => .User(number_of(kind, "user_id"))
+            "chatTypeSecret" => .Secret(number_of(kind, "user_id"))
+            "chatTypeBasicGroup" => .Basic(number_of(kind, "basic_group_id"))
+            "chatTypeSupergroup" => .Super { id: number_of(kind, "supergroup_id"), channel: flag_of(kind, "is_channel") }
+            _ => .Unknown
+        }
+    }
+    let (preview, last_at) = last_line(c)
+    let photo = picture(c, "photo")
+    let title = title_of(c)
+    let outbox = number_of(c, "last_read_outbox_message_id")
+    let known = chat_of(a, id).outbox
+    if known > outbox { outbox = known }
+    let muted = mute_of(c)
+    let order = main_order(c) ?? 0
+    let accent = accent_of(c)
+    let can_send = may_send(c)
+    let unread = size_of(c, "unread_count")
+    let markup = number_of(c, "reply_markup_message_id")
+    change_chat(mut a, id, mut out) { mut chat =>
+        chat.title = title.clone()
+        chat.peer = peer
+        chat.order = order
+        chat.unread = unread
+        chat.preview = preview.clone()
+        chat.last_at = last_at
+        chat.muted = muted
+        chat.photo = photo.0
+        chat.mini = photo.1.clone()
+        chat.accent = accent
+        chat.outbox = outbox
+        chat.markup = markup
+        chat.can_send = can_send
+    }
+    if outbox > 0 { out.tell(.OutboxRead { conversation: conversation_id(id), last: outbox }) }
+}
+
+priv fn title_of(holder: std.json.DocNode) -> str {
+    let title = text_of(holder, "title").trim()
+    if title.is_empty() { "Chat" } else { title }
+}
+
+/// The preview line and the time of the last message.
+priv fn last_line(holder: std.json.DocNode) -> (str, i64) {
+    let .Some(message) = field(holder, "last_message") else { return ("", 0) }
+    (preview_line(map_content(message, "content").preview), number_of(message, "date"))
+}
+
+/// The small photo of a chat or a person, and its very small JPEG.
+priv fn picture(holder: std.json.DocNode, key: str) -> (Option<i64>, Vec<u8>) {
+    let .Some(photo) = field(holder, key) else { return (.None, []) }
+    let id = if field(photo, "small") is .Some(file) { number_of(file, "id") } else { 0 }
+    (if id > 0 { .Some(id) } else { .None }, mini_of(photo))
+}
+
+/// Telegram has seven base colors. The other ids are custom: they get the first color.
+priv fn accent_of(holder: std.json.DocNode) -> u8 {
+    let id = number_of(holder, "accent_color_id")
+    if id < 0 || id > 6 { 0 } else { id.to_u8() }
+}
+
+/// None follows the scope.
+priv fn mute_of(holder: std.json.DocNode) -> Option<bool> {
+    let .Some(settings) = field(holder, "notification_settings") else { return .None }
+    if flag_of(settings, "use_default_mute_for") { .None } else { .Some(number_of(settings, "mute_for") > 0) }
+}
+
+priv fn may_send(holder: std.json.DocNode) -> bool {
+    let .Some(permissions) = field(holder, "permissions") else { return true }
+    flag_of(permissions, "can_send_basic_messages")
+}
+
+/// The order in the main list, or none when the chat is not in it.
+priv fn main_order(holder: std.json.DocNode) -> Option<i64> {
+    let order: Option<i64> = .None
+    each(holder, "positions") { position =>
+        if kind_at(position, "list") == "chatListMain" { order = .Some(number_of(position, "order")) }
+    }
+    order
+}
+
+/// An update of one chat that changes only its row.
+priv fn on_chat_change(mut a: Adapter, kind: str, u: std.json.DocNode, mut out: tw.Out) {
+    let id = number_of(u, "chat_id")
+    match kind {
+        "updateChatTitle" => {
+            let title = title_of(u)
+            change_chat(mut a, id, mut out) { mut chat => chat.title = title.clone() }
+        }
+        "updateChatPhoto" => {
+            let photo = picture(u, "photo")
+            change_chat(mut a, id, mut out) { mut chat =>
+                chat.photo = photo.0
+                chat.mini = photo.1.clone()
+            }
+        }
+        "updateChatAccentColors" => {
+            let accent = accent_of(u)
+            change_chat(mut a, id, mut out) { mut chat => chat.accent = accent }
+        }
+        "updateChatPermissions" => {
+            let can_send = may_send(u)
+            change_chat(mut a, id, mut out) { mut chat => chat.can_send = can_send }
+        }
+        "updateChatPosition" => {
+            let .Some(position) = field(u, "position") else { return }
+            if kind_at(position, "list") != "chatListMain" { return }
+            let order = number_of(position, "order")
+            change_chat(mut a, id, mut out) { mut chat => chat.order = order }
+        }
+        "updateChatNotificationSettings" => {
+            let muted = mute_of(u)
+            change_chat(mut a, id, mut out) { mut chat => chat.muted = muted }
+        }
+        "updateChatReadInbox" => {
+            let unread = size_of(u, "unread_count")
+            change_chat(mut a, id, mut out) { mut chat => chat.unread = unread }
+        }
+        _ => {}
+    }
+}
+
+/// The positions here are the full list: no main position means that the chat left the list.
+priv fn on_last_message(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let order = main_order(u) ?? 0
+    let (preview, at) = last_line(u)
+    change_chat(mut a, number_of(u, "chat_id"), mut out) { mut chat =>
+        chat.order = order
+        chat.preview = preview.clone()
+        chat.last_at = at
+    }
+    if field(u, "last_message") is .Some(message) { tell_message(mut a, message, .Listed, mut out) }
+}
+
+priv fn on_outbox(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let id = number_of(u, "chat_id")
+    let last = number_of(u, "last_read_outbox_message_id")
+    if id == 0 || last <= chat_of(a, id).outbox { return }
+    if !a.chats.contains(id) { a.chats.insert(id, Chat {}) }
+    let _ = a.chats.modify(id) { mut chat => chat.outbox = last }
+    out.tell(.OutboxRead { conversation: conversation_id(id), last })
+}
+
+priv fn on_scope(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let scope: Scope = match kind_at(u, "scope") {
+        "notificationSettingsScopePrivateChats" => .Private
+        "notificationSettingsScopeGroupChats" => .Group
+        "notificationSettingsScopeChannelChats" => .Channel
+        _ => return
+    }
+    let .Some(settings) = field(u, "notification_settings") else { return }
+    let muted = number_of(settings, "mute_for") > 0
+    if a.muted_scopes.contains(scope) == muted { return }
+    if muted { a.muted_scopes.push(scope) } else { a.muted_scopes.retain { s => s != scope } }
+    for id in chats_with(a, { chat => chat.muted is .None && scope_of(chat.peer) == scope }) { tell_chat(a, id, mut out) }
+}
+
+priv fn chats_with(a: Adapter, wanted: Chat -> bool) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    a.chats.for_each { id, chat => if wanted(chat) { ids.push(id) } }
+    ids.sort()
+    ids
+}
+
+/// The person or the group of these chats changed. `row` says that the row changed too.
+priv fn peer_changed(mut a: Adapter, row: bool, mut out: tw.Out, wanted: Peer -> bool) {
+    for id in chats_with(a, { chat => wanted(chat.peer) }) {
+        if row {
+            tell_chat(a, id, mut out)
+            a.look_at_topics = true
+        }
+        tell_status(mut a, id, mut out)
+    }
+}
+
+priv fn on_user(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let .Some(person) = field(u, "user") else { return }
+    let id = number_of(person, "id")
+    let kind = kind_at(person, "type")
+    let name = one_line("${text_of(person, "first_name")} ${text_of(person, "last_name")}")
+    let photo = picture(person, "profile_photo")
+    let bot = kind == "userTypeBot"
+    let gone = kind == "userTypeDeleted" || kind == "userTypeUnknown"
+    let old = a.users.lookup(id) ?? User {}
+    let row = User {
+        name: if name.is_empty() { old.name.clone() } else { name }
+        handle: handle_of(person)
+        photo: photo.0
+        mini: photo.1
+        accent: accent_of(person)
+        gone
+    }
+    if bot {
+        row.status = .Some(.Bot)
+        if field(person, "type") is .Some(kind) { row.topics = flag_of(kind, "has_topics") }
+    } else if !gone && !flag_of(person, "is_support") {
+        row.status = .Some(presence(person))
+    }
+    let topics = row.topics != old.topics
+    a.users.insert(id, move row)
+    peer_changed(mut a, topics, mut out) { peer => peer == .User(id) || peer == .Secret(id) }
+}
+
+/// The first public name of a person.
+priv fn handle_of(person: std.json.DocNode) -> Option<str> {
+    let .Some(names) = field(person, "usernames") else { return .None }
+    let first: Option<str> = .None
+    if field(names, "active_usernames") is .Some(list) {
+        each_in(list) { name =>
+            let text = name.as_str() ?? ""
+            if first is .None && !text.is_empty() { first = .Some(text) }
+        }
+    }
+    first
+}
+
+priv fn presence(holder: std.json.DocNode) -> tw.ChatStatus {
+    let .Some(status) = field(holder, "status") else { return .LongAgo }
+    match kind_of(status) {
+        "userStatusOnline" => .Online
+        "userStatusOffline" => .LastSeen(number_of(status, "was_online"))
+        "userStatusRecently" => .Recently
+        "userStatusLastWeek" => .LastWeek
+        "userStatusLastMonth" => .LastMonth
+        _ => .LongAgo
+    }
+}
+
+priv fn on_user_status(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let id = number_of(u, "user_id")
+    let seen = presence(u)
+    let changed = false
+    let _ = a.users.modify(id) { mut person =>
+        // A bot, a deleted account, and the service account keep what they have.
+        if person.status is .Some(old) {
+            changed = !(old is .Bot) && old != seen
+            if changed { person.status = .Some(seen) }
+        }
+    }
+    if changed { peer_changed(mut a, false, mut out) { peer => peer == .User(id) || peer == .Secret(id) } }
+}
+
+priv fn on_basic_group(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let .Some(group) = field(u, "basic_group") else { return }
+    let id = number_of(group, "id")
+    let old = a.basics.lookup(id)
+    let writes: Writes = if flag_of(group, "is_active") { writes_of(group, false) } else { .Never }
+    a.basics.insert(id, Group { members: size_of(group, "member_count"), writes })
+    let row = if old is .Some(old) { old.writes != writes } else { true }
+    peer_changed(mut a, row, mut out) { peer => peer == .Basic(id) }
+}
+
+priv fn on_supergroup(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let .Some(group) = field(u, "supergroup") else { return }
+    let id = number_of(group, "id")
+    let known = a.supers.lookup(id)
+    let old = known ?? Group {}
+    let channel = flag_of(group, "is_channel")
+    let forum = flag_of(group, "is_forum") && !channel
+    let writes = writes_of(group, channel)
+    let members = size_of(group, "member_count")
+    // The count is 0 when TDLib does not know it.
+    if members == 0 { members = old.members }
+    a.supers.insert(id, Group { members, forum, writes })
+    super_changed(mut a, id, known is .None || old.forum != forum || old.writes != writes, mut out)
+}
+
+priv fn super_changed(mut a: Adapter, id: i64, row: bool, mut out: tw.Out) {
+    peer_changed(mut a, row, mut out) { peer => if peer is .Super { id: group, channel: _ } { group == id } else { false } }
+}
+
+priv fn on_supergroup_info(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let id = number_of(u, "supergroup_id")
+    let .Some(info) = field(u, "supergroup_full_info") else { return }
+    let members = size_of(info, "member_count")
+    if members == 0 { return }
+    if !a.supers.contains(id) { a.supers.insert(id, Group {}) }
+    let _ = a.supers.modify(id) { mut group => group.members = members }
+    super_changed(mut a, id, false, mut out)
+}
+
+/// Whether this account can write in a group or a channel.
+priv fn writes_of(group: std.json.DocNode, channel: bool) -> Writes {
+    let .Some(member) = field(group, "status") else { return .AsChat }
+    match kind_of(member) {
+        "chatMemberStatusCreator" => .Always
+        "chatMemberStatusAdministrator" => {
+            if !channel { return .Always }
+            let .Some(rights) = field(member, "rights") else { return .Never }
+            if flag_of(rights, "can_post_messages") { .Always } else { .Never }
+        }
+        "chatMemberStatusMember" => if channel { .Never } else { .AsChat }
+        "chatMemberStatusRestricted" => {
+            let .Some(permissions) = field(member, "permissions") else { return .Never }
+            if flag_of(permissions, "can_send_basic_messages") { .AsChat } else { .Never }
+        }
+        "chatMemberStatusLeft" | "chatMemberStatusBanned" => .Never
+        _ => .AsChat
+    }
+}
+
+/// `my_id` is the id of this account.
+priv fn on_option(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    if text_of(u, "name") != "my_id" { return }
+    let .Some(value) = field(u, "value") else { return }
+    let me = number_of(value, "value")
+    a.me = me
+    peer_changed(mut a, false, mut out) { peer => peer == .User(me) }
+}
+
+/// The status line of a chat: a person, or the count of a group. The own chat has none.
+priv fn status_of(a: Adapter, id: i64) -> Option<tw.ChatStatus> {
+    let .Some(chat) = a.chats.get_view(id) else { return .None }
+    match chat.peer {
+        .User(user) | .Secret(user) => {
+            if user == a.me { return .None }
+            let .Some(person) = a.users.get_view(user) else { return .None }
+            person.status
+        }
+        .Basic(group) => {
+            let .Some(row) = a.basics.lookup(group) else { return .None }
+            if row.members == 0 { .None } else { .Some(.Members(row.members)) }
+        }
+        .Super { id: group, channel } => {
+            let .Some(row) = a.supers.lookup(group) else { return .None }
+            if row.members == 0 { return .None }
+            .Some(if channel { .Subscribers(row.members) } else { .Members(row.members) })
+        }
+        .Unknown => .None
+    }
+}
+
+/// Sends the status line of a listed chat when it changed.
+priv fn tell_status(mut a: Adapter, id: i64, mut out: tw.Out) {
+    let now = status_of(a, id)
+    if !a.authorized || !listed(a, id) || chat_of(a, id).status == now { return }
+    let _ = a.chats.modify(id) { mut chat => chat.status = now }
+    out.tell(.ChatStatus { conversation: conversation_id(id), status: now })
+}
+
+/// The name of a person for a message row.
+priv fn user_name(a: Adapter, id: i64) -> str {
+    let .Some(person) = a.users.get_view(id) else { return "Telegram user" }
+    if person.name.is_empty() { "Telegram user" } else { person.name.clone() }
+}
+
+/// The name of the sender of a reaction or a typing state.
+priv fn sender_name(a: Adapter, sender: std.json.DocNode) -> str {
+    match kind_of(sender) {
+        "messageSenderUser" => user_name(a, number_of(sender, "user_id"))
+        "messageSenderChat" => {
+            let .Some(chat) = a.chats.get_view(number_of(sender, "chat_id")) else { return "Telegram chat" }
+            chat.title.clone()
+        }
+        _ => "Telegram chat"
+    }
+}

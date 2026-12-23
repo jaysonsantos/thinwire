@@ -1,0 +1,468 @@
+/// Joins the core to the adapters, and the adapters to the host. An ask of the core goes to the
+/// adapter of its account, the adapter tells the core, and the host runs the effects.
+namespace desk
+
+struct TelegramPlug { account: tw.Account, a: telegram.Adapter }
+struct DiscordPlug { account: tw.Account, a: discord.Adapter }
+struct SlackPlug { account: tw.Account, a: slack.Adapter }
+struct HelperPlug { account: tw.Account, a: helper.Adapter }
+
+/// A player whose pictures the window shows.
+struct Reel {
+    player: u64
+    frame: host.Frame = host.Frame {}
+    /// The host has a new picture.
+    fresh: bool = false
+    image: ui.ImageId = ui.ImageId.none()
+    w: u32 = 0
+    h: u32 = 0
+}
+
+/// A file dialog, or a copy, that is not over.
+struct Saving { id: u64, from: str }
+
+pub struct Wires {
+    h: host.Host
+    now: i64 = 0
+    telegram: Vec<TelegramPlug> = []
+    discord: Vec<DiscordPlug> = []
+    slack: Vec<SlackPlug> = []
+    helpers: Vec<HelperPlug> = []
+    /// The accounts that got `Shutdown` and did not answer yet, and what waits for their end.
+    stopping: Vec<tw.Account> = []
+    held: Vec<tw.Ask> = []
+    updates: update.Updates
+    /// The names of the open notifications.
+    notes: Vec<(u64, core.NoteKey)> = []
+    note_count: u64 = 0
+    badge: u64 = 0
+    reels: Vec<Reel> = []
+    /// Images of players that ended. They free between two frames.
+    old_images: Vec<ui.ImageId> = []
+    /// Errands that need the window.
+    window: Vec<Errand> = []
+    saving: Vec<Saving> = []
+    asked: u64 = 0
+    /// The settings, the mutes, and the sessions on the disk.
+    prefs: prefs.Prefs = prefs.Prefs.new()
+    mutes: str = ""
+    saved: Vec<tw.Account> = []
+    /// Requests of the command line with no answer yet, and the file for the next frame.
+    waiting: Vec<Waiting> = []
+    shot: str = ""
+    raise: bool = false
+}
+
+/// The update check and the cards both number their requests from 1. The host has one channel for
+/// the app, so the numbers of the update check start here.
+const UPDATE_IDS: u64 = 1_000_000_000
+
+/// How long one turn takes packets of the host.
+const DRAIN_MS: i64 = 8
+
+const PICK: u64 = 1
+
+fn capabilities(kind: tw.Kind) -> tw.Capabilities {
+    match kind {
+        .Telegram => telegram.capabilities()
+        .Discord => discord.capabilities()
+        .Slack => slack.capabilities()
+        .WhatsApp | .Signal => helper.capabilities(kind)
+    }
+}
+
+// region: adapters
+
+fn Wires.has(w: Wires, account: tw.Account) -> bool {
+    match account.kind {
+        .Telegram => w.telegram.any { p => p.account == account }
+        .Discord => w.discord.any { p => p.account == account }
+        .Slack => w.slack.any { p => p.account == account }
+        .WhatsApp | .Signal => w.helpers.any { p => p.account == account }
+    }
+}
+
+/// Makes the adapter of each account of the sidebar.
+fn Wires.plug(mut w: Wires, c: core.Core) needs { host.Native } {
+    if c.closing { return }
+    for b in c.inboxes {
+        let account = b.account
+        if w.has(account) { continue }
+        match account.kind {
+            .Telegram => w.telegram.push(TelegramPlug { account, a: telegram.Adapter.new(account) })
+            .Discord => w.discord.push(DiscordPlug { account, a: discord.Adapter.new(account) })
+            .Slack => w.slack.push(SlackPlug { account, a: slack.Adapter.new(account) })
+            .WhatsApp | .Signal => w.helpers.push(HelperPlug { account, a: helper.Adapter.new(account) })
+        }
+        w.h.start(account)
+    }
+}
+
+fn Wires.unplug(mut w: Wires, account: tw.Account) needs { host.Native } {
+    w.stopping.retain { s => s != account }
+    w.telegram.retain { p => p.account != account }
+    w.discord.retain { p => p.account != account }
+    w.slack.retain { p => p.account != account }
+    w.helpers.retain { p => p.account != account }
+    w.h.stop(account)
+}
+
+fn Wires.ask(mut w: Wires, account: tw.Account, move command: tw.Command, mut out: tw.Out) {
+    let now = w.now
+    match account.kind {
+        .Telegram => if w.telegram.find_index({ p => p.account == account }) is .Some(i) { w.telegram[i].a.ask(move command, now, mut out) }
+        .Discord => if w.discord.find_index({ p => p.account == account }) is .Some(i) { w.discord[i].a.ask(move command, now, mut out) }
+        .Slack => if w.slack.find_index({ p => p.account == account }) is .Some(i) { w.slack[i].a.ask(move command, now, mut out) }
+        .WhatsApp | .Signal => if w.helpers.find_index({ p => p.account == account }) is .Some(i) { w.helpers[i].a.ask(move command, now, mut out) }
+    }
+}
+
+fn Wires.wake(mut w: Wires, account: tw.Account, move event: tw.HostEvent, mut out: tw.Out) {
+    let now = w.now
+    match account.kind {
+        .Telegram => if w.telegram.find_index({ p => p.account == account }) is .Some(i) { w.telegram[i].a.wake(move event, now, mut out) }
+        .Discord => if w.discord.find_index({ p => p.account == account }) is .Some(i) { w.discord[i].a.wake(move event, now, mut out) }
+        .Slack => if w.slack.find_index({ p => p.account == account }) is .Some(i) { w.slack[i].a.wake(move event, now, mut out) }
+        .WhatsApp | .Signal => if w.helpers.find_index({ p => p.account == account }) is .Some(i) { w.helpers[i].a.wake(move event, now, mut out) }
+    }
+}
+
+// endregion
+
+/// Gives the core what an adapter told, and the host what it asked.
+fn App.deliver(mut a: App, mut w: Wires, account: tw.Account, mut out: tw.Out) needs { host.Native } {
+    for event in move out.take_events() {
+        if event is .Stopped { w.unplug(account) }
+        a.core.apply(tw.Tell { account, event: move event }, a.now_ms)
+        a.stale = true
+    }
+    for effect in move out.take_effects() { w.h.run(account, move effect) }
+}
+
+/// Runs the asks of the core until there is none.
+fn App.serve(mut a: App, mut w: Wires) needs { host.Native } {
+    if a.demo is .Some(_) {
+        let now = w.now
+        a.pump_demo(now)
+        return
+    }
+    for _ in 0..64 {
+        if a.core.api_keys is .Some(keys) {
+            w.h.run_app(.SecretSet { name: "telegram.api_id", value: keys.0.clone() })
+            w.h.run_app(.SecretSet { name: "telegram.api_hash", value: keys.1.clone() })
+            a.core.api_keys = .None
+        }
+        w.plug(a.core)
+        let asks = a.core.take_asks()
+        let waiting = std.mem.replace(mut w.held, [])
+        for ask in move waiting { asks.push(move ask) }
+        let busy = false
+        for ask in move asks {
+            let account = ask.account
+            if w.stopping.contains(account) {
+                w.held.push(move ask)
+                continue
+            }
+            busy = true
+            if ask.command is .Shutdown { w.stopping.push(account) }
+            let out = tw.Out.new()
+            w.ask(account, ask.command.clone(), mut out)
+            a.deliver(mut w, account, mut out)
+        }
+        if !busy { break }
+    }
+}
+
+/// Takes what the host has, for some milliseconds at most.
+fn App.drain(mut a: App, mut w: Wires) needs { host.Native, std.sys.Host, ui.WindowHost } {
+    let end = host.mono_ms() + DRAIN_MS
+    while w.h.next() is .Some(packet) {
+        match packet {
+            .Account { account, event } => {
+                let out = tw.Out.new()
+                w.wake(account, event.clone(), mut out)
+                a.deliver(mut w, account, mut out)
+            }
+            .App(event) => a.app_event(mut w, event)
+            .Desktop(event) => a.desktop(mut w, event)
+        }
+        a.serve(mut w)
+        if host.mono_ms() >= end { break }
+    }
+}
+
+// region: the app's own requests
+
+fn update_effect(move effect: tw.Effect) -> tw.Effect {
+    match effect {
+        .Http(request) => .Http(tw.Request { id: request.id + UPDATE_IDS, ..request.clone() })
+        .Timer { id, after_ms } => .Timer { id: id + UPDATE_IDS, after_ms }
+        _ => effect.clone()
+    }
+}
+
+/// The event of the update check with its own number, or none.
+fn update_event(event: tw.HostEvent) -> Option<tw.HostEvent> {
+    match event {
+        .Http { id, status, headers, body } => if id > UPDATE_IDS { .Some(.Http { id: id - UPDATE_IDS, status, headers: headers.clone(), body: body.clone() }) } else { .None }
+        .HttpFailed { id, error } => if id > UPDATE_IDS { .Some(.HttpFailed { id: id - UPDATE_IDS, error: error.clone() }) } else { .None }
+        .Timer { id } => if id > UPDATE_IDS { .Some(.Timer { id: id - UPDATE_IDS }) } else { .None }
+        _ => .None
+    }
+}
+
+/// Any number: it only spreads the update checks of many computers.
+fn some_number(w: Wires) -> u64 { hash_n(w.now.to_u64(), 7) }
+
+fn App.updated(mut a: App, mut w: Wires, mut out: tw.Out) needs { host.Native } {
+    for effect in move out.take_effects() { w.h.run_app(update_effect(move effect)) }
+    a.ui.update = w.updates.prompt()
+    a.stale = true
+}
+
+fn App.app_event(mut a: App, mut w: Wires, event: tw.HostEvent) needs { host.Native } {
+    let random = some_number(w)
+    if update_event(event) is .Some(own) {
+        let out = tw.Out.new()
+        w.updates.wake(own, random, mut out)
+        a.updated(mut w, mut out)
+        return
+    }
+    match event {
+        .Secret { name, value, .. } => if name == "telegram.api_id" {
+            a.ui.has_keys = value is .Some(_)
+            a.stale = true
+        }
+        .SecretStored { name, ok } => if name == "telegram.api_id" && ok { a.ui.has_keys = true }
+        _ => {
+            let out = tw.Out.new()
+            if a.ui.cards.wake(event, a.now_ms, mut out) { a.stale = true }
+            for effect in move out.take_effects() { w.h.run_app(move effect) }
+        }
+    }
+}
+
+/// Starts the cards of the links in view.
+fn App.fetch_cards(mut a: App, mut w: Wires) needs { host.Native } {
+    if a.ui.want_cards.is_empty() || !a.core.prefs.link_previews { return }
+    let out = tw.Out.new()
+    for url in a.ui.want_cards.clone() { a.ui.cards.ask(url, a.now_ms, mut out) }
+    for effect in move out.take_effects() { w.h.run_app(move effect) }
+}
+
+// endregion
+
+// region: desktop
+
+fn App.desktop(mut a: App, mut w: Wires, event: host.Desktop) needs { host.Native, std.sys.Host, ui.WindowHost } {
+    match event {
+        .ShowRequested => w.raise = true
+        .Control { id, line } => a.request(mut w, id, line)
+        .NotificationClicked { token } => {
+            w.raise = true
+            for n in w.notes {
+                if "${n.0}" != token { continue }
+                let key = n.1.clone()
+                a.act(.OpenNotification { account: key.account, chat: key.chat, topic: key.topic })
+                break
+            }
+        }
+        .ColorScheme { scheme } => {
+            // With no choice, the window stays dark, as the Rust app does.
+            a.ui.system_dark = !(scheme is .Light)
+            a.stale = true
+        }
+        .ReduceMotion { on } => {
+            a.ui.still = on
+            a.stale = true
+        }
+        .Network { cost } => a.act(.SetNetworkCost(match cost { .Unknown => .Unknown, .Metered => .Metered, .Unmetered => .Unmetered }))
+        .FilesPicked { id, paths, failed } => a.picked(mut w, id, paths, failed)
+        .Clipboard { png, .. } => a.paste_picture(w, png)
+        .Copied { ok, .. } => if !ok { a.trouble("The file was not saved.", "The folder did not take the copy.", "Choose another folder.") }
+        .Player { player, state } => {
+            let played: Option<Played> = match state {
+                .Playing => .Some(.Going)
+                .Paused => .Some(.Paused)
+                .Ended => .Some(.Ended)
+                .Failed(_) => .Some(.Failed)
+                .Opening | .Gone => .None
+            }
+            if played is .Some(p) { a.player_event(player, p) }
+        }
+        .Frame { player } => {
+            if w.reels.find_index({ r => r.player == player }) is .Some(i) { w.reels[i].fresh = true }
+        }
+    }
+}
+
+fn App.trouble(mut a: App, happened: str, why: str, next: str) {
+    a.core.error = .Some(core.UserError { happened: happened.clone(), why: why.clone(), next: next.clone() })
+    a.stale = true
+}
+
+/// The answer of a file dialog.
+fn App.picked(mut a: App, mut w: Wires, id: u64, paths: Vec<str>, failed: bool) needs { host.Native, std.sys.Fs } {
+    if failed { a.trouble("No file dialog opened.", "The desktop has no file portal that answers.", "Install xdg-desktop-portal and a portal for your desktop.") }
+    if id == PICK {
+        a.add_files(paths)
+        return
+    }
+    let .Some(i) = w.saving.find_index({ s => s.id == id }) else { return }
+    if !paths.is_empty() { w.h.copy_file(id, w.saving[i].from, paths[0]) }
+    let _ = w.saving.try_remove(i)
+}
+
+/// Puts photos and videos into the compose field.
+fn App.add_files(mut a: App, paths: Vec<str>) needs { std.sys.Fs } {
+    if paths.is_empty() { return }
+    let files: Vec<tw.Outgoing> = []
+    let refused = false
+    for path in paths {
+        if outgoing(path) is .Some(file) { files.push(file) } else { refused = true }
+    }
+    a.act(.AddFiles { files, refused })
+}
+
+/// A photo or a video by its name, or none.
+fn outgoing_kind(path: str) -> Option<tw.OutKind> {
+    let dot = path.rfind(".") catch { std.NotFound {} => return .None }
+    let kind = path[dot + 1..].clone().ascii_lower_str()
+    match kind {
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "heic" | "heif" | "bmp" => .Some(.Photo)
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "3gp" => .Some(.Video)
+        _ => .None
+    }
+}
+
+fn outgoing(path: str) -> Option<tw.Outgoing> needs { std.sys.Fs } {
+    let kind = outgoing_kind(path)?
+    let name = std.path.file_name(path) catch { std.NotFound {} => return .None }
+    let (width, height): (u32, u32) = (0, 0)
+    if kind is .Photo {
+        let bytes = std.sys.Fs.read_regular_bounded(path, MOST_BYTES) catch { std.sys.IoError { .. } => return .None }
+        if image.probe(bytes.view_of(), image.Caps { max_pixels: MOST_PIXELS }) is .Some(head) {
+            width = head.w
+            height = head.h
+        }
+    }
+    .Some(tw.Outgoing { path: path.clone(), name, kind, width, height })
+}
+
+/// A picture of the clipboard becomes a file of the compose field.
+fn App.paste_picture(mut a: App, w: Wires, png: Vec<u8>) needs { host.Native, std.sys.Fs } {
+    if png.is_empty() || a.core.open_chat(a.core.pane) is .None { return }
+    let path = std.path.join(paste_folder(w), "pasted-${a.now_ms}.png")
+    std.sys.Fs.write_atomic(path, png) catch {
+        std.sys.IoError { .. } => {
+            a.trouble("The picture was not pasted.", "The cache folder did not take it.", "Save the picture as a file and attach it.")
+            return
+        }
+    }
+    a.add_files([path])
+}
+
+fn paste_folder(w: Wires) -> str needs { host.Native } { std.path.join(w.h.folders().cache, "pasted") }
+
+// endregion
+
+// region: errands
+
+/// Does what the window asked for. The errands that need the window itself wait for it.
+fn App.run_errands(mut a: App, mut w: Wires) needs { host.Native } {
+    let errands = std.mem.replace(mut a.ui.errands, [])
+    for e in move errands {
+        match e {
+            .OpenUrl(url) => w.h.open_url(url)
+            .OpenFile { path, message } => if !w.h.open_file(path) {
+                a.ui.open_failed.push(message.clone())
+                a.stale = true
+            }
+            .Copy(_) | .Paste | .Quit => w.window.push(e.clone())
+            .PickMedia => w.h.pick_media(PICK, "Add photos or videos")
+            .PickSave { name, from } => {
+                w.asked += 1
+                let id = PICK + w.asked
+                w.saving.push(Saving { id, from: from.clone() })
+                w.h.pick_save(id, "Save file", name)
+            }
+            .Play { player, path, video, gif, side } => {
+                w.drop_reel(player)
+                if video { w.reels.push(Reel { player }) }
+                w.h.play(player, path, host.Play { video, silent: gif, repeat: gif, max_side: side })
+            }
+            .Pause(player) => w.h.pause(player)
+            .Resume(player) => w.h.resume(player)
+            .Stop(player) => {
+                w.h.stop_player(player)
+                w.drop_reel(player)
+                for g in mut a.ui.gifs { if g.player == player { g.image = ui.ImageId.none() } }
+            }
+            .Update(action) => {
+                let out = tw.Out.new()
+                let random = some_number(w)
+                w.updates.act(action, random, mut out)
+                a.updated(mut w, mut out)
+            }
+        }
+    }
+}
+
+fn Wires.drop_reel(mut w: Wires, player: u64) {
+    let .Some(i) = w.reels.find_index({ r => r.player == player }) else { return }
+    if w.reels[i].image != ui.ImageId.none() { w.old_images.push(w.reels[i].image) }
+    let _ = w.reels.try_remove(i)
+}
+
+// endregion
+
+/// Everything after a change: the adapters, the errands, the notifications, and the layout.
+fn App.settle(mut a: App, mut w: Wires) needs { host.Native, std.sys.Host, ui.WindowHost } {
+    a.serve(mut w)
+    if a.stale { a.after_core() }
+    a.serve(mut w)
+    if a.stale {
+        a.lay_out()
+        a.fetch_cards(mut w)
+        a.serve(mut w)
+    }
+    a.run_errands(mut w)
+    a.tell_desktop(mut w)
+    a.finish_requests(mut w)
+}
+
+/// The notifications and the count on the icon.
+fn App.tell_desktop(mut a: App, mut w: Wires) needs { host.Native, std.sys.Fs } {
+    for note in a.core.take_notes() {
+        match note {
+            .Show(n) => {
+                let token = w.note_token(n.key)
+                let picture = a.note_picture(w, n.key, token)
+                w.h.notify(host.Notification { token: "$token", title: n.title.clone(), body: n.body(), image: picture })
+            }
+            .Update(n) => {
+                let token = w.note_token(n.key)
+                w.h.update_notification(host.Notification { token: "$token", title: n.title.clone(), body: n.body(), image: note_file(w, token) })
+            }
+            .Dismiss(key) => {
+                let token = w.note_token(key)
+                w.h.dismiss("$token")
+                w.notes.retain { k => k.0 != token }
+            }
+        }
+    }
+    let count = a.core.badge()
+    if count != w.badge {
+        w.badge = count
+        w.h.badge(std.num.min(count, 9999).to_u32())
+    }
+}
+
+/// The number of a notification. The desktop never sees the chat.
+fn Wires.note_token(mut w: Wires, key: core.NoteKey) -> u64 {
+    for n in w.notes { if n.1 == key { return n.0 } }
+    w.note_count += 1
+    if w.notes.len() >= 256 { let _ = w.notes.try_remove(0) }
+    w.notes.push((w.note_count, key.clone()))
+    w.note_count
+}

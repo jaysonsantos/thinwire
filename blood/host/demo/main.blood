@@ -1,0 +1,66 @@
+/// `hostdemo [clip]`: takes the lock, or tells the running one to show itself. Then it opens TDLib with no
+/// login, plays the clip with no sound, answers the control endpoint, and ends after 3 seconds.
+/// Give it folders of its own: `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `THINWIRE_KEYRING=memory`.
+namespace hostdemo
+
+const TELEGRAM: tw.Account = tw.Account { kind: .Telegram, slot: 0 }
+const RUN_MS: u64 = 3000
+
+pub fn main() -> u8 needs { std.os.Libc } {
+    provide { std.sys.Host, host.Native } {
+        let h = host.Host.open(host.Options {}) catch {
+            host.OpenError.Folders => { say("no folders"); return 1 }
+            host.OpenError.System => { say("no threads"); return 1 }
+        }
+        let code = run(h)
+        let start = host.mono_ms()
+        h.close()
+        say("closed in ${host.mono_ms() - start} ms")
+        code
+    }
+}
+
+priv fn run(h: host.Host) -> u8 needs { host.Native, std.sys.Env, std.sys.Stdio } {
+    match h.lock() {
+        .Taken => {}
+        .Held => { say("already running: ${host.ask_show(h.folders().data)}"); return 0 }
+        .Failed => { say("no lock"); return 1 }
+    }
+    say("show ${h.serve_show()}, control ${h.serve_control()}")
+    h.start(TELEGRAM)
+    h.run(TELEGRAM, .TdOpen)
+    h.run_app(.Timer { id: 1, after_ms: RUN_MS })
+    if std.sys.Env.arg(0) is .Some(clip) { h.play(1, clip, host.Play { video: true, silent: true, repeat: true }) }
+    let picture = host.Frame {}
+    let frames: u64 = 0
+    loop {
+        if !h.wait(1000) { continue }
+        while h.next() is .Some(packet) {
+            match packet {
+                .Account { event, .. } => say("account: ${name_of(event)}")
+                .App(.Timer(1)) => {
+                    say("pictures: ${frames}, the last one ${picture.width}x${picture.height}")
+                    return 0
+                }
+                .App(event) => say("app: ${name_of(event)}")
+                .Desktop(.Frame(player)) => { if h.frame(player, mut picture) { frames += 1 } }
+                .Desktop(.Control { id, line }) => h.reply(id, "you said ${line.len()} bytes")
+                .Desktop(.ShowRequested) => say("another one wants the window")
+                .Desktop(.Player { state, .. }) => say("player: ${state}")
+                .Desktop(_) => {}
+            }
+        }
+    }
+}
+
+/// What happened, with no text of it: TDLib lines can hold user data.
+priv fn name_of(event: tw.HostEvent) -> str {
+    match event {
+        .Start { .. } => "start"
+        .Td(json) => "TDLib line of ${json.len()} bytes"
+        .Timer(id) => "timer ${id}"
+        _ => "something else"
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }

@@ -1,0 +1,57 @@
+/// The check of the bot token, and the invite link of the bot.
+namespace discord
+
+/// Why a token does not go out.
+@derive(Copy, Eq, Show)
+pub enum TokenFault {
+    Empty
+    /// A user token, or a token that does not prove that it is a bot.
+    NotBot
+}
+
+const SCHEMES: [str; 3] = ["bot", "bearer", "user"]
+
+/// The scheme of `value` and the text after it. The scheme is empty when the first word is not one.
+fn split_scheme(value: str) -> (str, str) {
+    let text = value.trim()
+    let end = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) == ' ' || text.byte(i) == '\t' {
+            end = i
+            break
+        }
+    }
+    let word = text[0..end].clone().ascii_lower_str()
+    for scheme in SCHEMES {
+        if word == scheme { return (scheme.clone(), text[end..].trim().clone()) }
+    }
+    ("", text.clone())
+}
+
+/// The value of the `Authorization` header. Discord takes a bot token only after the word "Bot".
+/// A user token and a bearer token do not go out: this program runs no user account.
+pub fn authorization(token: str) -> str fails { TokenFault } {
+    let rest = token.trim()
+    if rest.is_empty() { fail TokenFault.Empty }
+    loop {
+        let (scheme, payload) = split_scheme(rest)
+        if scheme == "bearer" || scheme == "user" { fail TokenFault.NotBot }
+        if payload.is_empty() || payload.ascii_lower_str().starts_with("mfa.") { fail TokenFault.NotBot }
+        rest = payload
+        if scheme.is_empty() { break }
+    }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b <= 32 || b >= 127 { fail TokenFault.NotBot }
+    }
+    "Bot $rest"
+}
+
+/// Add Reactions, View Channel, Send Messages, and Read Message History.
+pub const INVITE_PERMISSIONS: u64 = 68672
+
+/// The page that adds the bot to a server, or none for an id that is not one.
+pub fn invite_link(client_id: u64) -> Option<str> {
+    if client_id == 0 { return .None }
+    .Some("https://discord.com/oauth2/authorize?client_id=$client_id&permissions=$INVITE_PERMISSIONS&scope=bot")
+}

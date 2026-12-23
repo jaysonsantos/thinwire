@@ -1,0 +1,305 @@
+/// Topics of forums and of bots: their lists, their rows, and the messages that wait for a row.
+namespace telegram
+
+const TOPIC_PAGE: i64 = 100
+/// The most pages of one topic list.
+const TOPIC_PAGES: u64 = 20
+const RETRY_FIRST_MS: i64 = 30000
+const RETRY_MOST_MS: i64 = 600000
+/// The most topic lists that load at one time.
+const LISTS_AT_ONCE: u64 = 4
+
+/// The topic in field `topic_id`. TDLib gives each message of a group with no topics a reply
+/// thread too, so only a chat with topics keeps it.
+priv fn topic_of(a: Adapter, chat: i64, holder: std.json.DocNode) -> Option<tw.Topic> {
+    if !has_topics(a, chat) { return .None }
+    let .Some(topic) = field(holder, "topic_id") else { return .None }
+    match kind_of(topic) {
+        "messageTopicForum" => .Some(.Forum(number_of(topic, "forum_topic_id")))
+        "messageTopicThread" => .Some(.Thread(number_of(topic, "message_thread_id")))
+        _ => .None
+    }
+}
+
+/// TDLib has 32 bits for the id of a forum topic.
+priv fn good_topic(topic: Option<tw.Topic>) -> bool {
+    match topic {
+        .Some(.Forum(id)) => id > 0 && id <= 2147483647
+        .Some(.Thread(id)) => id > 0
+        .None => true
+    }
+}
+
+priv fn put_topic(mut w: std.json.Writer, topic: Option<tw.Topic>) {
+    match topic {
+        .Some(.Forum(id)) => {
+            begin(mut w, "topic_id", "messageTopicForum")
+            w.field_i64("forum_topic_id", id)
+            w.end_object()
+        }
+        .Some(.Thread(id)) => {
+            begin(mut w, "topic_id", "messageTopicThread")
+            w.field_i64("message_thread_id", id)
+            w.end_object()
+        }
+        .None => {}
+    }
+}
+
+priv fn list_index(a: Adapter, chat: i64) -> Option<u64> { a.topics.find_index({ row => row.chat == chat }) }
+
+priv fn forget_topics(mut a: Adapter, chat: i64) { a.topics.retain { row => row.chat != chat } }
+
+/// Loads the list of each listed forum that has none.
+priv fn load_due_topics(mut a: Adapter, mut out: tw.Out) {
+    if !a.look_at_topics || !a.authorized { return }
+    a.look_at_topics = false
+    let now = a.now
+    let due: Vec<i64> = []
+    let ids: Vec<i64> = []
+    a.chats.for_each { id, chat => if chat.order > 0 { ids.push(id) } }
+    ids.sort()
+    for id in ids {
+        if !has_topics(a, id) { continue }
+        if list_index(a, id) is .Some(at) {
+            let row = a.topics.get_view(at) ?? continue
+            if row.loaded || row.loading || row.retry_at > now { continue }
+        }
+        due.push(id)
+    }
+    for id in due {
+        if a.topics.count({ row => row.loading }) >= LISTS_AT_ONCE {
+            a.look_at_topics = true
+            return
+        }
+        load_topics(mut a, id, mut out)
+    }
+}
+
+/// Loads the topic list of a chat from its start.
+priv fn load_topics(mut a: Adapter, chat: i64, mut out: tw.Out) {
+    if list_index(a, chat) is .None { a.topics.push(TopicList { chat }) }
+    for row in mut a.topics {
+        if row.chat == chat {
+            if row.loading { return }
+            row.loading = true
+        }
+    }
+    ask_topics(mut a, chat, TopicPage {}, mut out)
+}
+
+priv fn ask_topics(mut a: Adapter, chat: i64, page: TopicPage, mut out: tw.Out) {
+    let w = request("getForumTopics")
+    w.field_i64("chat_id", chat)
+    w.field_str("query", "")
+    w.field_i64("offset_date", page.date)
+    w.field_i64("offset_message_id", page.message)
+    w.field_i64("offset_forum_topic_id", page.topic)
+    w.field_i64("limit", TOPIC_PAGE)
+    send(mut a, w, .TopicList { chat, page }, mut out)
+}
+
+priv fn topics_came(mut a: Adapter, chat: i64, page: TopicPage, answer: std.json.DocNode, mut out: tw.Out) {
+    let count: i64 = 0
+    each(answer, "topics") { topic =>
+        count += 1
+        keep_topic(mut a, chat, topic, mut out)
+    }
+    let next = TopicPage {
+        date: number_of(answer, "next_offset_date")
+        message: number_of(answer, "next_offset_message_id")
+        topic: number_of(answer, "next_offset_forum_topic_id")
+        seen: page.seen + count
+        pages: page.pages + 1
+    }
+    let stuck = next.date == page.date && next.message == page.message && next.topic == page.topic
+    if count > 0 && next.seen < number_of(answer, "total_count") && next.pages < TOPIC_PAGES && !stuck {
+        return ask_topics(mut a, chat, next, mut out)
+    }
+    for row in mut a.topics {
+        if row.chat == chat {
+            row.loading = false
+            row.loaded = true
+            row.wait_ms = 0
+        }
+    }
+    a.look_at_topics = true
+}
+
+/// The list tries again after 30 seconds, then after twice that time, up to 10 minutes.
+priv fn topics_failed(mut a: Adapter, chat: i64, mut out: tw.Out) {
+    let now = a.now
+    for row in mut a.topics {
+        if row.chat != chat { continue }
+        row.loading = false
+        row.wait_ms = if row.wait_ms == 0 { RETRY_FIRST_MS } else { row.wait_ms * 2 }
+        if row.wait_ms > RETRY_MOST_MS { row.wait_ms = RETRY_MOST_MS }
+        row.retry_at = now.saturating_add(row.wait_ms)
+    }
+    a.look_at_topics = true
+    set_topic_timer(a, mut out)
+}
+
+/// One timer serves every list: it ends when the first list may try again.
+priv fn set_topic_timer(a: Adapter, mut out: tw.Out) {
+    let wait: i64 = -1
+    for row in a.topics {
+        if row.loaded || row.loading || row.retry_at <= a.now { continue }
+        let left = row.retry_at - a.now
+        if wait < 0 || left < wait { wait = left }
+    }
+    if wait > 0 { out.run(.Timer { id: TIMER_TOPICS, after_ms: wait.to_u64() }) }
+}
+
+/// The row of a `forumTopic`.
+priv fn keep_topic(mut a: Adapter, chat: i64, topic: std.json.DocNode, mut out: tw.Out) {
+    let .Some(info) = field(topic, "info") else { return }
+    let id = number_of(info, "forum_topic_id")
+    if id <= 0 { return }
+    let row = tw.ChatTopic {
+        conversation: conversation_id(chat)
+        topic: .Forum(id)
+        name: text_of(info, "name")
+        unread: size_of(topic, "unread_count")
+        last_at: if field(topic, "last_message") is .Some(message) { number_of(message, "date") } else { 0 }
+        general: flag_of(info, "is_general")
+        hidden: flag_of(info, "is_hidden")
+        closed: flag_of(info, "is_closed")
+        muted: mute_of(topic) ?? false
+    }
+    let read = number_of(topic, "last_read_inbox_message_id")
+    if list_index(a, chat) is .None { a.topics.push(TopicList { chat }) }
+    for list in mut a.topics {
+        if list.chat != chat { continue }
+        let marked = false
+        for mark in mut list.reads {
+            if mark.0 == id {
+                mark.1 = read
+                marked = true
+            }
+        }
+        if !marked { list.reads.push((id, read)) }
+        let known = false
+        for old in mut list.rows {
+            if old.topic.number() == id {
+                old = row.clone()
+                known = true
+            }
+        }
+        if !known { list.rows.push(row.clone()) }
+    }
+    out.tell(.Topic(row))
+}
+
+priv fn topic_row(a: Adapter, chat: i64, id: i64) -> Option<tw.ChatTopic> {
+    let at = list_index(a, chat) ?? return .None
+    let list = a.topics.get_view(at) ?? return .None
+    for row in list.rows {
+        if row.topic.number() == id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+/// Asks for the row of one topic, when that is not asked already.
+priv fn ask_topic(mut a: Adapter, chat: i64, topic: i64, mut out: tw.Out) {
+    let waits = false
+    a.asked.for_each { _, then =>
+        if then is .OneTopic { chat: c, topic: t } { if c == chat && t == topic { waits = true } }
+    }
+    if waits { return }
+    let w = request("getForumTopic")
+    w.field_i64("chat_id", chat)
+    w.field_i64("forum_topic_id", topic)
+    send(mut a, w, .OneTopic { chat, topic }, mut out)
+}
+
+/// The name or the state of a topic changed.
+priv fn on_topic_info(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let .Some(info) = field(u, "info") else { return }
+    let chat = number_of(info, "chat_id")
+    let id = number_of(info, "forum_topic_id")
+    let name = text_of(info, "name")
+    let general = flag_of(info, "is_general")
+    let hidden = flag_of(info, "is_hidden")
+    let closed = flag_of(info, "is_closed")
+    let known = change_topic(mut a, chat, id, mut out) { mut row =>
+        row.name = name.clone()
+        row.general = general
+        row.hidden = hidden
+        row.closed = closed
+    }
+    // A new topic. A forum with no list gets it from the load of its list.
+    if !known && list_loaded(a, chat) { ask_topic(mut a, chat, id, mut out) }
+}
+
+priv fn change_topic(mut a: Adapter, chat: i64, id: i64, mut out: tw.Out, f: (mut tw.ChatTopic) -> ()) -> bool {
+    for list in mut a.topics {
+        if list.chat != chat { continue }
+        for row in mut list.rows {
+            if row.topic.number() == id {
+                let old = row.clone()
+                f(mut row)
+                if row != old { out.tell(.Topic(row.clone())) }
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn list_loaded(a: Adapter, chat: i64) -> bool { a.topics.any({ list => list.chat == chat && list.loaded }) }
+
+/// This update has the mute and the read mark, not the unread count. TDLib sends one for each topic
+/// at start, so only a topic whose read mark moved, or a new topic of a loaded list, loads again.
+priv fn on_topic(mut a: Adapter, u: std.json.DocNode, mut out: tw.Out) {
+    let chat = number_of(u, "chat_id")
+    let id = number_of(u, "forum_topic_id")
+    let read = number_of(u, "last_read_inbox_message_id")
+    let known: Option<i64> = .None
+    for list in a.topics {
+        if list.chat != chat { continue }
+        for mark in list.reads { if mark.0 == id { known = .Some(mark.1) } }
+    }
+    let moved = if known is .Some(mark) { mark != read } else { list_loaded(a, chat) }
+    if moved { ask_topic(mut a, chat, id, mut out) }
+    let muted = mute_of(u) ?? false
+    let _ = change_topic(mut a, chat, id, mut out) { mut row => row.muted = muted }
+}
+
+/// The chat and the topic of an update about a message.
+priv fn update_place(a: Adapter, u: std.json.DocNode) -> (i64, i64) {
+    let .Some(message) = field(u, "message") else { return (number_of(u, "chat_id"), 0) }
+    let chat = number_of(message, "chat_id")
+    if kind_of(u) != "updateNewMessage" { return (chat, 0) }
+    (chat, if topic_of(a, chat, message) is .Some(.Forum(id)) { id } else { 0 })
+}
+
+/// A message in a topic with no row waits for the row, so its mute and its title are known.
+/// The later updates of that chat wait too, so their order stays.
+priv fn hold(mut a: Adapter, line: str, u: std.json.DocNode, mut out: tw.Out) -> bool {
+    let (chat, topic) = update_place(a, u)
+    let unknown = topic > 0 && topic_row(a, chat, topic) is .None
+    if !unknown && !a.held.any({ row => row.chat == chat }) { return false }
+    a.held.push(Held { chat, topic: if unknown { topic } else { 0 }, line: line.clone() })
+    if unknown { ask_topic(mut a, chat, topic, mut out) }
+    true
+}
+
+/// The answer for `topic` came, or it failed: what waited goes on in its order.
+priv fn release(mut a: Adapter, chat: i64, topic: i64, mut out: tw.Out) {
+    let waiting = std.mem.replace(mut a.held, [])
+    let mine: Vec<Held> = []
+    for row in waiting {
+        if row.chat == chat { mine.push(row.clone()) } else { a.held.push(row.clone()) }
+    }
+    for row in mine {
+        let doc = std.json.Doc.parse(row.line) catch { std.json.Bad { .. } => continue }
+        let u = doc.root()
+        // A topic whose request failed does not wait again.
+        if row.topic == topic && !a.held.any({ other => other.chat == chat }) {
+            message_update(mut a, u, mut out)
+        } else if !hold(mut a, row.line, u, mut out) {
+            message_update(mut a, u, mut out)
+        }
+    }
+}

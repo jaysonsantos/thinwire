@@ -1,0 +1,203 @@
+/// Commands of the core to commands of a helper, and events of a helper to events of the core.
+/// A helper is another program, so every part of its events is checked here.
+namespace helper
+
+/// The status text of a helper that could not move the files of a store that does not open.
+const MOVE_FAILED: str = "session could not be moved aside. It was left in place. Nothing was deleted."
+
+const TITLE_CHARS: u64 = 300
+const DESCRIPTION_CHARS: u64 = 600
+
+/// The wire form of a command, or none for a command that no helper takes.
+/// `phone` crosses for WhatsApp only: Signal has no pair code.
+fn to_wire(kind: tw.Kind, move command: tw.Command) -> Option<WireCommand> {
+    .Some(match move command {
+        .Connect => .Connect
+        .Disconnect => .Disconnect
+        .Unlink => .Unlink
+        .LoadChats => .LoadChats
+        .OpenChat { conversation } => .OpenChat { conversation }
+        .LoadOlder { conversation, topic: .None, before, cursor } => .LoadOlder { conversation, before, cursor }
+        .View { conversation, topic: .None } => .View { conversation }
+        .SendText { conversation, topic: .None, body, request, reply_to } => {
+            .SendText { conversation, body, request, reply_to }
+        }
+        .SendMedia { conversation, topic: .None, files, caption, request } => {
+            .SendMedia { conversation, files: files.map { f => WireFile { path: f.path.clone(), kind: f.kind } }, caption, request }
+        }
+        .Resend { conversation, message, request } => .Resend { conversation, message, request }
+        .Delete { conversation, message, for_everyone } => .Delete { conversation, message, for_everyone }
+        .React { conversation, message, emoji, add } => .React { conversation, message, emoji, add }
+        .Forward { from, messages, to, topic: .Chat } => .Forward { from, messages, to }
+        .MarkRead { conversation } => .MarkRead { conversation }
+        .SetAutoDownload { on } => .SetAutoDownload { on }
+        .DownloadVoice { file } => .DownloadVoice { file: wire_handle(file)? }
+        .DownloadVideo { file } => .DownloadVideo { file: wire_handle(file)? }
+        .DownloadDocument { file } => .DownloadDocument { file: wire_handle(file)? }
+        .AcceptGate => .AcceptGate
+        .BeginLink { generation, phone } => {
+            let keep = kind is .WhatsApp && !phone.trim().is_empty()
+            .BeginLink { generation, phone: if keep { .Some(phone) } else { .None } }
+        }
+        .CancelLink => .CancelLink
+        .RetryStoreKey => .RetryStoreKey
+        _ => return .None
+    })
+}
+
+/// The event for the core, or none when it shows nothing or is not for this protocol.
+fn from_wire(kind: tw.Kind, move event: WireEvent) -> Option<tw.Event> {
+    .Some(match move event {
+        .Status { status, detail } => .Status { status, detail }
+        .Link { state } => .Link { state }
+        .SessionEnded => .SessionEnded
+        .Chat { chat } => .Chat { chat }
+        .ChatRemoved { conversation } => .ChatRemoved { conversation }
+        .Message { row } => .Message { message: tidy(kind, row) }
+        .Replaced { conversation, old, row } => .Replaced { conversation, old, message: tidy(kind, row) }
+        .Body { conversation, message, body } => {
+            let links = tw.with_web_links(body, [])
+            .Content { conversation, message, content: tw.Content { body, links } }
+        }
+        .Removed { conversation, messages } => .Removed { conversation, messages }
+        .Delivery { conversation, message, delivery } => .Delivery { conversation, message, delivery }
+        .SendAccepted { conversation, request } => .SendAccepted { conversation, request }
+        .SendRejected { conversation, request } => .SendRejected { conversation, request }
+        .Failed { conversation, detail } => .Failed { conversation, detail }
+        .Notice { text } => .Notice { text }
+        .ChatListLoaded => .ChatListLoaded
+        .HistoryLoaded { conversation, cursor } => .HistoryLoaded { conversation, cursor: resume_at(cursor) }
+        .OlderLoaded { conversation, before, more, note, cursor } => {
+            .OlderLoaded { conversation, topic: .None, before, more, note, cursor: resume_at(cursor) }
+        }
+        .Qr { code, generation } => .Qr { code, generation }
+        .PairCode { code, generation } => {
+            if kind != .WhatsApp { return .None }
+            .PairCode { code, generation }
+        }
+        .StoreAccess { fault } => .StoreAccess { fault }
+        .VoiceReady { file, path } => {
+            if absolute(path) { .VoiceReady { file: file.to_i64(), path } } else { no_voice(file) }
+        }
+        .VoiceFailed { file } => no_voice(file)
+        .VideoReady { file, path } => {
+            if absolute(path) { .VideoReady { file: file.to_i64(), path } } else { .VideoFailed { file: file.to_i64() } }
+        }
+        .VideoFailed { file } => .VideoFailed { file: file.to_i64() }
+        .FileReady { file, path } => {
+            if absolute(path) { .FileReady { file: file.to_i64(), path } } else { .FileFailed { file: file.to_i64() } }
+        }
+        .FileFailed { file } => .FileFailed { file: file.to_i64() }
+        .Avatar { conversation, photo } => {
+            if !has_bytes(photo) { return .None }
+            .ChatAvatar { conversation, avatar: tw.Avatar { bytes: photo.sizes[0].bytes.clone() } }
+        }
+        .Reactions { conversation, message, reactions } => {
+            .Reactions { conversation, message, reactions: shown_reactions(reactions) }
+        }
+    })
+}
+
+fn no_voice(file: i32) -> tw.Event { .VoiceFailed { file: file.to_i64(), stop: .Unplayable } }
+
+/// The app opens only an absolute path of a helper.
+fn absolute(path: str) -> bool { path.starts_with("/") }
+
+/// The place in the store of the helper where the next page starts.
+fn resume_at(cursor: Option<Cursor>) -> Option<u64> {
+    if cursor is .Some(c) && c.resume { .Some(c.before_ms) } else { .None }
+}
+
+fn has_bytes(photo: tw.Photo) -> bool { photo.sizes.any { size => !size.bytes.is_empty() } }
+
+fn shown_reactions(move reactions: Vec<tw.Reaction>) -> Vec<tw.Reaction> {
+    let shown = move reactions
+    shown.retain { r => !r.emoji.is_empty() && r.count > 0 }
+    shown
+}
+
+/// Drops the parts that show nothing, cleans names, and finds the links of the text.
+fn tidy(kind: tw.Kind, move row: WireMessage) -> tw.Message {
+    let WireMessage { message, mentions } = move row
+    let m = move message
+    let prefix = "${kind.key()}:"
+    let ranges: Vec<(u64, u64, Option<str>)> = []
+    for mention in mentions {
+        let chat: Option<str> = if mention.conversation is .Some(id) && id.starts_with(prefix) && id.len() > prefix.len() {
+            .Some(id.clone())
+        } else { .None }
+        ranges.push((mention.start.to_u64(), mention.end.to_u64(), chat))
+    }
+    m.links = tw.with_web_links(m.body, tw.mention_links(m.body, ranges))
+    if m.photo is .Some(photo) && !has_bytes(photo) { m.photo = .None }
+    if m.audio is .Some(audio) && audio.file <= 0 { m.audio = .None }
+    if m.video is .Some(video) && video.file <= 0 { m.video = .None }
+    if m.file is .Some(file) {
+        let clean = tw.File { name: file_name(file.name), mime: file.mime.clone(), size: file.size, file: if file.file > 0 { file.file } else { 0 } }
+        m.file = .Some(clean)
+    }
+    m.reactions = shown_reactions(std.mem.replace(mut m.reactions, []))
+    m.preview = if m.preview is .Some(card) { shown_card(card) } else { .None }
+    m
+}
+
+/// The name of a document from another person: no folder, and never empty.
+fn file_name(name: str) -> str {
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '/' || name.byte(i) == '\\' { start = i + 1 }
+    }
+    let base = trimmed(name[start..])
+    if base.is_empty() { "File" } else { base }
+}
+
+/// `text` with no white space at its ends. `std.text.trim` takes ASCII white space only.
+fn trimmed(text: str) -> str {
+    let (start, end) = (text.len(), 0u64)
+    for (at, c) in text.char_indices() {
+        if std.text.is_whitespace(c) {
+            if end == text.len() { end = at }
+        } else {
+            if start > at { start = at }
+            end = text.len()
+        }
+    }
+    if start >= end { "" } else { text[start..end].clone() }
+}
+
+/// White space and line ends become one space.
+fn one_line(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            gap = !out.is_empty()
+        } else {
+            if gap { out.push(" ") }
+            gap = false
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+/// The first `most` characters, with "…" as the last one when the text is longer.
+fn clipped(text: str, most: u64) -> str {
+    let count: u64 = 0
+    let cut: u64 = 0
+    for (at, _) in text.char_indices() {
+        if count + 1 == most { cut = at }
+        count += 1
+    }
+    if count <= most { text.clone() } else { "${text[0..cut]}…" }
+}
+
+/// The card of a link, or none when its address does not open or it shows nothing.
+fn shown_card(card: tw.Preview) -> Option<tw.Preview> {
+    let url = tw.openable_url(card.url)?
+    let photo: Option<tw.Photo> = if card.photo is .Some(p) && has_bytes(p) { .Some(p.clone()) } else { .None }
+    let title = clipped(one_line(card.title), TITLE_CHARS)
+    let description = clipped(trimmed(card.description), DESCRIPTION_CHARS)
+    if title.is_empty() && description.is_empty() && photo is .None { return .None }
+    .Some(tw.Preview { url, site: clipped(one_line(card.site), TITLE_CHARS), title, description, photo, video: card.video })
+}

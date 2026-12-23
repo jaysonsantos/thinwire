@@ -1,0 +1,296 @@
+namespace telegram
+
+fn page(messages: Vec<str>) -> str { "{'@type':'messages','messages':[${std.text.join(messages, ",")}]}" }
+
+/// The messages in `events`.
+fn messages(events: Vec<tw.Event>) -> Vec<tw.Message> {
+    let found: Vec<tw.Message> = []
+    for event in events { if event is .Message(m) { found.push(m.clone()) } }
+    found
+}
+
+fn bodies(events: Vec<tw.Event>) -> Vec<str> { [m.body.clone() for m in messages(events)] }
+
+/// A linked account with the one-to-one chat 5 of Ada and the group -3.
+fn chatting() -> Rig {
+    let r = linked()
+    r.td(user_json(5, "Ada", ",'profile_photo':{'small':{'id':70}}"))
+    r.td(chat_json(5, private_chat(5), "Ada", 7))
+    r.td(chat_json(-3, "{'@type':'chatTypeBasicGroup','basic_group_id':3}", "Trip", 6))
+    let _ = r.told()
+    r
+}
+
+test "a new message is live, and it changes the row of its chat" {
+    let r = chatting()
+    r.td(new_message(message_json(5, 100, 5, "hello", ",'reply_to':{'@type':'messageReplyToMessage','chat_id':5,'message_id':90},'edit_date':1800")))
+    let events = r.told()
+    assert events[0] == .Message(tw.Message {
+        conversation: "telegram:5", id: "telegram:5:100", sender: "Ada", body: "hello", sent_at: 1700, arrival: .Live,
+        reply_to: .Some("telegram:5:90"), edited: true,
+    })
+    let row = rows(events)[0].clone()
+    assert row.preview == "hello" && row.last_at == 1700
+}
+
+test "a group shows the picture of a sender before the message" {
+    let r = chatting()
+    r.td(new_message(message_json(-3, 100, 5, "hi", "")))
+    r.td(new_message(message_json(-3, 101, 6, "who", "")))
+    let events = r.told()
+    assert events[0] == .SenderAvatar { conversation: "telegram:-3", sender: "Ada", avatar: tw.Avatar { accent: .Some(2), file: .Some(70) } }
+    let rows = messages(events)
+    assert rows[0].sender == "Ada" && rows[1].sender == "Telegram user"
+}
+
+test "a channel post has the title of its chat as the sender" {
+    let r = chatting()
+    r.td("{'@type':'updateNewMessage','message':{'id':9,'chat_id':-3,'sender_id':{'@type':'messageSenderChat','chat_id':-3},'content':{'@type':'messageText','text':{'text':'x'}}}}")
+    assert messages(r.told())[0].sender == "Trip"
+}
+
+test "the delivery of an own message" {
+    let r = chatting()
+    r.td("{'@type':'updateChatReadOutbox','chat_id':5,'last_read_outbox_message_id':100}")
+    let _ = r.told()
+    let states: Vec<(i64, str, tw.Delivery)> = [
+        (100, "", .Read),
+        (101, "", .Sent),
+        (102, ",'sending_state':{'@type':'messageSendingStatePending'}", .Pending),
+        (103, ",'sending_state':{'@type':'messageSendingStateFailed'}", .Failed),
+    ]
+    for (id, state, delivery) in states {
+        r.td(new_message(message_json(5, id, 1, "x", ",'is_outgoing':true$state")))
+        let m = messages(r.told())[0].clone()
+        assert m.delivery == delivery && m.outbound && m.sender == "you"
+    }
+}
+
+test "the server gives an own message its id, or refuses it" {
+    let r = chatting()
+    r.td("{'@type':'updateMessageSendSucceeded','old_message_id':7,'message':${message_json(5, 100, 1, "x", ",'is_outgoing':true")}}")
+    let events = r.told()
+    let .Replaced { conversation, old, message } = events[0] else { assert false; return }
+    assert conversation == "telegram:5" && old == "telegram:5:7" && message.id == "telegram:5:100" && message.delivery is .Sent
+    assert events[1] == .Status { status: .Ready, detail: "Message sent." }
+    r.td("{'@type':'updateMessageSendFailed','old_message_id':8,'error':{'code':400,'message':'secret text'},'message':${message_json(5, 8, 1, "x", ",'is_outgoing':true")}}")
+    let events = r.told()
+    assert messages(events)[0].delivery is .Failed
+    assert events[1] == .Status { status: .Error, detail: "Telegram did not send the message (TDLib 400)." }
+}
+
+test "new text, buttons, reactions, and deletes" {
+    let r = chatting()
+    r.td("{'@type':'updateMessageContent','chat_id':5,'message_id':9,'new_content':{'@type':'messageText','text':{'text':'new'}}}")
+    assert r.told() == [.Content { conversation: "telegram:5", message: "telegram:5:9", content: tw.Content { body: "new" } }]
+    r.td("{'@type':'updateMessageEdited','chat_id':5,'message_id':9,'edit_date':1}")
+    assert r.told() == [.Buttons { conversation: "telegram:5", message: "telegram:5:9", keyboard: .None }, .Edited { conversation: "telegram:5", message: "telegram:5:9" }]
+    r.td("{'@type':'updateMessageInteractionInfo','chat_id':5,'message_id':9,'interaction_info':{'reactions':{'reactions':[{'type':{'@type':'reactionTypeEmoji','emoji':'👍'},'total_count':4,'is_chosen':true,'recent_sender_ids':[{'@type':'messageSenderUser','user_id':1},{'@type':'messageSenderUser','user_id':5},{'@type':'messageSenderChat','chat_id':-3}]},{'type':{'@type':'reactionTypePaid'},'total_count':1}]}}}")
+    assert r.told() == [.Reactions { conversation: "telegram:5", message: "telegram:5:9", reactions: [tw.Reaction { emoji: "👍", count: 4, mine: true, names: ["Ada", "Trip"] }] }]
+    r.td("{'@type':'updateDeleteMessages','chat_id':5,'message_ids':[9],'from_cache':true}")
+    assert r.told() == []
+    r.td("{'@type':'updateDeleteMessages','chat_id':5,'message_ids':[9,10],'is_permanent':true}")
+    assert r.told() == [.Removed { conversation: "telegram:5", messages: ["telegram:5:9", "telegram:5:10"] }]
+}
+
+test "TDLib finds links in a text with no entities, and late links of an old text do not come" {
+    let r = chatting()
+    r.td(new_message(message_json(5, 100, 5, "see a.example", "")))
+    let _ = r.told()
+    let found = "{'@type':'textEntities','entities':[{'offset':4,'length':9,'type':{'@type':'textEntityTypeUrl'}}]}"
+    let _ = r.reply("getTextEntities", found)
+    let link = tw.Link { start: 4, end: 13, target: .Web("https://a.example") }
+    assert r.told() == [.Content { conversation: "telegram:5", message: "telegram:5:100", content: tw.Content { body: "see a.example", links: [link] } }]
+    r.td(new_message(message_json(5, 101, 5, "see b.example", "")))
+    r.td("{'@type':'updateMessageContent','chat_id':5,'message_id':101,'new_content':{'@type':'messageText','text':{'text':'gone'}}}")
+    let _ = r.told()
+    let _ = r.reply("getTextEntities", found)
+    assert r.told() == []
+}
+
+test "a chat opens with its history, oldest message first" {
+    let r = chatting()
+    r.ask(.OpenChat("telegram:5"))
+    assert r.told() == [.Status { status: .Ready, detail: "Loading recent messages." }]
+    let asked = r.reply("getChatHistory", page([message_json(5, 100, 5, "c", "")]))
+    assert asked.contains(quoted("'chat_id':5,'from_message_id':0,'offset':0,'limit':40,'only_local':false"))
+    // One message can be only the cache of TDLib: it is asked once more.
+    assert r.told() == []
+    let _ = r.reply("getChatHistory", page([message_json(5, 100, 5, "c", ""), "null", message_json(5, 90, 5, "b", ""), message_json(5, 80, 5, "a", "")]))
+    let events = r.told()
+    assert bodies(events) == ["a", "b", "c"] && messages(events)[0].arrival is .History
+    assert events[events.len() - 1] == .HistoryLoaded { conversation: "telegram:5", cursor: .None }
+    assert r.waits() == []
+}
+
+test "the first page stays when the second one is not longer, or fails" {
+    let r = chatting()
+    for again in [true, false] {
+        r.ask(.OpenChat("telegram:5"))
+        let _ = r.reply("getChatHistory", page([message_json(5, 100, 5, "c", "")]))
+        let _ = if again { r.reply("getChatHistory", page([])) } else { r.refuse("getChatHistory", 500, "x") }
+        let events = r.told()
+        assert bodies(events) == ["c"] && told_status(events, .Ready, "Recent messages loaded.")
+    }
+    r.ask(.OpenChat("telegram:5"))
+    let _ = r.refuse("getChatHistory", 400, "x")
+    let events = r.told()
+    assert told_status(events, .Error, "Could not load messages (TDLib 400).")
+    assert events.contains(.HistoryLoaded { conversation: "telegram:5", cursor: .None })
+}
+
+test "an open that cannot work says why and ends" {
+    let r = idle()
+    r.ask(.OpenChat("telegram:5"))
+    assert told_status(r.told(), .Error, "Telegram is not ready. Open a chat after authorization.")
+    let r = linked()
+    r.ask(.OpenChat("slack:5"))
+    let events = r.told()
+    assert told_status(events, .Error, "That chat id is not a Telegram chat.") && events.contains(.HistoryLoaded { conversation: "slack:5", cursor: .None })
+}
+
+test "older pages go to the start of the chat" {
+    let r = chatting()
+    let load = tw.Command.LoadOlder { conversation: "telegram:5", topic: .None, before: "telegram:5:100", cursor: .None }
+    r.ask(.LoadOlder { conversation: "telegram:5", topic: .None, before: "telegram:5:100", cursor: .None })
+    // Only the anchor: TDLib did not look at the server yet.
+    let first = r.reply("getChatHistory", page([message_json(5, 100, 5, "c", "")]))
+    assert first.contains(quoted("'from_message_id':100,'offset':0,'limit':50"))
+    let _ = r.reply("getChatHistory", page([message_json(5, 100, 5, "c", ""), message_json(5, 90, 5, "b", ""), message_json(5, 80, 5, "a", "")]))
+    let events = r.told()
+    assert bodies(events) == ["a", "b"]
+    assert events[2] == .OlderLoaded { conversation: "telegram:5", topic: .None, before: "telegram:5:100", more: true, note: .None, cursor: .None }
+    // The same page again asks nothing.
+    r.ask(move load)
+    assert r.waits() == [] && r.told().len() == 1
+    r.ask(.LoadOlder { conversation: "telegram:5", topic: .None, before: "telegram:5:80", cursor: .None })
+    let _ = r.reply("getChatHistory", page([]))
+    assert r.told() == [.OlderLoaded { conversation: "telegram:5", topic: .None, before: "telegram:5:80", more: false, note: .None, cursor: .None }]
+    r.ask(.LoadOlder { conversation: "telegram:5", topic: .None, before: "telegram:5:70", cursor: .None })
+    assert r.waits() == [] && r.told() == [.OlderLoaded { conversation: "telegram:5", topic: .None, before: "telegram:5:70", more: false, note: .None, cursor: .None }]
+}
+
+test "an older page that fails can be asked again" {
+    let r = chatting()
+    r.ask(.LoadOlder { conversation: "telegram:5", topic: .None, before: "telegram:5:100", cursor: .None })
+    let _ = r.refuse("getChatHistory", 500, "x")
+    assert r.told() == [.OlderLoaded { conversation: "telegram:5", topic: .None, before: "telegram:5:100", more: true, note: .Some("Could not load older messages (TDLib 500)."), cursor: .None }]
+    r.ask(.LoadOlder { conversation: "telegram:5", topic: .None, before: "telegram:5:100", cursor: .None })
+    let _ = r.reply("getChatHistory", page([message_json(5, 100, 5, "c", "")]))
+    let _ = r.reply("getChatHistory", page([message_json(5, 100, 5, "c", "")]))
+    // Two pages with only the anchor are not the start of the chat.
+    assert r.told() == [.OlderLoaded { conversation: "telegram:5", topic: .None, before: "telegram:5:100", more: true, note: .None, cursor: .None }]
+    r.ask(.LoadOlder { conversation: "telegram:5", topic: .None, before: "telegram:-3:100", cursor: .None })
+    assert r.told() == [.OlderLoaded { conversation: "telegram:5", topic: .None, before: "telegram:-3:100", more: false, note: .None, cursor: .None }]
+}
+
+test "the history of a topic" {
+    let r = forum()
+    r.ask(.OpenTopic { conversation: "telegram:-6", topic: .Forum(2) })
+    let asked = r.reply("getForumTopicHistory", page([message_json(-6, 100, 5, "b", in_topic(2)), message_json(-6, 90, 5, "a", in_topic(2))]))
+    assert asked.contains(quoted("'forum_topic_id':2,'chat_id':-6,'from_message_id':0,'offset':0,'limit':40"))
+    let events = r.told()
+    assert bodies(events) == ["a", "b"] && messages(events)[0].topic == .Some(.Forum(2))
+    assert events[events.len() - 1] == .HistoryLoaded { conversation: "telegram:-6", cursor: .None }
+    r.ask(.LoadOlder { conversation: "telegram:-6", topic: .Some(.Thread(3)), before: "telegram:-6:90", cursor: .None })
+    let asked = r.reply("getMessageThreadHistory", page([]))
+    assert asked.contains(quoted("'message_id':3,'chat_id':-6,'from_message_id':90"))
+    assert r.told() == [.OlderLoaded { conversation: "telegram:-6", topic: .Some(.Thread(3)), before: "telegram:-6:90", more: false, note: .None, cursor: .None }]
+}
+
+test "only the viewed chat is marked read" {
+    let r = chatting()
+    r.td(new_message(message_json(5, 100, 5, "a", "")))
+    r.td(new_message(message_json(5, 101, 5, "b", "")))
+    assert r.waits() == []
+    r.ask(.View { conversation: .Some("telegram:5"), topic: .None })
+    assert r.request("viewMessages").contains(quoted("'chat_id':5,'message_ids':[101],'force_read':true"))
+    let _ = r.ok("viewMessages")
+    r.td(new_message(message_json(5, 102, 5, "c", "")))
+    assert r.ok("viewMessages").contains("[102]")
+    // An own message and a message of another chat are not views.
+    r.td(new_message(message_json(5, 103, 1, "d", ",'is_outgoing':true")))
+    r.td(new_message(message_json(-3, 9, 5, "e", "")))
+    assert r.waits() == []
+    r.ask(.View { conversation: .None, topic: .None })
+    r.td(new_message(message_json(5, 104, 5, "f", "")))
+    assert r.waits() == []
+    r.ask(.View { conversation: .Some("telegram:5"), topic: .None })
+    assert r.ok("viewMessages").contains("[104]")
+    r.ask(.View { conversation: .Some("telegram:5"), topic: .None })
+    assert r.waits() == []
+}
+
+test "a view that fails is tried at the next view" {
+    let r = chatting()
+    r.ask(.View { conversation: .Some("telegram:5"), topic: .None })
+    r.td(new_message(message_json(5, 100, 5, "a", "")))
+    let _ = r.refuse("viewMessages", 500, "x")
+    assert !told_status(r.told(), .Error, "Could not mark messages read (TDLib 500).")
+    r.ask(.View { conversation: .Some("telegram:5"), topic: .None })
+    assert r.ok("viewMessages").contains("[100]")
+}
+
+test "a history page of the viewed chat is read, and another page waits" {
+    let r = chatting()
+    r.ask(.OpenChat("telegram:5"))
+    r.ask(.View { conversation: .Some("telegram:5"), topic: .None })
+    for _ in 0..2 { let _ = r.reply("getChatHistory", page([message_json(5, 100, 5, "b", ""), message_json(5, 90, 5, "a", "")])) }
+    let _ = r.told()
+    assert r.refuse("viewMessages", 500, "x").contains("[90,100]")
+    assert told_status(r.told(), .Error, "Could not mark messages read (TDLib 500).")
+
+    let r = chatting()
+    r.ask(.OpenChat("telegram:5"))
+    for _ in 0..2 { let _ = r.reply("getChatHistory", page([message_json(5, 100, 5, "b", "")])) }
+    assert r.waits() == []
+    r.ask(.View { conversation: .Some("telegram:5"), topic: .None })
+    assert r.ok("viewMessages").contains("[100]")
+}
+
+test "the topic list of a forum is no view of its messages" {
+    let r = forum()
+    let _ = r.reply("getForumTopics", topic_page([topic_json(2, "Tea", 0, 0), topic_json(3, "Cake", 0, 0)], 2, 0))
+    r.ask(.View { conversation: .Some("telegram:-6"), topic: .None })
+    r.td(new_message(message_json(-6, 100, 5, "a", in_topic(2))))
+    assert r.waits() == []
+    r.ask(.View { conversation: .Some("telegram:-6"), topic: .Some(.Forum(3)) })
+    assert r.waits() == []
+    r.ask(.View { conversation: .Some("telegram:-6"), topic: .Some(.Forum(2)) })
+    assert r.ok("viewMessages").contains("[100]")
+}
+
+test "a view from before the login counts at Ready" {
+    let r = opened()
+    r.ask(.View { conversation: .Some("telegram:5"), topic: .None })
+    r.state("Ready")
+    r.td(chat_json(5, private_chat(5), "Ada", 7))
+    r.td(new_message(message_json(5, 100, 5, "a", "")))
+    assert r.request("viewMessages").contains("[100]")
+}
+
+test "the buttons over the compose field" {
+    let r = chatting()
+    r.td("{'@type':'updateChatReplyMarkup','chat_id':5,'reply_markup_message_id':9}")
+    let _ = r.reply("getMessage", "{'@type':'message','id':9,'chat_id':5,'reply_markup':{'@type':'replyMarkupShowKeyboard','rows':[[{'text':'Yes','type':{'@type':'keyboardButtonTypeText'}}]]}}")
+    let .ReplyButtons { conversation: _, keyboard } = r.told()[0] else { assert false; return }
+    assert keyboard is .Some(_)
+    // The chat opens again: its buttons load again.
+    r.ask(.OpenChat("telegram:5"))
+    assert r.waits().contains("getMessage")
+    r.td("{'@type':'updateChatReplyMarkup','chat_id':5,'reply_markup_message_id':0}")
+    let _ = r.told()
+    // The answer for the old message comes late.
+    let _ = r.reply("getMessage", "{'@type':'message','id':9,'chat_id':5}")
+    assert r.told() == []
+}
+
+test "a person types" {
+    let r = chatting()
+    r.td("{'@type':'updateChatAction','chat_id':5,'sender_id':{'@type':'messageSenderUser','user_id':5},'action':{'@type':'chatActionTyping'}}")
+    r.td("{'@type':'updateChatAction','chat_id':-3,'sender_id':{'@type':'messageSenderChat','chat_id':-9},'action':{'@type':'chatActionUploadingPhoto'}}")
+    assert r.told() == [
+        .Typing { conversation: "telegram:5", topic: .None, who: "user:5", sender: "Ada", typing: true },
+        .Typing { conversation: "telegram:-3", topic: .None, who: "chat:-9", sender: "Telegram chat", typing: false },
+    ]
+}

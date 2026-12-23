@@ -1,0 +1,199 @@
+namespace prefs
+
+const TELEGRAM_1: tw.Account = tw.Account { kind: .Telegram, slot: 1 }
+const WHATSAPP_2: tw.Account = tw.Account { kind: .WhatsApp, slot: 2 }
+
+test "no file is the defaults" {
+    let p = read("")
+    assert p == Prefs.new()
+    assert p.theme is .System && p.notifications && p.send_typing && p.link_previews && p.unread_badge
+    assert !p.local_control && !p.local_control_ui && !p.local_control_send && !p.inbox_all
+    assert p.media_download is .Unmetered
+}
+
+test "a bad value does not lose the others" {
+    let p = read("theme = rainbow\nnotifications = maybe\nno line\n = 3\nmedia_download = \"always\"\nsend_typing = false\nfuture = [1, 2]\nsignal_notice_version = -1\nwhatsapp_gate_version = 2\n")
+    assert p.theme is .System && p.notifications && !p.send_typing
+    assert p.media_download is .Always
+    assert p.signal_notice_version == 0 && p.whatsapp_gate_version == 2
+}
+
+test "the words of the Rust file read here" {
+    let p = read("theme = dark\nnotifications = false\naccounts = \"telegram#1,whatsapp#2,telegram,mail#1,telegram#1\"\naccount_order = \"signal, telegram\"\nrecent_emoji = \"👍,🎉,a,👍\"\n")
+    assert p.theme is .Dark && !p.notifications
+    assert p.accounts == [TELEGRAM_1, WHATSAPP_2]
+    assert p.account_order == [tw.first(.Signal), tw.first(.Telegram)]
+    assert p.recent_emoji == ["👍", "🎉"]
+    assert Theme.parse(" \"LIGHT\" ") == .Some(.Light)
+    assert MediaDownload.Unmetered.label() == "On unmetered networks"
+}
+
+test "a comment in the place of a value" {
+    let old = "theme =   # mine\nnotifications = false\nnotification_preview = true\n"
+    let p = read(old)
+    assert p.theme is .System && !p.notifications
+    p.theme = .Dark
+    assert write(old, p).starts_with("theme =   \"dark\"# mine\n") && read(write(old, p)) == p
+}
+
+test "a helper path" {
+    assert read("whatsapp_helper = \"/opt/thinwire/helper\"").whatsapp_helper == "/opt/thinwire/helper"
+    assert read("signal_helper = 'C:\\Tools\\x.exe'").signal_helper == "C:\\Tools\\x.exe"
+    assert read("signal_helper = \"C:\\\\Tools\\\\helper \\\"x\\\".exe\" # mine").signal_helper == "C:\\Tools\\helper \"x\".exe"
+    for line in ["whatsapp_helper = \"\"", "whatsapp_helper = bare", "whatsapp_helper = \"", "whatsapp_helper ="] {
+        assert read(line).whatsapp_helper == ""
+    }
+}
+
+test "a new file has the three first keys" {
+    let text = write("", Prefs.new())
+    assert text == "# thinwire settings. Missing file means System theme, notifications on.\ntheme = \"system\"\nnotifications = true\nnotification_preview = true\n"
+}
+
+test "a write keeps comments, unknown keys, and good lines" {
+    let old = "# mine\ntheme = dark\n\nfuture = 'x' # new\nsend_typing = false # quiet\nnotifications = true\nnotification_preview = true\nsend_typing = true\n[window]\ntheme = \"big\"\n"
+    let p = read(old)
+    assert p.theme is .Dark && !p.send_typing
+    p.send_typing = true
+    p.local_control = true
+    assert write(old, p) == "# mine\ntheme = dark\n\nfuture = 'x' # new\nsend_typing = true # quiet\nnotifications = true\nnotification_preview = true\nlocal_control = true\n[window]\ntheme = \"big\"\n"
+}
+
+test "a word of a newer program stays until the user changes it" {
+    let old = "theme = \"sepia\"\nnotifications = true\nnotification_preview = true\n"
+    let p = read(old)
+    assert write(old, p) == old
+    p.theme = .Light
+    assert write(old, p).starts_with("theme = \"light\"\n")
+}
+
+test "a write keeps the line ends of the file" {
+    let old = "theme = \"dark\"\r\nnotifications = true\r\nnotification_preview = true\r\n"
+    let p = read(old)
+    assert p.theme is .Dark && p.notifications
+    assert write(old, p) == old
+}
+
+test "recent emoji and accounts" {
+    let p = Prefs.new()
+    for i in 0..20 {
+        let c: std.text.Char = 0x1F600
+        let emoji = ""
+        emoji.push_scalar(c + i.to_u32())
+        p.use_emoji(emoji)
+    }
+    assert p.recent_emoji.len() == RECENT_EMOJI_MAX
+    let last = p.recent_emoji[3].clone()
+    p.use_emoji(last)
+    p.use_emoji("word")
+    p.use_emoji("a,b")
+    assert p.recent_emoji[0] == last && p.recent_emoji.len() == RECENT_EMOJI_MAX
+    p.add_account(tw.first(.Signal))
+    p.add_account(TELEGRAM_1)
+    p.add_account(TELEGRAM_1)
+    assert p.accounts == [TELEGRAM_1]
+    p.remove_account(TELEGRAM_1)
+    assert p.accounts.is_empty()
+}
+
+fn draw_prefs(mut t: std.Tape) -> Prefs {
+    let emoji: [str; 4] = ["👍", "❤️", "😂", "🎉"]
+    let p = Prefs {
+        theme: [Theme.System, Theme.Light, Theme.Dark][t.pick(3)],
+        notifications: t.bool(),
+        notification_preview: t.bool(),
+        rail_collapsed: t.bool(),
+        inbox_all: t.bool(),
+        send_typing: t.bool(),
+        link_previews: t.bool(),
+        unread_badge: t.bool(),
+        local_control: t.bool(),
+        local_control_ui: t.bool(),
+        local_control_send: t.bool(),
+        person_colors: t.bool(),
+        media_download: [MediaDownload.Never, MediaDownload.Unmetered, MediaDownload.Always][t.pick(3)],
+        signal_notice_version: t.pick(5),
+        whatsapp_gate_version: t.draw<u64>() >> 1,
+        whatsapp_helper: t.utf8(12),
+        signal_helper: t.utf8(12),
+    }
+    for _ in 0..t.pick(4) {
+        p.add_account(tw.Account { kind: tw.KINDS[t.pick(5)], slot: t.pick(9).to_u8() })
+        p.use_emoji(emoji[t.pick(4)])
+    }
+    p.account_order = p.accounts.clone()
+    p
+}
+
+fn draw_file(mut t: std.Tape) -> str {
+    let parts: [str; 16] = [
+        "theme = ", "dark", "\"", "'", "\n", "\r\n", "#", " = ", "accounts", "\"telegram#1\"",
+        "[table]", "send_typing = false", "whatsapp_helper = \"\\u00", "\\", "[", "é👍",
+    ]
+    let text = ""
+    for _ in 0..t.pick(25) { text.push(parts[t.pick(16)]) }
+    text.push(t.utf8(8))
+    text
+}
+
+/// What a write puts down, a read gives back, over any old file. A second write changes nothing.
+test "write and read agree over any file" (seed: u64, mut t: std.Tape) {
+    let old = draw_file(mut t)
+    let p = draw_prefs(mut t)
+    let text = write(old, p)
+    assert read(text) == p
+    assert write(text, p) == text
+}
+
+/// Each line of an old file that is no setting stays.
+test "a write loses no line of the user" (seed: u64, mut t: std.Tape) {
+    let old = "# one\n${t.ascii(6).replace("\n", " ").replace("=", " ").replace("\r", " ")}\nunknown = 3 # two\n"
+    let text = write(old, draw_prefs(mut t))
+    assert text.starts_with(old)
+}
+
+/// A new file is TOML.
+test "a new file is valid TOML" (seed: u64, mut t: std.Tape) {
+    toml.check(write("", draw_prefs(mut t)))?
+}
+
+test "mutes" {
+    let m = Mutes.new()
+    assert m.set(tw.first(.Slack), "C1", true) && !m.set(tw.first(.Slack), "C1", true)
+    assert m.set(TELEGRAM_1, "42", true) && m.set(tw.first(.Telegram), "42", true) && m.set(TELEGRAM_1, "7 x", true)
+    assert write_mutes(m) == "# Chats muted in thinwire. One '<protocol> <conversation_id>' per line.\ntelegram 42\ntelegram#1 42\ntelegram#1 7 x\nslack C1\n"
+    assert m.forget(TELEGRAM_1) && !m.forget(TELEGRAM_1) && m.len() == 2
+    assert !m.contains(TELEGRAM_1, "42") && m.contains(tw.first(.Telegram), "42")
+    assert Mute.of(true, true) is .Protocol && Mute.of(false, true) is .Here && !Mute.of(false, false).is_muted()
+}
+
+test "a bad line of the mutes loses only itself" {
+    let m = read_mutes(b"# x\r\ntelegram 1\r\nmail 2\ntelegram \n\nsignal\nsignal \xff\nsignal#2 a b")
+    assert m.len() == 2
+    assert m.contains(tw.first(.Telegram), "1") && m.contains(tw.Account { kind: .Signal, slot: 2 }, "a b")
+}
+
+/// The set acts as a plain list does, and the file gives it back.
+test "mutes round trip" (seed: u64, mut t: std.Tape) {
+    let m = Mutes.new()
+    let plain: Vec<(tw.Account, str)> = []
+    for _ in 0..t.pick(20) {
+        let account = tw.Account { kind: tw.KINDS[t.pick(5)], slot: t.pick(3).to_u8() }
+        let id = "c${t.pick(4)}"
+        let there = plain.any { x => x.0 == account && x.1 == id }
+        let on = t.bool()
+        assert m.set(account, id, on) == (there != on)
+        plain.retain { x => !(x.0 == account && x.1 == id) }
+        if on { plain.push((account, id)) }
+    }
+    let again = read_mutes(write_mutes(m))
+    assert again.len() == plain.len()
+    for x in plain { assert again.contains(x.0, x.1) }
+}
+
+/// Any bytes read with no trap.
+test "any bytes read as mutes" (seed: u64, mut t: std.Tape) {
+    let text: Vec<u8> = b"telegram 1\n"
+    text.append_copy(t.bytes(40))
+    assert read_mutes(text).len() >= 1
+}

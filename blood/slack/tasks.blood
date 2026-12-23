@@ -1,0 +1,152 @@
+/// The line of tasks: one runs at a time, and it can wait for answers.
+namespace slack
+
+/// Starts tasks until one waits. With no session, each task ends at once and says why.
+fn Adapter.pump(mut a: Adapter, now: i64, mut out: tw.Out) {
+    loop {
+        if a.running is .Some(run) {
+            if !(run.stage is .Peers | .Names) { return }
+            a.look_up(mut out)
+            if a.calls.any({ c => c.want is .Peer { .. } | .Name { .. } }) { return }
+            a.looked_up(now, mut out)
+            continue
+        }
+        if a.ending is .Some(ending) {
+            a.finish(ending, mut out)
+            return
+        }
+        if a.queue.is_empty() || a.phase is .Reading { .. } | .Joining { return }
+        let task = a.queue.get_cloned(0) ?? return
+        a.queue.drop_front(1)
+        a.begin(task, now, mut out)
+    }
+}
+
+fn Adapter.begin(mut a: Adapter, move task: Task, now: i64, mut out: tw.Out) {
+    match task {
+        .Walk { step } => a.begin_walk(step, mut out)
+        .Open { conversation } => a.begin_open(conversation, mut out)
+        .Older { conversation, before } => a.begin_older(conversation, before, mut out)
+        .Send { conversation, body, request } => a.begin_send(conversation, body, request, mut out)
+        .Post { post } => a.begin_post(post, now, mut out)
+        .Edit { post } => if a.phase is .Live { a.run_names(Running { task: .Edit { post: post.clone() } }, [post.clone()]) }
+        .Delete { channel, ts } => if a.phase is .Live { a.deleted(channel, ts, mut out) }
+        .Leave => if a.phase is .Live { a.drop_install(.Error, ENDED, mut out) }
+    }
+}
+
+/// Runs a task that waits for its main answer.
+fn Adapter.run_main(mut a: Adapter, move task: Task, stage: Stage) { a.running = .Some(Running { task: move task, stage }) }
+
+/// Runs a task that needs the names in `posts`.
+fn Adapter.run_names(mut a: Adapter, move run: Running, posts: Vec<Post>) {
+    for post in posts {
+        // A row of the bot, of an app, or with a known name needs no request.
+        if post.username.trim().is_empty() { a.want_name(post.user) }
+        for user in mentioned(post.text, MENTIONS_LOOKED_UP) { a.want_name(user) }
+    }
+    run.stage = .Names
+    a.running = .Some(move run)
+}
+
+const MENTIONS_LOOKED_UP: u64 = 10
+/// Names that the adapter remembers.
+const NAMES_KEPT: u64 = 8192
+
+fn Adapter.want_name(mut a: Adapter, user: str) {
+    let want: Want = .Name { user: user.clone() }
+    if !user.is_empty() && name_in(a.names, user) is .None && !a.lookups.contains(want) { a.lookups.push(want) }
+}
+
+/// Sends the lookups that wait, some at a time.
+fn Adapter.look_up(mut a: Adapter, mut out: tw.Out) {
+    while !a.lookups.is_empty() && a.calls.count({ c => c.want is .Peer { .. } | .Name { .. } }) < LOOKUPS {
+        let want = a.lookups.get_cloned(0) ?? return
+        a.lookups.drop_front(1)
+        match want {
+            .Name { user } => a.get(want, "users.info", [("user", user.clone())], mut out)
+            .Peer { channel } => a.get(want, "conversations.members", [("channel", channel.clone()), ("limit", "10")], mut out)
+            _ => {}
+        }
+    }
+}
+
+fn Adapter.name_done(mut a: Adapter, user: str, name: Option<str>, mut _out: tw.Out) {
+    // With no answer, the row has the id, and the next task asks again.
+    let Some(found) = name else { return }
+    if a.names.len() >= NAMES_KEPT { a.names.drop_front(NAMES_KEPT / 4) }
+    a.names.push(Named { user: user.clone(), name: found.clone() })
+}
+
+fn Adapter.peer_done(mut a: Adapter, channel: str, peer: str, mut _out: tw.Out) {
+    if a.running is .Some(run) {
+        let next = run.clone()
+        for row in mut next.list.channels { if row.channel == channel { row.peer = peer.clone() } }
+        a.running = .Some(next)
+    }
+}
+
+/// The name of a person, or the id when Slack did not give a name.
+fn Adapter.name_of(a: Adapter, user: str) -> str { name_in(a.names, user) ?? user.clone() }
+
+/// Every lookup of the running task has its answer.
+fn Adapter.looked_up(mut a: Adapter, now: i64, mut out: tw.Out) {
+    let Some(run) = std.mem.replace(mut a.running, .None) else { return }
+    match run.task {
+        .Walk { step } => if run.stage is .Peers {
+            for row in run.list.channels { if row.member { a.want_name(row.peer) } }
+            a.running = .Some(Running { stage: .Names, ..run.clone() })
+        } else {
+            a.end_walk(run.list, step, mut out)
+        }
+        .Open { conversation } => a.end_open(conversation, run.history, now, mut out)
+        .Older { conversation, before } => {
+            let at = a.thread_at(channel_of(conversation) ?? "")
+            a.threads[at].room += run.history.posts.len()
+            a.tell_page(run.history, now, mut out)
+            tell_older(conversation, before, run.history.more, mut out)
+        }
+        .Send { conversation, body: _, request } => a.end_send(conversation, request, run.history.posts, now, mut out)
+        .Post { post } => a.end_post(post, now, mut out)
+        .Edit { post } => a.edited(post, mut out)
+        .Delete { .. } | .Leave => {}
+    }
+}
+
+/// Takes the main answer of the running task.
+fn Adapter.main_done(mut a: Adapter, fault: Option<Fault>, body: Vec<u8>, mut out: tw.Out) {
+    let Some(run) = std.mem.replace(mut a.running, .None) else { return }
+    match run.task {
+        .Walk { step } => {
+            if fault is .Some(why) {
+                a.api_failed(why, mut out)
+                return a.tell_walked(step, mut out)
+            }
+            a.list_came(run, parse_list(body))
+        }
+        .Open { conversation } => {
+            let channel = channel_of(conversation) ?? ""
+            if run.stage is .Recheck {
+                if fault is .None && parse_info(body) is .Some(info) {
+                    if info.can_post { a.open_posting(channel, mut out) } else { a.close_channel(channel, mut out) }
+                }
+                return a.ask_history(run.task, channel, "", mut out)
+            }
+            a.history_came(run, channel, fault, body, mut out)
+        }
+        .Older { conversation, before: _ } => a.history_came(run, channel_of(conversation) ?? "", fault, body, mut out)
+        .Send { conversation, body: sent, request } => {
+            let channel = channel_of(conversation) ?? ""
+            if fault is .Some(why) { return a.send_failed(conversation, channel, request, why, mut out) }
+            a.open_posting(channel, mut out)
+            let Some(post) = parse_sent(body, channel, sent, a.team.bot) else {
+                // Slack took the post, and its answer has no message.
+                return out.tell(.SendAccepted { conversation: conversation.clone(), request })
+            }
+            let done = Running { history: History { posts: [post.clone()] }, ..run.clone() }
+            if a.ending is .Some(_) { return a.end_send(conversation, request, done.history.posts, 0, mut out) }
+            a.run_names(done, [post])
+        }
+        _ => {}
+    }
+}

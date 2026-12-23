@@ -1,0 +1,545 @@
+/// Invented accounts for screenshots and tests. No network, no keychain, and a fixed clock.
+namespace core
+
+/// The time in every demo: 2 March 2026, 10:00 UTC.
+pub const DEMO_NOW: i64 = 1_772_445_600
+const MINUTE: i64 = 60
+const HOUR: i64 = 3_600
+const DAY: i64 = 86_400
+const PAGE: u64 = 30
+
+const ADA: str = "telegram:demo-ada"
+const BOOK_CLUB: str = "telegram:demo-book-club"
+const MILO: str = "telegram:demo-milo"
+const NORA: str = "telegram:demo-nora"
+const CAMP: str = "telegram:demo-camp"
+const SLACK_GENERAL: str = "slack:demo-general"
+
+const LINES: [str; 8] = [
+    "Morning! Did the parcel arrive?",
+    "Yes, it came an hour ago.",
+    "Great. I will bring the tent on Saturday.",
+    "Can you also bring the small stove? Ours has a broken valve, and the shop only has the big one until next week, which does not fit in the car with four bags and the cooler.",
+    "Sure.",
+    "The weather looks good for both days.",
+    "Let's leave at 8.",
+    "👍",
+]
+
+@derive(Copy, Eq, Show)
+pub enum Scenario {
+    FirstRun
+    EmptyInbox
+    LongChat
+    LoadingOlder
+    StartOfChat
+    GroupChat
+    PersonColors
+    FailedSend
+    PendingSend
+    LoginPhone
+    LoginCode
+    LoginPassword
+    LoginError
+    KeychainFailed
+    StatusError
+    StatusNotice
+    SeveralProtocols
+    CollapsedRail
+    SplitView
+    MutedInbox
+    MutedHere
+    MutedByProtocol
+    ForumTopics
+    OpenTopic
+    ClosedTopic
+    PhotoTall
+    PhotoWide
+    PhotoSpoiler
+    PhotoFailed
+    Showcase
+    AllChats
+    LinkPreview
+    WhatsAppGate
+    WhatsAppPair
+    SignalNotice
+    BotButtons
+}
+
+pub const SCENARIOS: [Scenario; 36] = [
+    .FirstRun, .EmptyInbox, .LongChat, .LoadingOlder, .StartOfChat, .GroupChat, .PersonColors, .FailedSend, .PendingSend,
+    .LoginPhone, .LoginCode, .LoginPassword, .LoginError, .KeychainFailed, .StatusError, .StatusNotice, .SeveralProtocols,
+    .CollapsedRail, .SplitView, .MutedInbox, .MutedHere, .MutedByProtocol, .ForumTopics, .OpenTopic, .ClosedTopic,
+    .PhotoTall, .PhotoWide, .PhotoSpoiler, .PhotoFailed, .Showcase, .AllChats, .LinkPreview, .WhatsAppGate, .WhatsAppPair,
+    .SignalNotice, .BotButtons,
+]
+
+/// The name on the command line, and of the snapshot of the Rust program.
+pub fn Scenario.name(s: Scenario) -> str {
+    match s {
+        .FirstRun => "first_run"
+        .EmptyInbox => "empty_inbox"
+        .LongChat => "long_chat"
+        .LoadingOlder => "long_chat_loading_older"
+        .StartOfChat => "long_chat_start_of_chat"
+        .GroupChat => "group_chat"
+        .PersonColors => "person_colors"
+        .FailedSend => "failed_send"
+        .PendingSend => "pending_send"
+        .LoginPhone => "login_phone"
+        .LoginCode => "login_code"
+        .LoginPassword => "login_2fa"
+        .LoginError => "login_error"
+        .KeychainFailed => "keychain_try_again"
+        .StatusError => "status_error"
+        .StatusNotice => "status_notice"
+        .SeveralProtocols => "several_protocols"
+        .CollapsedRail => "collapsed_rail"
+        .SplitView => "split_view"
+        .MutedInbox => "muted_inbox"
+        .MutedHere => "muted_here"
+        .MutedByProtocol => "muted_by_protocol"
+        .ForumTopics => "forum_topics"
+        .OpenTopic => "open_topic"
+        .ClosedTopic => "closed_topic"
+        .PhotoTall => "photo_tall"
+        .PhotoWide => "photo_wide"
+        .PhotoSpoiler => "photo_spoiler"
+        .PhotoFailed => "photo_failed"
+        .Showcase => "showcase"
+        .AllChats => "all_chats"
+        .LinkPreview => "link_preview"
+        .WhatsAppGate => "whatsapp_gate"
+        .WhatsAppPair => "whatsapp_pair"
+        .SignalNotice => "signal_notice"
+        .BotButtons => "bot_buttons"
+    }
+}
+
+pub fn Scenario.parse(name: str) -> Option<Scenario> {
+    for s in SCENARIOS {
+        if s.name() == name { return .Some(s) }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+enum SendMode {
+    Accept
+    Reject
+    Hold
+}
+
+/// Plays the part of the adapters.
+pub struct Demo {
+    scenario: Scenario
+    history: Vec<tw.Message> = []
+    send: SendMode = .Accept
+    hold_older: bool = false
+    sent: i64 = 900
+}
+
+/// A core that shows `scenario`. `kinds` are the protocols of the build, and `assets` is the folder
+/// with the demo pictures.
+pub fn demo(scenario: Scenario, kinds: Vec<(tw.Kind, tw.Capabilities)>, assets: str) -> (Core, Demo) {
+    let shown: Vec<(tw.Kind, tw.Capabilities)> = [k for k in kinds if shows(scenario, k.0)]
+    let c = Core.new(move shown)
+    let d = Demo { scenario }
+    let now = DEMO_NOW * 1000
+    d.script(mut c, assets)
+    d.pump(mut c, now)
+    for intent in d.steps() {
+        c.dispatch(intent.clone(), now)
+        d.pump(mut c, now)
+    }
+    c.focus_compose = false
+    (move c, move d)
+}
+
+fn shows(s: Scenario, kind: tw.Kind) -> bool {
+    match s {
+        .Showcase | .AllChats => true
+        .SeveralProtocols | .CollapsedRail | .SplitView => kind is .Telegram | .Slack
+        .WhatsAppGate | .WhatsAppPair => kind is .Telegram | .WhatsApp
+        .SignalNotice => kind is .Telegram | .Signal
+        _ => kind is .Telegram
+    }
+}
+
+fn tell(mut c: Core, kind: tw.Kind, move event: tw.Event) { c.apply(tw.Tell { account: tw.first(kind), event: move event }, DEMO_NOW * 1000) }
+
+fn link(mut c: Core, kind: tw.Kind, rows: Vec<tw.Conversation>) {
+    if kind is .Telegram {
+        c.login.resume = .Connecting
+        tell(mut c, kind, .LoginPhase { phase: .Ready })
+        tell(mut c, kind, .Status { status: .Ready, detail: "Telegram is ready." })
+    } else {
+        tell(mut c, kind, .Status { status: .Ready, detail: "${kind.name()} is connected." })
+        tell(mut c, kind, .Link { state: .Linked })
+    }
+    for row in rows { tell(mut c, kind, .Chat { chat: row.clone() }) }
+    tell(mut c, kind, .ChatListLoaded)
+}
+
+fn row(kind: tw.Kind, id: str, title: str, preview: str, order: i64, group: bool) -> tw.Conversation {
+    let _ = kind
+    tw.Conversation {
+        id: id.clone(), title: title.clone(), participant: title.clone(), preview: preview.clone(),
+        unread: if order == 3 { 2 } else { 0 }, order, last_at: DEMO_NOW - (4 - order) * HOUR, group,
+    }
+}
+
+fn message(chat: str, index: u64, sender: str, body: str, sent_at: i64) -> tw.Message {
+    tw.Message { conversation: chat.clone(), id: "$chat:$index", sender: sender.clone(), body: body.clone(), outbound: sender == "You", sent_at }
+}
+
+fn picture(path: str, width: u32, height: u32, file: Option<i64>) -> tw.Photo {
+    tw.Photo { width, height, sizes: [tw.PhotoSize { width, height, file, path: path.clone() }] }
+}
+
+fn inbox_rows(assets: str) -> Vec<tw.Conversation> {
+    let ada = row(.Telegram, ADA, "Ada Park", "Let's leave at 8.", 4, false)
+    ada.avatar.accent = .Some(2)
+    let club = row(.Telegram, BOOK_CLUB, "Book club", "Nora: Chapter 5 next.", 3, true)
+    club.avatar.accent = .Some(3)
+    let milo = row(.Telegram, MILO, "Milo Chen", "Sure.", 2, false)
+    milo.avatar = tw.Avatar { accent: .Some(1), file: .Some(42), path: "$assets/avatar-milo.png" }
+    let nora = row(.Telegram, NORA, "Nora Silva", "Thanks!", 1, false)
+    nora.avatar.accent = .Some(6)
+    [ada, club, milo, nora]
+}
+
+fn two_person(chat: str, name: str, count: u64) -> Vec<tw.Message> {
+    [
+        message(chat, i, if i % 3 == 1 { "You" } else { "$name" }, LINES[i % 8], DEMO_NOW - HOUR - (count - i).to_i64() * 20 * MINUTE)
+        for i in 0..count
+    ]
+}
+
+fn group_lines() -> Vec<tw.Message> {
+    [
+        message(BOOK_CLUB, 0, "Nora", "Who has read chapter 4?", DEMO_NOW - DAY - 3 * HOUR),
+        message(BOOK_CLUB, 1, "Milo", "Me, last night.", DEMO_NOW - DAY - 2 * HOUR),
+        message(BOOK_CLUB, 2, "Ada", "Halfway through.", DEMO_NOW - DAY - 2 * HOUR + 5 * MINUTE),
+        message(BOOK_CLUB, 3, "You", "Done. The ending surprised me.", DEMO_NOW - DAY - HOUR),
+        message(BOOK_CLUB, 4, "Nora", "Same here!", DEMO_NOW - 3 * HOUR),
+        message(BOOK_CLUB, 5, "Milo", "Shall we meet on Thursday?", DEMO_NOW - 2 * HOUR),
+        message(BOOK_CLUB, 6, "Ada", "Thursday works.", DEMO_NOW - 2 * HOUR + 2 * MINUTE),
+        message(BOOK_CLUB, 7, "Nora", "Chapter 5 next.", DEMO_NOW - HOUR),
+    ]
+}
+
+fn showcase_lines(assets: str) -> Vec<tw.Message> {
+    let question = message(BOOK_CLUB, 0, "Nora", "Who has read chapter 4?", DEMO_NOW - DAY - 3 * HOUR)
+    let photo = message(BOOK_CLUB, 1, "Ada", "Our corner for Thursday", DEMO_NOW - DAY - 2 * HOUR)
+    photo.photo = .Some(picture("$assets/photo-wide.png", 300, 120, .Some(2)))
+    let answer = message(BOOK_CLUB, 2, "You", "Done. The ending surprised me.", DEMO_NOW - 3 * HOUR)
+    answer.reply_to = .Some(question.id.clone())
+    answer.reactions = [tw.Reaction { emoji: "❤", count: 3, names: ["Ada", "Milo", "Nora"] }]
+    let voice = message(BOOK_CLUB, 3, "Milo", "", DEMO_NOW - 2 * HOUR)
+    voice.audio = .Some(tw.Audio { secs: 42, file: 3 })
+    let body = "@Ada can you book a table? Menu: https://example.com/cafe"
+    let ask = message(BOOK_CLUB, 4, "Nora", body, DEMO_NOW - HOUR)
+    ask.links = [
+        tw.Link { start: 0, end: 4, target: .Mention(.Some(ADA)) },
+        tw.Link { start: body.find("https://") ?? 0, end: body.len(), target: .Web("https://example.com/cafe") },
+    ]
+    ask.reactions = [tw.Reaction { emoji: "👍", count: 2, mine: true, names: ["Ada"] }]
+    [question, photo, answer, voice, ask]
+}
+
+fn card(index: u64, sender: str, text: str, url: str, move preview: tw.Preview, at: i64) -> tw.Message {
+    let body = "$text $url"
+    let m = message(ADA, index, sender, body, at)
+    m.links = [tw.Link { start: body.len() - url.len(), end: body.len(), target: .Web(url.clone()) }]
+    m.preview = .Some(move preview)
+    m
+}
+
+fn card_lines(assets: str) -> Vec<tw.Message> {
+    let docs = "https://docs.example.net/stove/valve"
+    let article = "https://news.example.org/trails/autumn-camping"
+    let reel = "https://www.example.com/share/r/7Rk2Lq/"
+    [
+        card(0, "Ada", "The valve part:", docs, tw.Preview {
+            url: docs.clone(), site: "Stove Docs", title: "Replace the valve of a camp stove", description: "Five steps and one spare part.",
+            photo: .Some(picture("$assets/avatar-milo.png", 160, 160, .None)),
+        }, DEMO_NOW - 2 * HOUR),
+        card(1, "You", "Good list for Saturday:", article, tw.Preview {
+            url: article.clone(), site: "Trail News", title: "Ten quiet places to camp this autumn",
+            description: "Lakes, forests, and hills with few people, cold nights, and good water. Each place has a map and the nearest shop.",
+            photo: .Some(picture("$assets/photo-wide.png", 720, 288, .None)),
+        }, DEMO_NOW - HOUR),
+        card(2, "Ada", "This one made me laugh 😂", reel, tw.Preview {
+            url: reel.clone(), site: "Example Video", title: "1.1M views • 26K likes | Reel by Grandpa's Jokes",
+            photo: .Some(picture("$assets/photo-tall.png", 432, 1080, .None)), video: true,
+        }, DEMO_NOW - 10 * MINUTE),
+    ]
+}
+
+fn photo_lines(s: Scenario, assets: str) -> Vec<tw.Message> {
+    let link = "https://example.com/trail"
+    let (body, photo) = match s {
+        .PhotoTall => ("Map: $link", picture("$assets/photo-tall.png", 144, 360, .Some(1)))
+        .PhotoWide => ("Hello", picture("$assets/photo-wide.png", 360, 144, .Some(1)))
+        .PhotoSpoiler => ("", picture("", 280, 280, .Some(1)))
+        _ => ("Hello", picture("", 360, 144, .Some(1)))
+    }
+    let m = message(ADA, 2, "Ada", body, DEMO_NOW - 10 * MINUTE)
+    m.links = tw.web_links(body)
+    let p = photo.clone()
+    p.spoiler = s is .PhotoSpoiler
+    p.failed = s is .PhotoFailed
+    m.photo = .Some(move p)
+    [
+        message(ADA, 0, "Ada", "The trail photos are in.", DEMO_NOW - 2 * HOUR),
+        message(ADA, 1, "You", "Send one.", DEMO_NOW - HOUR),
+        m,
+    ]
+}
+
+fn topic_row(id: i64, name: str, unread: u32, ago: i64, closed: bool) -> tw.ChatTopic {
+    tw.ChatTopic { conversation: CAMP, topic: .Forum(id), name: name.clone(), unread, last_at: DEMO_NOW - ago, general: id == 1, closed }
+}
+
+fn camp_lines() -> Vec<tw.Message> {
+    let welcome = message(CAMP, 1, "Ada", "Welcome to camp.", DEMO_NOW - 5 * HOUR)
+    welcome.topic = .Some(.Forum(1))
+    let meet = message(CAMP, 2, "Ada", "Meet at the ridge.", DEMO_NOW - HOUR)
+    meet.topic = .Some(.Forum(2))
+    let map = message(CAMP, 3, "You", "I will bring the map.", DEMO_NOW - HOUR + MINUTE)
+    map.topic = .Some(.Forum(2))
+    let packed = message(CAMP, 4, "Ada", "The box is packed.", DEMO_NOW - 6 * HOUR)
+    packed.topic = .Some(.Forum(4))
+    [welcome, meet, map, packed]
+}
+
+fn bot_lines() -> Vec<tw.Message> {
+    let m = message(ADA, 2, "Ada", "Which day fits you?", DEMO_NOW - 10 * MINUTE)
+    m.keyboard = .Some(tw.Keyboard { rows: [
+        [tw.BotButton { text: "Thursday", press: .Callback { data: "thu" } }, tw.BotButton { text: "Friday", press: .Callback { data: "fri" } }],
+        [tw.BotButton { text: "Open the menu", press: .Url { url: "https://example.com/cafe" } }],
+        [tw.BotButton { text: "Copy the code", press: .Copy { text: "CAMP-8" } }, tw.BotButton { text: "Pay", press: .Unsupported }],
+    ] })
+    [message(ADA, 0, "Ada", "A table for four.", DEMO_NOW - 2 * HOUR), message(ADA, 1, "You", "Good.", DEMO_NOW - HOUR), m]
+}
+
+fn Demo.script(mut d: Demo, mut c: Core, assets: str) {
+    let s = d.scenario
+    if s is .FirstRun | .LoginPhone | .LoginCode | .LoginPassword | .LoginError {
+        c.login.resume = .Settled
+        return
+    }
+    if s is .KeychainFailed {
+        tell(mut c, .Telegram, .StoreAccess { fault: .KeychainDenied })
+        return
+    }
+    let rows: Vec<tw.Conversation> = if s is .EmptyInbox { [] } else { inbox_rows(assets) }
+    d.history = two_person(ADA, "Ada", if s is .StartOfChat { 40 } else { 120 })
+    d.history.append_move(group_lines())
+    match s {
+        .MutedInbox | .MutedHere | .MutedByProtocol => {
+            rows[2].unread = 5
+            rows[3].unread = 1
+            rows[3].muted = true
+        }
+        .PhotoTall | .PhotoWide | .PhotoSpoiler | .PhotoFailed => {
+            d.history = photo_lines(s, assets)
+            rows[0].preview = if s is .PhotoTall { "Map: https://example.com/trail" } else if s is .PhotoSpoiler { "Photo" } else { "Hello" }
+        }
+        .LinkPreview => {
+            d.history = card_lines(assets)
+            rows[0].preview = d.history[2].body.clone()
+        }
+        .BotButtons => {
+            d.history = bot_lines()
+            rows[0].preview = d.history[2].body.clone()
+        }
+        .Showcase | .AllChats => {
+            d.history = showcase_lines(assets)
+            rows[0].unread = 3
+            rows[1].preview = "Nora: Can you book a table?"
+            rows[2].unread = 5
+            rows[2].preview = "Photo"
+        }
+        .ForumTopics | .OpenTopic | .ClosedTopic => {
+            let camp = row(.Telegram, CAMP, "Camp forum", "Meet at the ridge.", 4, true)
+            camp.topics = true
+            rows = [camp]
+            d.history = camp_lines()
+        }
+        _ => ()
+    }
+    d.history.append_move(two_person(MILO, "Milo", 6))
+    d.history.append_move(two_person(NORA, "Nora", 3))
+    d.history.append_move(two_person(SLACK_GENERAL, "General", 4))
+    if s is .FailedSend { d.send = .Reject }
+    if s is .PendingSend { d.send = .Hold }
+    d.hold_older = s is .LoadingOlder
+    link(mut c, .Telegram, rows)
+    let club: Vec<tw.Member> = [
+        tw.Member { name: "Ada Park", handle: .Some("ada_park") }, tw.Member { name: "Milo Chen", handle: .Some("milo") },
+        tw.Member { name: "Nora Silva" }, tw.Member { name: "Noel Brandt", handle: .Some("noel_b") },
+        tw.Member { name: "Quiz Bot", handle: .Some("book_quiz_bot") },
+    ]
+    tell(mut c, .Telegram, .Members { conversation: BOOK_CLUB, members: club })
+    match s {
+        .StatusError => tell(mut c, .Telegram, .Status { status: .Error, detail: "Telegram connection lost. Trying again in 10 seconds." })
+        .StatusNotice => tell(mut c, .Telegram, .Notice { text: "Older chats load in the background." })
+        .ForumTopics | .OpenTopic | .ClosedTopic => {
+            for t in [topic_row(1, "General", 1, 5 * HOUR, false), topic_row(2, "Trail", 2, HOUR, false), topic_row(3, "Food", 4, 2 * HOUR, false), topic_row(4, "Archive", 0, 6 * HOUR, true)] {
+                tell(mut c, .Telegram, .Topic { topic: t.clone() })
+            }
+        }
+        .SeveralProtocols | .CollapsedRail | .SplitView => {
+            link(mut c, .Slack, [row(.Slack, SLACK_GENERAL, "#general", "Lunch at 12?", 2, true), row(.Slack, "slack:demo-design", "#design", "New icons are up.", 1, true)])
+        }
+        .Showcase | .AllChats => {
+            tell(mut c, .Telegram, .ChatStatus { conversation: BOOK_CLUB, status: .Some(.Members(6)) })
+            tell(mut c, .Telegram, .ChatStatus { conversation: ADA, status: .Some(.Online) })
+            let others: Vec<(tw.Kind, tw.Conversation, u32)> = [
+                (tw.Kind.WhatsApp, row(.WhatsApp, "whatsapp:demo-family", "Family", "Dinner on Sunday?", 2, true), 4),
+                (tw.Kind.Discord, row(.Discord, "discord:demo-builds", "#builds", "Nightly is green.", 1, true), 1),
+                (tw.Kind.Slack, row(.Slack, SLACK_GENERAL, "#general", "Lunch at 12?", 1, true), 2),
+                (tw.Kind.Signal, row(.Signal, "signal:demo-sam", "Sam Ortiz", "See you there.", 1, false), 1),
+            ]
+            for one in others {
+                let chat = one.1.clone()
+                chat.unread = one.2
+                link(mut c, one.0, [chat])
+            }
+        }
+        _ => ()
+    }
+}
+
+fn Demo.steps(d: Demo) -> Vec<Intent> {
+    let telegram = tw.first(.Telegram)
+    match d.scenario {
+        .LongChat | .PhotoTall | .PhotoWide | .PhotoSpoiler | .PhotoFailed | .LinkPreview | .SeveralProtocols | .BotButtons => [.SelectChat { row: ADA }]
+        .LoadingOlder | .StartOfChat => [.SelectChat { row: ADA }, .LoadOlder]
+        .GroupChat => [.SelectChat { row: BOOK_CLUB }]
+        .PersonColors => [.SetPersonColors(true), .SelectChat { row: BOOK_CLUB }]
+        .FailedSend => [.SelectChat { row: ADA }, .SetDraft("See you at 6?"), .SendDraft]
+        .PendingSend => [.SelectChat { row: ADA }, .SetDraft("On my way."), .SendDraft]
+        .LoginPhone => [.AddTelegram]
+        .LoginCode => [.AddTelegram, .SubmitPhone("+1 555 0100")]
+        .LoginPassword | .LoginError => [.AddTelegram, .SubmitPhone("+1 555 0100"), .SubmitCode("12345")]
+        .CollapsedRail => [.SelectChat { row: ADA }, .SetRailCollapsed(true)]
+        .SplitView => [.SelectChat { row: ADA }, .OpenSplit(tw.first(.Slack))]
+        .MutedInbox => [.SetMute { account: telegram, id: MILO, muted: true }, .SelectChat { row: ADA }]
+        .MutedHere => [.SetMute { account: telegram, id: MILO, muted: true }, .SelectChat { row: MILO }]
+        .MutedByProtocol => [.SetMute { account: telegram, id: MILO, muted: true }, .SelectChat { row: NORA }]
+        .ForumTopics => [.SetMute { account: telegram, id: tw.topic_mute_id(CAMP, .Forum(3)), muted: true }, .SelectChat { row: CAMP }]
+        .OpenTopic => [.SetMute { account: telegram, id: tw.topic_mute_id(CAMP, .Forum(3)), muted: true }, .SelectTopic { chat: CAMP, topic: .Forum(2) }]
+        .ClosedTopic => [.SetMute { account: telegram, id: tw.topic_mute_id(CAMP, .Forum(3)), muted: true }, .SelectTopic { chat: CAMP, topic: .Forum(4) }]
+        .Showcase => [.SetMute { account: telegram, id: MILO, muted: true }, .SelectChat { row: BOOK_CLUB }]
+        .AllChats => [.SetMute { account: telegram, id: MILO, muted: true }, .SelectChat { row: BOOK_CLUB }, .SelectAll]
+        .WhatsAppGate => [.OpenGate(.WhatsApp)]
+        .WhatsAppPair => [.OpenGate(.WhatsApp), .AcceptGate(.WhatsApp), .BeginLink { kind: .WhatsApp, phone: "" }]
+        .SignalNotice => [.OpenGate(.Signal)]
+        _ => []
+    }
+}
+
+/// Answers the commands of the core until there are none.
+pub fn Demo.pump(mut d: Demo, mut c: Core, now: i64) {
+    c.tick(now)
+    for _ in 0..50 {
+        let asks = c.take_asks()
+        if asks.is_empty() { return }
+        for a in asks { d.answer(mut c, a.account, a.command, now) }
+        c.tick(now)
+    }
+}
+
+fn Demo.answer(mut d: Demo, mut c: Core, account: tw.Account, command: tw.Command, now: i64) {
+    match command {
+        .Connect => if d.scenario is .FirstRun | .LoginPhone | .LoginCode | .LoginPassword | .LoginError && account.kind is .Telegram {
+            c.apply(tw.Tell { account, event: .LoginPhase { phase: .NeedPhone } }, now)
+        }
+        .SubmitPhone { .. } => {
+            c.apply(tw.Tell { account, event: .CodeSent { via: .TelegramApp } }, now)
+            c.apply(tw.Tell { account, event: .LoginPhase { phase: .NeedCode } }, now)
+        }
+        .SubmitCode { .. } => {
+            if d.scenario is .LoginError {
+                c.apply(tw.Tell { account, event: .LoginRejected { error: .CodeInvalid } }, now)
+                c.apply(tw.Tell { account, event: .LoginPhase { phase: .Failed } }, now)
+            } else { c.apply(tw.Tell { account, event: .LoginPhase { phase: .NeedPassword } }, now) }
+        }
+        .SubmitPassword { .. } => c.apply(tw.Tell { account, event: .LoginPhase { phase: .Ready } }, now)
+        .OpenChat { conversation } => {
+            let rows = d.page(conversation, .None, .None)
+            for m in rows { c.apply(tw.Tell { account, event: .Message { message: m.clone() } }, now) }
+            c.apply(tw.Tell { account, event: .HistoryLoaded { conversation: conversation.clone(), cursor: .None } }, now)
+        }
+        .OpenTopic { conversation, topic } => {
+            let rows = d.page(conversation, .Some(topic), .None)
+            for m in rows { c.apply(tw.Tell { account, event: .Message { message: m.clone() } }, now) }
+            c.apply(tw.Tell { account, event: .HistoryLoaded { conversation: conversation.clone(), cursor: .None } }, now)
+        }
+        .LoadOlder { conversation, topic, before, .. } => {
+            if d.hold_older { return }
+            let rows = d.page(conversation, topic, .Some(before.clone()))
+            for m in rows { c.apply(tw.Tell { account, event: .Message { message: m.clone() } }, now) }
+            let first = if rows.is_empty() { before.clone() } else { rows[0].id.clone() }
+            let more = !d.page(conversation, topic, .Some(first)).is_empty()
+            c.apply(tw.Tell { account, event: .OlderLoaded { conversation: conversation.clone(), topic, before: before.clone(), more, note: .None, cursor: .None } }, now)
+        }
+        .SendText { conversation, topic, body, request, reply_to } => {
+            d.sent += 1
+            let m = message(conversation, 1000 + d.sent.to_u64(), "You", body, now / 1000)
+            m.topic = topic
+            m.reply_to = reply_to.clone()
+            m.arrival = .Live
+            m.delivery = .Pending
+            c.apply(tw.Tell { account, event: .Message { message: m.clone() } }, now)
+            match d.send {
+                .Hold => ()
+                .Accept => {
+                    c.apply(tw.Tell { account, event: .SendAccepted { conversation: conversation.clone(), request } }, now)
+                    c.apply(tw.Tell { account, event: .Delivery { conversation: conversation.clone(), message: m.id.clone(), delivery: .Sent } }, now)
+                }
+                .Reject => {
+                    c.apply(tw.Tell { account, event: .SendAccepted { conversation: conversation.clone(), request } }, now)
+                    c.apply(tw.Tell { account, event: .Delivery { conversation: conversation.clone(), message: m.id.clone(), delivery: .Failed } }, now)
+                }
+            }
+        }
+        .Search { conversation, query, request } => {
+            let hits: Vec<tw.Found> = []
+            for m in d.history {
+                let here = if conversation is .Some(chat) { m.conversation == chat } else { m.conversation.starts_with("telegram:") }
+                if here && m.body.lower().contains(query.lower()) && hits.len() < tw.FOUND_LIMIT {
+                    hits.push(tw.Found { conversation: m.conversation.clone(), message: m.id.clone(), topic: m.topic, sender: m.sender.clone(), outbound: m.outbound, sent_at: m.sent_at, text: m.body.clone() })
+                }
+            }
+            c.apply(tw.Tell { account, event: .Found { request, results: hits } }, now)
+        }
+        .BeginLink { generation, .. } => c.apply(tw.Tell { account, event: .Qr { code: "2@thinwire-demo-code,not-a-real-session,for-a-screenshot-only", generation } }, now)
+        .PressButton { conversation, message: id, .. } => c.apply(tw.Tell { account, event: .ButtonAnswer { conversation: conversation.clone(), message: id.clone(), text: "Saved.", alert: false, url: .None } }, now)
+        .Delete { conversation, message: id, .. } => c.apply(tw.Tell { account, event: .Removed { conversation: conversation.clone(), messages: [id.clone()] } }, now)
+        .Edit { conversation, message: id, body } => {
+            c.apply(tw.Tell { account, event: .Content { conversation: conversation.clone(), message: id.clone(), content: tw.Content { body: body.clone() } } }, now)
+            c.apply(tw.Tell { account, event: .Edited { conversation: conversation.clone(), message: id.clone() } }, now)
+        }
+        .Forward { .. } => c.apply(tw.Tell { account, event: .Notice { text: "Message forwarded." } }, now)
+        .Unlink => c.apply(tw.Tell { account, event: if account.kind is .Telegram { .SessionEnded } else { .Link { state: .Unlinked } } }, now)
+        .Shutdown => c.apply(tw.Tell { account, event: .Stopped }, now)
+        .LoadChats => c.apply(tw.Tell { account, event: .ChatListLoaded }, now)
+        _ => ()
+    }
+}
+
+/// The newest page of a thread before a message.
+fn Demo.page(d: Demo, chat: str, topic: Option<tw.Topic>, before: Option<str>) -> Vec<tw.Message> {
+    let rows: Vec<tw.Message> = [m.clone() for m in d.history if m.conversation == chat && m.topic == topic]
+    let end = rows.len()
+    if before is .Some(id) {
+        end = 0
+        for i in 0..rows.len() { if rows[i].id == id { end = i } }
+    }
+    let from = if end > PAGE { end - PAGE } else { 0 }
+    [rows[i].clone() for i in from..end]
+}

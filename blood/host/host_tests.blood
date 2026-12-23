@@ -1,0 +1,308 @@
+namespace host
+
+const WHATSAPP: tw.Account = tw.Account { kind: .WhatsApp, slot: 0 }
+
+priv fn open_below(dir: str, capacity: u64) -> Host needs { Native } fails { OpenError } {
+    Host.open(Options {
+        data_dir: "${dir}/data", cache_dir: "${dir}/cache", config_dir: "${dir}/config", helper_dir: "${dir}/bin"
+        memory_keys: true, capacity
+    })?
+}
+
+/// The next event of an account or of the app, in 5 seconds at most.
+priv fn event(h: Host) -> Option<tw.HostEvent> needs { Native } {
+    let until = mono_ms() + 5000
+    while mono_ms() < until {
+        let _ = h.wait(200)
+        match h.next() {
+            .Some(.Account { event, .. }) => return .Some(event.clone())
+            .Some(.App(event)) => return .Some(event.clone())
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn desktop(h: Host) -> Option<Desktop> needs { Native } {
+    let until = mono_ms() + 5000
+    while mono_ms() < until {
+        let _ = h.wait(200)
+        if h.next() is .Some(.Desktop(event)) { return .Some(event.clone()) }
+    }
+    .None
+}
+
+/// Nothing comes for a short time.
+priv fn quiet(h: Host) -> bool needs { Native } { !h.wait(150) && h.next() is .None }
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes))?
+}
+
+/// A program in place of the WhatsApp helper.
+priv fn put_helper(dir: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${dir}/bin")?
+    let path = std.path.OsPath.from_str("${dir}/bin/thinwire-whatsapp-helper")
+    let fd = std.sys.Fs.open_mode_os(path, .Truncate, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "#!/bin/sh\n${script}\n")?
+}
+
+test "a host makes its folders for this user only, and a closed host does nothing" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        for dir in [h.folders().data, h.folders().cache, h.folders().config] {
+            assert std.sys.Fs.stat(dir)?.mode & 0o777 == 0o700
+        }
+        h.start(tw.Account { kind: .Signal, slot: 2 })
+        let data = "${h.folders().data}/signal-2"
+        assert event(h) == .Some(.Start { data_dir: data.clone(), cache_dir: "$data/cache" })
+        assert std.sys.Fs.stat(data)?.mode & 0o777 == 0o700
+        h.close()
+        h.close()
+        h.start(WHATSAPP)
+        assert h.next() is .None
+        assert h.fd() == -1
+    }
+}
+
+test "timers come in the order of their time, one time, and the same number replaces" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        h.run(WHATSAPP, .Timer { id: 1, after_ms: 120 })
+        h.run(WHATSAPP, .Timer { id: 2, after_ms: 40 })
+        h.run(WHATSAPP, .Timer { id: 3, after_ms: 60000 })
+        h.run(WHATSAPP, .Timer { id: 3, after_ms: 80 })
+        h.run(tw.Account { kind: .WhatsApp, slot: 1 }, .Timer { id: 2, after_ms: 160 })
+        for id in [2u64, 3, 1, 2] { assert event(h) == .Some(.Timer(id)) }
+        assert quiet(h)
+        h.close()
+    }
+}
+
+test "a stopped account gets nothing more, and it can start again" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        h.run(WHATSAPP, .Timer { id: 1, after_ms: 0 })
+        h.run(WHATSAPP, .Timer { id: 2, after_ms: 50 })
+        assert h.wait(1000)
+        h.stop(WHATSAPP)
+        assert quiet(h)
+        h.run(WHATSAPP, .Timer { id: 4, after_ms: 0 })
+        assert event(h) == .Some(.Timer(4))
+        h.close()
+    }
+}
+
+test "a small queue holds the threads back and loses nothing" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        put_helper(t.path(), "i=0; while [ $$i -lt 500 ]; do echo $$i; i=$$((i+1)); done")?
+        let h = open_below(t.path(), 3)?
+        h.run(WHATSAPP, .HelperStart)
+        assert event(h) == .Some(.HelperStarted)
+        for i in 0..500 { assert event(h) == .Some(.HelperLine("${i}")) }
+        assert event(h) == .Some(.HelperExited(0))
+        h.close()
+    }
+}
+
+test "a helper gets lines, its own folders, its account, and no other descriptor" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        put_helper(t.path(), "echo \"$$XDG_DATA_HOME $$*\"; ls /proc/$$$$/fd | tr '\\n' ' '; echo; exec /bin/cat")?
+        let h = open_below(t.path(), 64)?
+        let account = tw.Account { kind: .WhatsApp, slot: 3 }
+        h.run(account, .HelperStart)
+        assert event(h) == .Some(.HelperStarted)
+        assert event(h) == .Some(.HelperLine("${h.folders().data}/whatsapp-3/data --account 3"))
+        // The shell has its script open as 255 or 10; this one is about the descriptors of the app.
+        if event(h) is .Some(.HelperLine(line)) { assert line.starts_with("0 1 2 ") && line.len() < 14 } else { assert false }
+        let long = "x".repeat(1000000)
+        h.run(account, .HelperLine(long.clone()))
+        h.run(account, .HelperLine("two\nlines"))
+        h.run(account, .HelperLine("last"))
+        h.run(account, .HelperClose)
+        assert event(h) == .Some(.HelperLine(long))
+        assert event(h) == .Some(.HelperLine("last"))
+        assert event(h) == .Some(.HelperExited(0))
+        h.close()
+    }
+}
+
+test "a helper that is missing, that fails, that is killed, and that writes too much" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        h.run(WHATSAPP, .HelperStart)
+        assert event(h) == .Some(.HelperMissing)
+        put_helper(t.path(), "exit 7")?
+        h.run(WHATSAPP, .HelperStart)
+        assert event(h) == .Some(.HelperStarted)
+        assert event(h) == .Some(.HelperExited(7))
+        put_helper(t.path(), "exec sleep 60")?
+        h.run(WHATSAPP, .HelperStart)
+        assert event(h) == .Some(.HelperStarted)
+        h.run(WHATSAPP, .HelperKill)
+        h.run(WHATSAPP, .HelperStart)
+        assert event(h) == .Some(.HelperExited(137))
+        assert event(h) == .Some(.HelperStarted)
+        h.run(WHATSAPP, .HelperKill)
+        assert event(h) == .Some(.HelperExited(137))
+        put_helper(t.path(), "head -c 3000000 /dev/zero; exec sleep 60")?
+        h.run(WHATSAPP, .HelperStart)
+        assert event(h) == .Some(.HelperStarted)
+        assert event(h) == .Some(.HelperExited(137))
+        h.close()
+    }
+}
+
+test "close ends a helper that does not listen, in time" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        put_helper(t.path(), "trap '' TERM HUP; while :; do sleep 1; done")?
+        let h = open_below(t.path(), 64)?
+        h.run(WHATSAPP, .HelperStart)
+        assert event(h) == .Some(.HelperStarted)
+        let start = mono_ms()
+        h.close()
+        assert mono_ms() - start < 5000
+    }
+}
+
+test "secrets stay with their account, and the two app values are for all" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        let first = tw.Account { kind: .Telegram, slot: 0 }
+        let second = tw.Account { kind: .Telegram, slot: 1 }
+        h.run(first, .SecretSet { name: "telegram.session", value: "a" })
+        assert event(h) == .Some(.SecretStored { name: "telegram.session", ok: true })
+        h.run(second, .SecretGet("telegram.session"))
+        assert event(h) == .Some(.Secret { name: "telegram.session", value: .None, denied: false })
+        h.run(first, .SecretGet("telegram.session"))
+        assert event(h) == .Some(.Secret { name: "telegram.session", value: .Some("a"), denied: false })
+        h.run(first, .SecretDelete("telegram.session"))
+        h.run(first, .SecretGet("telegram.session"))
+        assert event(h) == .Some(.Secret { name: "telegram.session", value: .None, denied: false })
+        h.run(first, .SecretSet { name: "telegram.api_id", value: "77" })
+        assert event(h) == .Some(.SecretStored { name: "telegram.api_id", ok: true })
+        h.run(second, .SecretGet("telegram.api_id"))
+        assert event(h) == .Some(.Secret { name: "telegram.api_id", value: .Some("77"), denied: false })
+        h.run(first, .SecretSet { name: "x", value: "a\0b" })
+        assert event(h) == .Some(.SecretStored { name: "x", ok: false })
+        h.run(first, .SecretMake("key"))
+        if event(h) is .Some(.Secret { value: .Some(made), denied, .. }) {
+            assert made.len() == 64 && !denied
+            h.run(first, .SecretGet("key"))
+            assert event(h) == .Some(.Secret { name: "key", value: .Some(made.clone()), denied: false })
+        } else {
+            assert false
+        }
+        h.close()
+    }
+}
+
+test "files outside the data folder of the account stay, also through a link" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        let (data, _) = h.account_folders(WHATSAPP)
+        let outside = "${t.path()}/outside"
+        std.sys.Fs.make_dir_all("${outside}/deep")?
+        put("${outside}/deep/keep", "1")?
+        std.sys.Fs.symlink(outside, "${data}/link")?
+        std.sys.Fs.make_dir_all("${data}/old/deep")?
+        std.sys.Fs.symlink(outside, "${data}/old/deep/link")?
+        put("${data}/old/file", "2")?
+        put("${data}-2", "3")?
+        h.run(WHATSAPP, .Delete([
+            "${outside}/deep/keep", "${data}/link/deep/keep", "${data}/../../outside/deep/keep", data.clone()
+            "${data}/", "${data}-2", "deep/keep", "", "${data}/old",
+        ]))
+        for (from, to) in [
+            ("${data}/link/deep/keep", "${data}/taken")
+            ("${outside}/deep/keep", "${data}/taken")
+            ("${data}/link", "${outside}/moved")
+        ] {
+            h.run(WHATSAPP, .Rename { from: from.clone(), to: to.clone() })
+            assert event(h) == .Some(.Renamed(false))
+        }
+        h.run(WHATSAPP, .TakeFile("${data}/link/deep/keep"))
+        assert event(h) == .Some(.FileTaken { path: "${data}/link/deep/keep", bytes: [] })
+        assert std.sys.Fs.read_text("${outside}/deep/keep")? == "1"
+        assert std.sys.Fs.exists("${data}-2")?
+        assert !std.sys.Fs.exists("${data}/old")?
+
+        put("${data}/a", "body")?
+        h.run(WHATSAPP, .Rename { from: "${data}/a", to: "${data}/new/b" })
+        assert event(h) == .Some(.Renamed(true))
+        h.run(WHATSAPP, .TakeFile("${data}/new/b"))
+        assert event(h) == .Some(.FileTaken { path: "${data}/new/b", bytes: bytes_of("body") })
+        assert !std.sys.Fs.exists("${data}/new/b")?
+        h.close()
+    }
+}
+
+test "a copy is complete or not there" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        let long = "0123456789".repeat(100000)
+        put("${t.path()}/from", long)?
+        put("${t.path()}/to", "old")?
+        h.copy_file(1, "${t.path()}/from", "${t.path()}/to")
+        assert desktop(h) == .Some(.Copied { id: 1, ok: true })
+        assert std.sys.Fs.read_text("${t.path()}/to")? == long
+        h.copy_file(2, "${t.path()}/missing", "${t.path()}/to")
+        assert desktop(h) == .Some(.Copied { id: 2, ok: false })
+        h.copy_file(3, t.path(), "${t.path()}/other")
+        assert desktop(h) == .Some(.Copied { id: 3, ok: false })
+        assert std.sys.Fs.read_text("${t.path()}/to")? == long
+        assert std.sys.Fs.list(t.path())?.len() == 5
+        h.close()
+    }
+}
+
+test "only documents, pictures, sound, and video open" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let h = open_below(t.path(), 64)?
+        for path in ["/x/run.sh", "/x/a.desktop", "/x/pdf", "a.pdf", "--help.pdf", "/x/a.pdf\0.sh", "/x/a.pdf/run"] {
+            assert !h.open_file(path)
+        }
+        h.close()
+    }
+}
+
+test "one lock for one data folder" {
+    provide { Native, std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let first = open_below(t.path(), 64)?
+        let second = open_below(t.path(), 64)?
+        assert !first.serve_show()
+        assert first.lock() == .Taken
+        assert first.lock() == .Taken
+        assert second.lock() == .Held
+        first.close()
+        assert second.lock() == .Taken
+        second.close()
+    }
+}

@@ -1,5 +1,6 @@
 # Run with `prek run --all-files`. Tools come from flake.nix.
-exclude: ^(CHANGELOG\.md|flake\.lock|Cargo\.lock)$
+# The Blood patches must stay byte for byte.
+exclude: ^(CHANGELOG\.md|flake\.lock|Cargo\.lock|blood/patches/.*\.patch)$
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0

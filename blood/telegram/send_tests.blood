@@ -1,0 +1,96 @@
+namespace telegram
+
+fn text_to(topic: Option<tw.Topic>, body: str, reply_to: Option<str>) -> tw.Command {
+    .SendText { conversation: "telegram:5", topic, body: body.clone(), request: 7, reply_to: reply_to.clone() }
+}
+
+fn photos(count: u64) -> Vec<tw.Outgoing> {
+    [tw.Outgoing { path: "/p/$i", name: "$i", kind: if i == 1 { .Video } else { .Photo } } for i in 0..count]
+}
+
+fn own(id: i64, more: str) -> str { message_json(5, id, 1, "x", ",'is_outgoing':true$more") }
+
+test "a text goes out, and its row comes before the answer" {
+    let r = chatting()
+    r.ask(text_to(.Some(.Forum(2)), " hi ", .Some("telegram:5:90")))
+    let asked = r.reply("sendMessage", own(10, ",'sending_state':{'@type':'messageSendingStatePending'}"))
+    assert asked.contains(quoted("'chat_id':5,'topic_id':{'@type':'messageTopicForum','forum_topic_id':2},'reply_to':{'@type':'inputMessageReplyToMessage','message_id':90"))
+    assert asked.contains(quoted("'text':'hi'")) && asked.contains(quoted("'clear_draft':true"))
+    let events = r.told()
+    assert messages(events)[0].delivery is .Pending && events[1] == .SendAccepted { conversation: "telegram:5", request: 7 }
+}
+
+test "a reply to a message of another chat is no reply" {
+    let r = chatting()
+    r.ask(text_to(.None, "hi", .Some("telegram:6:90")))
+    let asked = r.request("sendMessage")
+    assert !asked.contains("reply_to") && !asked.contains("topic_id")
+}
+
+test "a text that cannot go out is refused one time" {
+    let r = chatting()
+    r.ask(text_to(.None, "hi", .None))
+    let _ = r.refuse("sendMessage", 400, "secret text")
+    assert r.told() == [.SendRejected { conversation: "telegram:5", request: 7 }, .Status { status: .Error, detail: "Telegram did not send the message (TDLib 400)." }]
+    r.ask(text_to(.None, "  ", .None))
+    r.ask(text_to(.Some(.Forum(99999999999)), "x", .None))
+    assert r.waits() == [] && r.told() == [.SendRejected { conversation: "telegram:5", request: 7 }, .SendRejected { conversation: "telegram:5", request: 7 }]
+    let off = idle()
+    off.ask(text_to(.None, "x", .None))
+    let events = off.told()
+    assert events.contains(.SendRejected { conversation: "telegram:5", request: 7 }) && told_status(events, .Error, "Telegram is not ready. Send after authorization.")
+}
+
+test "files go out in albums of ten, with the caption on the first one" {
+    let r = chatting()
+    r.ask(.SendMedia { conversation: "telegram:5", topic: .None, files: photos(11), caption: " sea ", request: 7 })
+    let album = r.reply("sendMessageAlbum", page([own(10, ""), own(11, "")]))
+    assert album.contains(quoted("{'@type':'inputMessagePhoto','photo':{'@type':'inputFileLocal','path':'/p/0'}"))
+    assert album.contains(quoted("{'@type':'inputMessageVideo','video':{'@type':'inputFileLocal','path':'/p/1'}")) && album.contains(quoted("'supports_streaming':true"))
+    assert album.contains(quoted("'text':'sea'")) && !album.contains("/p/10")
+    let events = r.told()
+    assert messages(events).len() == 2 && events[2] == .SendAccepted { conversation: "telegram:5", request: 7 }
+    let last = r.refuse("sendMessage", 400, "PHOTO_INVALID_DIMENSIONS")
+    assert last.contains("/p/10") && !last.contains("sea")
+    let detail = "Telegram did not send the photos or videos: PHOTO_INVALID_DIMENSIONS (TDLib 400)."
+    assert r.told() == [.Status { status: .Error, detail: detail.clone() }, .Failed { conversation: .Some("telegram:5"), detail }]
+}
+
+test "a refused album stops the next one, and a path does not show" {
+    let r = chatting()
+    r.ask(.SendMedia { conversation: "telegram:5", topic: .None, files: photos(12), caption: "", request: 7 })
+    let _ = r.refuse("sendMessageAlbum", 400, "no file /home/ada/x.jpg")
+    let events = r.told()
+    assert events[0] == .SendRejected { conversation: "telegram:5", request: 7 }
+    assert told_status(events, .Error, "Telegram did not send the photos or videos (TDLib 400).") && r.waits() == []
+    assert media_failure(1, "é".repeat(121)) == "Telegram did not send the photos or videos (TDLib 1)."
+    r.ask(.SendMedia { conversation: "telegram:5", topic: .None, files: [], caption: "", request: 8 })
+    assert r.told() == [.SendRejected { conversation: "telegram:5", request: 8 }]
+}
+
+test "a failed message goes out again with a new id" {
+    let r = chatting()
+    r.ask(.Resend { conversation: "telegram:5", message: "telegram:5:9", request: 7 })
+    let asked = r.reply("resendMessages", page([own(10, ",'sending_state':{'@type':'messageSendingStatePending'}")]))
+    assert asked.contains(quoted("'message_ids':[9]"))
+    let events = r.told()
+    let .Replaced { conversation: _, old, message } = events[0] else { assert false; return }
+    assert old == "telegram:5:9" && message.id == "telegram:5:10" && events[1] == .SendAccepted { conversation: "telegram:5", request: 7 }
+    r.ask(.Resend { conversation: "telegram:5", message: "telegram:5:9", request: 8 })
+    let _ = r.reply("resendMessages", page(["null"]))
+    assert r.told() == [
+        .Delivery { conversation: "telegram:5", message: "telegram:5:9", delivery: .Failed },
+        .SendRejected { conversation: "telegram:5", request: 8 },
+        .Status { status: .Error, detail: "Telegram cannot send this message again." },
+    ]
+}
+
+test "a person with no public name gets a text mention" {
+    let r = chatting()
+    r.td(user_json(6, "Zoë", ""))
+    r.ask(.LoadMembers("telegram:-3"))
+    let _ = r.reply("searchChatMembers", members_json([6]))
+    let _ = r.reply("searchChatMembers", members_json([]))
+    r.ask(.SendText { conversation: "telegram:-3", topic: .None, body: "😀 @Zoë!", request: 7, reply_to: .None })
+    assert r.request("sendMessage").contains(quoted("'entities':[{'@type':'textEntity','offset':3,'length':4,'type':{'@type':'textEntityTypeMentionName','user_id':6}}]"))
+}

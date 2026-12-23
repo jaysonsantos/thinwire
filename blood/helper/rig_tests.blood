@@ -1,0 +1,119 @@
+/// A host for one adapter in the tests: it runs the effects, and the test plays the helper program.
+namespace helper
+
+const PHONE: str = "15550100"
+
+struct Rig {
+    a: Adapter
+    now: i64 = 0
+    out: tw.Out = tw.Out.new()
+    /// What crossed the pipe since the last look.
+    sent: Vec<WireCommand> = []
+    ids: Vec<u64> = []
+    said_shutdown: bool = false
+    starts: u64 = 0
+    kills: u64 = 0
+    /// Processes that did not end.
+    alive: u64 = 0
+    /// The time of the timer.
+    timer: Option<i64> = .None
+}
+
+fn rig(kind: tw.Kind) -> Rig { Rig { a: Adapter.new(tw.first(kind)) } }
+
+/// Runs the effects of one step. Two processes at a time break the session store.
+fn Rig.settle(mut r: Rig) needs { std.test.Asserts } {
+    for effect in r.out.take_effects() {
+        match effect {
+            .HelperStart => {
+                assert r.alive == 0
+                r.starts += 1
+                r.alive = 1
+            }
+            .HelperKill => {
+                assert r.alive == 1
+                r.kills += 1
+            }
+            .Timer { id, after_ms } => {
+                assert id == TIMER
+                r.timer = .Some(r.now + after_ms.to_i64())
+            }
+            .HelperLine { line } => {
+                assert r.alive == 1
+                match request_of(line) catch { BadLine {} => .None } {
+                    .Some(request) => {
+                        assert request.kind == r.a.account.kind
+                        r.ids.push(request.id)
+                        r.sent.push(request.command.clone())
+                    }
+                    .None => {
+                        assert line == SHUTDOWN_LINE
+                        r.said_shutdown = true
+                    }
+                }
+            }
+            _ => std.test.fail_msg("an effect that a helper adapter does not have")
+        }
+    }
+}
+
+fn Rig.ask(mut r: Rig, move command: tw.Command) needs { std.test.Asserts } {
+    r.a.ask(command, r.now, mut r.out)
+    r.settle()
+}
+
+fn Rig.wake(mut r: Rig, move event: tw.HostEvent) needs { std.test.Asserts } {
+    if event is .HelperExited { .. } | .HelperMissing { r.alive = 0 }
+    r.a.wake(event, r.now, mut r.out)
+    r.settle()
+}
+
+fn Rig.line(mut r: Rig, line: HelperLine) needs { std.test.Asserts } { r.wake(.HelperLine { line: helper_line(line) }) }
+
+/// The helper says `hello` with the right version.
+fn Rig.hello(mut r: Rig) needs { std.test.Asserts } {
+    r.line(.Hello { version: PROTOCOL_VERSION, helper: "0.1.0", kinds: [r.a.account.kind] })
+}
+
+fn Rig.event(mut r: Rig, move event: WireEvent) needs { std.test.Asserts } {
+    r.line(.Event { kind: r.a.account.kind, event })
+}
+
+fn Rig.linked(mut r: Rig) needs { std.test.Asserts } { r.event(.Link { state: .Linked }) }
+
+fn Rig.exit(mut r: Rig) needs { std.test.Asserts } { r.wake(.HelperExited { code: 1 }) }
+
+/// Lets the time go on to the timer.
+fn Rig.tick(mut r: Rig) needs { std.test.Asserts } {
+    let .Some(at) = r.timer else {
+        std.test.fail_msg("no timer")
+        return
+    }
+    if at > r.now { r.now = at }
+    r.timer = .None
+    r.wake(.Timer { id: TIMER })
+}
+
+/// The commands that crossed since the last call. The helper takes each of them.
+fn Rig.commands(mut r: Rig) -> Vec<WireCommand> needs { std.test.Asserts } {
+    for id in std.mem.replace(mut r.ids, []) { r.line(.Ack { id }) }
+    std.mem.replace(mut r.sent, [])
+}
+
+fn Rig.events(mut r: Rig) -> Vec<tw.Event> { r.out.take_events() }
+
+fn text_command(body: str, request: u64) -> tw.Command {
+    .SendText { conversation: CHAT, topic: .None, body: body.clone(), request, reply_to: .None }
+}
+
+/// A WhatsApp account with an accepted gate and a linked device, that the user paired in this run.
+fn linked_rig() -> Rig needs { std.test.Asserts } {
+    let r = rig(.WhatsApp)
+    r.ask(.AcceptGate)
+    r.hello()
+    r.ask(.BeginLink { generation: 1, phone: PHONE })
+    r.linked()
+    r.commands()
+    r.events()
+    r
+}

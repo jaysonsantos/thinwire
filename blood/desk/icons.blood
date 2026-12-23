@@ -1,0 +1,154 @@
+/// The icons: lines on a grid of 16 by 16, from the painters of the Rust program.
+namespace desk
+
+@derive(Copy, Eq, Show)
+pub enum Icon {
+    Plus
+    Cross
+    Gear
+    Search
+    Send
+    Left
+    Right
+    Down
+    Hash
+    AllChats
+    Link
+    Bell
+    BellOff
+    Bubble
+    Play
+    Pause
+    PlayBadge
+    Check
+    File
+    Spinner
+    Lock
+}
+
+/// The pen of one icon: `size` is the side of the grid, and the middle of the box is 0, 0.
+struct Pen { x: f32, y: f32, unit: f32, st: ui.canvas.StrokeStyle }
+
+fn Pen.at(p: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x: p.x + x * p.unit, y: p.y + y * p.unit } }
+
+fn Pen.path(p: Pen, mut c: ui.canvas.Ctx, points: [(f32, f32)]) {
+    for i in 1..points.len() { c.line(p.at(points[i - 1].0, points[i - 1].1), p.at(points[i].0, points[i].1), p.st) }
+}
+
+/// A filled triangle. The strokes on its sides make its edge smooth.
+fn Pen.triangle(p: Pen, mut c: ui.canvas.Ctx, a: (f32, f32), b: (f32, f32), d: (f32, f32)) {
+    c.tri_solid(p.at(a.0, a.1), p.at(b.0, b.1), p.at(d.0, d.1), p.st.ink, 0)
+    let thin = Pen { st: ui.canvas.StrokeStyle { width: 1.0, ..p.st }, ..p }
+    thin.path(mut c, [a, b, d, a])
+}
+
+const TAU: f32 = 6.2831855
+const BELL: [(f32, f32); 10] = [(-5.0, 4.0), (-4.0, 3.0), (-4.0, -1.5), (-2.5, -4.5), (0.0, -5.5), (2.5, -4.5), (4.0, -1.5), (4.0, 3.0), (5.0, 4.0), (-5.0, 4.0)]
+
+/// Draws `icon` in the middle of a box of `w` by `h`.
+fn draw_icon(mut c: ui.canvas.Ctx, icon: Icon, w: f32, h: f32, size: f32, ink: ui.Color) {
+    let (width, grid): (f32, f32) = match icon {
+        .Plus | .Cross | .AllChats => (1.75, 16.0)
+        .Gear | .Bell | .BellOff | .Link | .Lock | .Spinner => (1.5, 16.0)
+        .Search => (1.5, 14.0)
+        .Hash => (1.6, 16.0)
+        .Bubble => (2.0, 48.0)
+        _ => (2.0, 16.0)
+    }
+    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    let p = Pen { x: w / 2.0, y: h / 2.0, unit: size / grid, st }
+    match icon {
+        .Plus => {
+            p.path(mut c, [(-5.1, 0.0), (5.1, 0.0)])
+            p.path(mut c, [(0.0, -5.1), (0.0, 5.1)])
+        }
+        .Cross => {
+            p.path(mut c, [(-4.2, -4.2), (4.2, 4.2)])
+            p.path(mut c, [(-4.2, 4.2), (4.2, -4.2)])
+        }
+        .Gear => {
+            c.arc(p.at(0.0, 0.0), 3.2 * p.unit, 0.0, TAU, st)
+            c.arc(p.at(0.0, 0.0), 5.6 * p.unit, 0.0, TAU, st)
+            for i in 0..8 {
+                let a = i.to_f32() * TAU / 8.0
+                let (x, y) = (std.f32.cos(a), std.f32.sin(a))
+                p.path(mut c, [(x * 5.6, y * 5.6), (x * 7.4, y * 7.4)])
+            }
+        }
+        .Search => {
+            c.arc(p.at(-1.5, -1.5), 4.6 * p.unit, 0.0, TAU, st)
+            p.path(mut c, [(1.9, 1.9), (5.1, 5.1)])
+        }
+        .Send => {
+            p.path(mut c, [(0.0, 6.0), (0.0, -6.0)])
+            p.path(mut c, [(-5.5, -0.5), (0.0, -6.0), (5.5, -0.5)])
+        }
+        .Down => p.path(mut c, [(-5.0, -2.5), (0.0, 3.0), (5.0, -2.5)])
+        .Left => p.path(mut c, [(2.5, -6.0), (-3.5, 0.0), (2.5, 6.0)])
+        .Right => p.path(mut c, [(-2.5, -6.0), (3.5, 0.0), (-2.5, 6.0)])
+        .Hash => {
+            for x in [-2.0f32, 2.5] { p.path(mut c, [(x + 1.0, -6.0), (x - 1.0, 6.0)]) }
+            for y in [-2.5f32, 2.5] { p.path(mut c, [(-6.0, y), (6.0, y)]) }
+        }
+        .AllChats => {
+            for y in [-4.5f32, 0.0, 4.5] {
+                c.line(p.at(-5.0, y), p.at(-4.99, y), ui.canvas.StrokeStyle { width: 2.2 * p.unit, ..st })
+                p.path(mut c, [(-1.5, y), (6.0, y)])
+            }
+        }
+        .Link => {
+            for s in [-1.0f32, 1.0] {
+                let (x, y) = (2.4 * s, -2.4 * s)
+                // A capsule along the diagonal.
+                let (ox, oy): (f32, f32) = (1.84, 1.84)
+                p.path(mut c, [(x - 2.2 - ox, y + 2.2 - oy), (x + 2.2 - ox, y - 2.2 - oy)])
+                p.path(mut c, [(x - 2.2 + ox, y + 2.2 + oy), (x + 2.2 + ox, y - 2.2 + oy)])
+                c.arc(p.at(x + 2.2, y - 2.2), 2.6 * p.unit, -TAU * 3.0 / 8.0, TAU / 8.0, st)
+                c.arc(p.at(x - 2.2, y + 2.2), 2.6 * p.unit, TAU / 8.0, TAU * 5.0 / 8.0, st)
+            }
+        }
+        .Bell | .BellOff => {
+            p.path(mut c, BELL)
+            p.path(mut c, [(-1.6, 6.8), (1.6, 6.8)])
+            if icon is .BellOff { p.path(mut c, [(-6.5, -6.5), (6.5, 6.5)]) }
+        }
+        .Bubble => {
+            // The body is 40 by 30 with corners of 10.
+            let (l, t, r, b): (f32, f32, f32, f32) = (-19.0, -16.0, 19.0, 12.0)
+            for side in [(l + 10.0, t, r - 10.0, t), (l + 10.0, b, r - 10.0, b), (l, t + 10.0, l, b - 10.0), (r, t + 10.0, r, b - 10.0)] {
+                p.path(mut c, [(side.0, side.1), (side.2, side.3)])
+            }
+            let round = 10.0 * p.unit
+            c.arc(p.at(l + 10.0, t + 10.0), round, TAU / 2.0, TAU * 0.75, st)
+            c.arc(p.at(r - 10.0, t + 10.0), round, TAU * 0.75, TAU, st)
+            c.arc(p.at(r - 10.0, b - 10.0), round, 0.0, TAU / 4.0, st)
+            c.arc(p.at(l + 10.0, b - 10.0), round, TAU / 4.0, TAU / 2.0, st)
+            p.path(mut c, [(-8.0, 13.0), (-12.0, 21.0), (-3.0, 13.0)])
+            p.path(mut c, [(-10.0, -8.0), (10.0, -8.0)])
+            p.path(mut c, [(-6.0, 0.0), (6.0, 0.0)])
+        }
+        .Play => p.triangle(mut c, (-2.6, -4.4), (4.8, 0.0), (-2.6, 4.4))
+        .Pause => {
+            for x in [-2.5f32, 2.5] { c.line(p.at(x, -3.8), p.at(x, 3.8), ui.canvas.StrokeStyle { width: 2.6 * p.unit, ink, caps: 0 }) }
+        }
+        .PlayBadge => {
+            let ring = ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(255, 255, 255, 0.86), caps: ui.CAP_ROUND }
+            c.arc(p.at(0.0, 0.0), size / 2.0 - 0.75, 0.0, TAU, ring)
+            p.triangle(mut c, (-2.2, -3.6), (4.0, 0.0), (-2.2, 3.6))
+        }
+        .Check => p.path(mut c, [(-5.0, 0.5), (-1.5, 4.0), (5.0, -3.5)])
+        .File => {
+            p.path(mut c, [(1.5, -6.5), (-4.5, -6.5), (-4.5, 6.5), (4.5, 6.5), (4.5, -3.5), (1.5, -6.5), (1.5, -3.5), (4.5, -3.5)])
+        }
+        .Lock => {
+            c.arc(p.at(0.0, -2.0), 3.0 * p.unit, TAU / 2.0, TAU, st)
+            p.path(mut c, [(-3.0, -2.0), (-3.0, 0.0)])
+            p.path(mut c, [(3.0, -2.0), (3.0, 0.0)])
+            p.path(mut c, [(-5.0, 0.0), (5.0, 0.0), (5.0, 6.5), (-5.0, 6.5), (-5.0, 0.0)])
+        }
+        .Spinner => {
+            let turn = ui.canvas.StrokeStyle { width: 1.8, ink, caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 6.0 } }
+            c.arc(p.at(0.0, 0.0), 6.0 * p.unit, 0.0, TAU * 0.7, turn)
+        }
+    }
+}

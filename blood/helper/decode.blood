@@ -1,0 +1,415 @@
+/// Reads the lines of a helper as strictly as the Rust app does.
+namespace helper
+
+/// Reads one line from the stdout of a helper, with no line end.
+fn decode(line: str) -> HelperLine fails { BadLine } {
+    if line.len() > MAX_LINE_BYTES { fail BadLine {} }
+    let doc = std.json.Doc.parse_with(line, .{ surrogates: .Reject }) catch { _ => fail BadLine {} }
+    let n = doc.root()
+    match text(n, "type")? {
+        "hello" => {
+            only(n, ["type", "protocol_version", "helper_version", "protocols"])?
+            let kinds: Vec<tw.Kind> = []
+            let list = need(n, "protocols")?
+            if !list.is_array() { fail BadLine {} }
+            let it = list.elems()
+            while it.next(list) is .Some(item) { kinds.push(helper_kind(item)?) }
+            .Hello { version: u32_of(need(n, "protocol_version")?)?, helper: text(n, "helper_version")?, kinds }
+        }
+        "refused" => {
+            only(n, ["type", "reason"])?
+            .Refused { reason: match text(n, "reason")? {
+                "session_in_use" => .SessionInUse
+                "no_data_dir" => .NoDataDir
+                "no_client" => .NoClient
+                _ => fail BadLine {}
+            } }
+        }
+        "ack" => {
+            only(n, ["type", "id"])?
+            .Ack { id: number(n, "id")? }
+        }
+        "event" => {
+            only(n, ["type", "protocol", "event"])?
+            .Event { kind: helper_kind(need(n, "protocol")?)?, event: event_of(need(n, "event")?)? }
+        }
+        "stopped" => {
+            only(n, ["type", "protocol"])?
+            .Stopped { kind: helper_kind(need(n, "protocol")?)? }
+        }
+        _ => fail BadLine {}
+    }
+}
+
+/// Fails for a value that is no object, for a key that is not in `keys`, and for a key that is there twice.
+fn only(n: std.json.DocNode, keys: [str]) fails { BadLine } {
+    if !n.is_object() { fail BadLine {} }
+    let seen: u64 = 0
+    let it = n.fields()
+    while it.next(n) is .Some(field) {
+        let .Some(i) = keys.find_index { key => field.key_eq(key) } else { fail BadLine {} }
+        let bit = 1u64 << i.to_u32()
+        if seen & bit != 0 { fail BadLine {} }
+        seen = seen | bit
+    }
+}
+
+fn need(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { BadLine } {
+    let .Some(value) = n.get(key) else { fail BadLine {} }
+    value
+}
+
+/// The member `key`, or none when it is not there or null.
+fn maybe(n: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { n } {
+    let .Some(value) = n.get(key) else { return .None }
+    if value.is_null() { .None } else { .Some(value) }
+}
+
+fn text_of(n: std.json.DocNode) -> str fails { BadLine } {
+    let .Some(value) = n.as_str() else { fail BadLine {} }
+    value
+}
+
+fn text(n: std.json.DocNode, key: str) -> str fails { BadLine } { text_of(need(n, key)?)? }
+
+fn maybe_text(n: std.json.DocNode, key: str) -> Option<str> fails { BadLine } {
+    if maybe(n, key) is .Some(value) { .Some(text_of(value)?) } else { .None }
+}
+
+/// The text `key`, or an empty text when it is not there. Null is an error.
+fn text_or_empty(n: std.json.DocNode, key: str) -> str fails { BadLine } {
+    if n.get(key) is .Some(value) { text_of(value)? } else { "" }
+}
+
+fn texts(n: std.json.DocNode, key: str) -> Vec<str> fails { BadLine } {
+    let list = need(n, key)?
+    if !list.is_array() { fail BadLine {} }
+    let out: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(item) { out.push(text_of(item)?) }
+    out
+}
+
+fn number(n: std.json.DocNode, key: str) -> u64 fails { BadLine } {
+    let .Some(value) = need(n, key)?.as_u64() else { fail BadLine {} }
+    value
+}
+
+fn signed(n: std.json.DocNode, key: str) -> i64 fails { BadLine } {
+    let .Some(value) = need(n, key)?.as_i64() else { fail BadLine {} }
+    value
+}
+
+fn u32_of(n: std.json.DocNode) -> u32 fails { BadLine } {
+    let .Some(value) = n.as_u64() else { fail BadLine {} }
+    if value > std.u32.MAX.to_u64() { fail BadLine {} }
+    value.to_u32()
+}
+
+fn small(n: std.json.DocNode, key: str) -> u32 fails { BadLine } { u32_of(need(n, key)?)? }
+
+/// The handle of a file: an `i32` on the wire.
+fn handle(n: std.json.DocNode) -> i32 fails { BadLine } {
+    let value = signed(n, "file_id")?
+    let .Some(file) = wire_handle(value) else { fail BadLine {} }
+    file
+}
+
+/// `file` as the number of 32 bits that crosses the pipe.
+fn wire_handle(file: i64) -> Option<i32> {
+    if file < std.i32.MIN.to_i64() || file > std.i32.MAX.to_i64() { .None } else { .Some(file.to_i32()) }
+}
+
+fn flag(n: std.json.DocNode, key: str) -> bool fails { BadLine } {
+    let .Some(value) = need(n, key)?.as_bool() else { fail BadLine {} }
+    value
+}
+
+/// The flag `key`, or false when it is not there. Null is an error.
+fn flag_or_false(n: std.json.DocNode, key: str) -> bool fails { BadLine } {
+    if n.get(key) is .Some(_) { flag(n, key)? } else { false }
+}
+
+fn helper_kind(n: std.json.DocNode) -> tw.Kind fails { BadLine } {
+    match text_of(n)? {
+        "whatsapp" => .WhatsApp
+        "signal" => .Signal
+        _ => fail BadLine {}
+    }
+}
+
+fn delivery_of(n: std.json.DocNode) -> tw.Delivery fails { BadLine } {
+    match text(n, "delivery")? {
+        "sent" => .Sent
+        "pending" => .Pending
+        "failed" => .Failed
+        _ => fail BadLine {}
+    }
+}
+
+fn event_of(n: std.json.DocNode) -> WireEvent fails { BadLine } {
+    match text(n, "name")? {
+        "status" => {
+            only(n, ["name", "status", "detail"])?
+            let status: tw.Status = match text(n, "status")? {
+                "stubbed" => .NotSetUp
+                "connecting" => .Connecting
+                "ready" => .Ready
+                "refused" => .Refused
+                "error" => .Error
+                _ => fail BadLine {}
+            }
+            .Status { status, detail: text(n, "detail")? }
+        }
+        "account" => {
+            only(n, ["name", "state"])?
+            .Link { state: match text(n, "state")? {
+                "unlinked" => .Unlinked
+                "linking" => .Linking
+                "linked" => .Linked
+                _ => fail BadLine {}
+            } }
+        }
+        "account_ended" => .SessionEnded
+        "chat_list_loaded" => .ChatListLoaded
+        "conversation_upsert" => {
+            only(n, ["name", "conversation"])?
+            .Chat { chat: chat_of(need(n, "conversation")?)? }
+        }
+        "conversation_removed" => {
+            only(n, ["name", "id"])?
+            .ChatRemoved { conversation: text(n, "id")? }
+        }
+        "message_received" => {
+            only(n, ["name", "message"])?
+            .Message { row: message_of(need(n, "message")?)? }
+        }
+        "message_replaced" => {
+            only(n, ["name", "conversation_id", "old_id", "message"])?
+            .Replaced { conversation: text(n, "conversation_id")?, old: text(n, "old_id")?, row: message_of(need(n, "message")?)? }
+        }
+        "message_body" => {
+            only(n, ["name", "conversation_id", "message_id", "body"])?
+            .Body { conversation: text(n, "conversation_id")?, message: text(n, "message_id")?, body: text(n, "body")? }
+        }
+        "messages_removed" => {
+            only(n, ["name", "conversation_id", "message_ids"])?
+            .Removed { conversation: text(n, "conversation_id")?, messages: texts(n, "message_ids")? }
+        }
+        "message_delivery" => {
+            only(n, ["name", "conversation_id", "message_id", "delivery"])?
+            .Delivery { conversation: text(n, "conversation_id")?, message: text(n, "message_id")?, delivery: delivery_of(n)? }
+        }
+        "send_accepted" => {
+            only(n, ["name", "conversation_id", "request"])?
+            .SendAccepted { conversation: text(n, "conversation_id")?, request: number(n, "request")? }
+        }
+        "send_rejected" => {
+            only(n, ["name", "conversation_id", "request"])?
+            .SendRejected { conversation: text(n, "conversation_id")?, request: number(n, "request")? }
+        }
+        "command_failed" => {
+            only(n, ["name", "conversation_id", "detail"])?
+            .Failed { conversation: maybe_text(n, "conversation_id")?, detail: text(n, "detail")? }
+        }
+        "notice" => {
+            only(n, ["name", "text"])?
+            .Notice { text: text(n, "text")? }
+        }
+        "history_loaded" => {
+            only(n, ["name", "conversation_id", "store_cursor"])?
+            .HistoryLoaded { conversation: text(n, "conversation_id")?, cursor: cursor_of(n)? }
+        }
+        "older_history_loaded" => {
+            only(n, ["name", "conversation_id", "before_message_id", "more", "note", "store_cursor"])?
+            .OlderLoaded {
+                conversation: text(n, "conversation_id")?
+                before: text(n, "before_message_id")?
+                more: flag(n, "more")?
+                note: maybe_text(n, "note")?
+                cursor: cursor_of(n)?
+            }
+        }
+        "qr" => {
+            only(n, ["name", "code", "generation"])?
+            .Qr { code: text(n, "code")?, generation: number(n, "generation")? }
+        }
+        "pair_code" => {
+            only(n, ["name", "code", "generation"])?
+            .PairCode { code: text(n, "code")?, generation: number(n, "generation")? }
+        }
+        "store_access" => {
+            only(n, ["name", "reason"])?
+            .StoreAccess { fault: match text(n, "reason")? {
+                "keychain_denied" => .KeychainDenied
+                "wrong_key" => .WrongKey
+                _ => fail BadLine {}
+            } }
+        }
+        "voice_ready" => .VoiceReady { file: file_ready(n)?, path: text(n, "path")? }
+        "video_ready" => .VideoReady { file: file_ready(n)?, path: text(n, "path")? }
+        "file_ready" => .FileReady { file: file_ready(n)?, path: text(n, "path")? }
+        "voice_failed" => .VoiceFailed { file: file_failed(n)? }
+        "video_failed" => .VideoFailed { file: file_failed(n)? }
+        "file_failed" => .FileFailed { file: file_failed(n)? }
+        "avatar" => {
+            only(n, ["name", "conversation_id", "photo"])?
+            .Avatar { conversation: text(n, "conversation_id")?, photo: photo_of(need(n, "photo")?)? }
+        }
+        "reactions" => {
+            only(n, ["name", "conversation_id", "message_id", "reactions"])?
+            .Reactions {
+                conversation: text(n, "conversation_id")?
+                message: text(n, "message_id")?
+                reactions: reactions_of(need(n, "reactions")?)?
+            }
+        }
+        _ => fail BadLine {}
+    }
+}
+
+fn file_ready(n: std.json.DocNode) -> i32 fails { BadLine } {
+    only(n, ["name", "file_id", "path"])?
+    handle(n)?
+}
+
+fn file_failed(n: std.json.DocNode) -> i32 fails { BadLine } {
+    only(n, ["name", "file_id"])?
+    handle(n)?
+}
+
+fn cursor_of(n: std.json.DocNode) -> Option<Cursor> fails { BadLine } {
+    let .Some(c) = maybe(n, "store_cursor") else { return .None }
+    only(c, ["before_ms", "skipped", "resume", "runs"])?
+    let runs: Vec<Skip> = []
+    if c.get("runs") is .Some(list) {
+        if !list.is_array() { fail BadLine {} }
+        let it = list.elems()
+        while it.next(list) is .Some(run) {
+            only(run, ["after_id", "skipped"])?
+            runs.push(Skip { after: maybe_text(run, "after_id")?, skipped: small(run, "skipped")? })
+        }
+    }
+    .Some(Cursor { before_ms: number(c, "before_ms")?, skipped: small(c, "skipped")?, resume: flag(c, "resume")?, runs })
+}
+
+fn chat_of(n: std.json.DocNode) -> tw.Conversation fails { BadLine } {
+    only(n, ["id", "title", "participant", "preview", "unread", "order", "last_at", "is_group", "writable", "placeholder", "muted"])?
+    tw.Conversation {
+        id: text(n, "id")?
+        title: text(n, "title")?
+        participant: text(n, "participant")?
+        preview: text(n, "preview")?
+        unread: small(n, "unread")?
+        order: signed(n, "order")?
+        last_at: signed(n, "last_at")?
+        group: flag(n, "is_group")?
+        writable: flag(n, "writable")?
+        placeholder: flag(n, "placeholder")?
+        muted: flag(n, "muted")?
+    }
+}
+
+fn message_of(n: std.json.DocNode) -> WireMessage fails { BadLine } {
+    only(n, [
+        "conversation_id", "id", "sender", "body", "outbound", "delivery", "sent_at", "arrival", "photo", "audio",
+        "video", "file", "reactions", "reply_to", "reply_quote", "mentions", "link_preview",
+    ])?
+    let arrival: tw.Arrival = match text(n, "arrival")? {
+        "history" => .History
+        "live" => .Live
+        _ => fail BadLine {}
+    }
+    let mentions: Vec<WireMention> = []
+    if n.get("mentions") is .Some(list) {
+        if !list.is_array() { fail BadLine {} }
+        let it = list.elems()
+        while it.next(list) is .Some(m) {
+            only(m, ["start", "end", "conversation_id"])?
+            mentions.push(WireMention { start: small(m, "start")?, end: small(m, "end")?, conversation: maybe_text(m, "conversation_id")? })
+        }
+    }
+    let message = tw.Message {
+        conversation: text(n, "conversation_id")?
+        id: text(n, "id")?
+        sender: text(n, "sender")?
+        body: text(n, "body")?
+        outbound: flag(n, "outbound")?
+        delivery: delivery_of(n)?
+        sent_at: signed(n, "sent_at")?
+        arrival
+        photo: if maybe(n, "photo") is .Some(p) { .Some(photo_of(p)?) } else { .None }
+        audio: if maybe(n, "audio") is .Some(a) { .Some(audio_of(a)?) } else { .None }
+        video: if maybe(n, "video") is .Some(v) { .Some(video_of(v)?) } else { .None }
+        file: if maybe(n, "file") is .Some(f) { .Some(document_of(f)?) } else { .None }
+        reactions: if n.get("reactions") is .Some(list) { reactions_of(list)? } else { [] }
+        reply_to: maybe_text(n, "reply_to")?
+        quote: if maybe(n, "reply_quote") is .Some(q) { .Some(quote_of(q)?) } else { .None }
+        preview: if maybe(n, "link_preview") is .Some(c) { .Some(card_of(c)?) } else { .None }
+    }
+    WireMessage { message, mentions }
+}
+
+/// A photo has one size, and that size has the bytes.
+fn photo_of(n: std.json.DocNode) -> tw.Photo fails { BadLine } {
+    only(n, ["width", "height", "bytes"])?
+    let (width, height) = (small(n, "width")?, small(n, "height")?)
+    let .Some(coded) = need(n, "bytes")?.as_str_bytes() else { fail BadLine {} }
+    let bytes = std.enc.base64_decode_vec(coded, .Standard) catch { _ => fail BadLine {} }
+    tw.Photo { width, height, sizes: [tw.PhotoSize { width, height, bytes }] }
+}
+
+fn audio_of(n: std.json.DocNode) -> tw.Audio fails { BadLine } {
+    only(n, ["duration_secs", "file_id"])?
+    tw.Audio { secs: small(n, "duration_secs")?, file: handle(n)?.to_i64() }
+}
+
+fn video_of(n: std.json.DocNode) -> tw.Video fails { BadLine } {
+    only(n, ["duration_secs", "width", "height", "file_id", "note", "gif"])?
+    let (note, gif) = (flag_or_false(n, "note")?, flag_or_false(n, "gif")?)
+    tw.Video {
+        secs: small(n, "duration_secs")?
+        width: small(n, "width")?
+        height: small(n, "height")?
+        file: handle(n)?.to_i64()
+        clip: if note { .Note } else if gif { .Gif } else { .File }
+    }
+}
+
+fn document_of(n: std.json.DocNode) -> tw.File fails { BadLine } {
+    only(n, ["name", "mime", "size", "file_id"])?
+    tw.File { name: text(n, "name")?, mime: text(n, "mime")?, size: number(n, "size")?, file: handle(n)?.to_i64() }
+}
+
+fn reactions_of(list: std.json.DocNode) -> Vec<tw.Reaction> fails { BadLine } {
+    if !list.is_array() { fail BadLine {} }
+    let out: Vec<tw.Reaction> = []
+    let it = list.elems()
+    while it.next(list) is .Some(r) {
+        only(r, ["emoji", "count", "mine", "names"])?
+        out.push(tw.Reaction {
+            emoji: text(r, "emoji")?
+            count: small(r, "count")?
+            mine: flag(r, "mine")?
+            names: if r.get("names") is .Some(_) { texts(r, "names")? } else { [] }
+        })
+    }
+    out
+}
+
+fn quote_of(n: std.json.DocNode) -> tw.Quote fails { BadLine } {
+    only(n, ["sender", "text"])?
+    tw.Quote { sender: text_or_empty(n, "sender")?, text: text(n, "text")? }
+}
+
+fn card_of(n: std.json.DocNode) -> tw.Preview fails { BadLine } {
+    only(n, ["url", "site_name", "title", "description", "photo", "is_video"])?
+    tw.Preview {
+        url: text(n, "url")?
+        site: text_or_empty(n, "site_name")?
+        title: text_or_empty(n, "title")?
+        description: text_or_empty(n, "description")?
+        photo: if maybe(n, "photo") is .Some(p) { .Some(photo_of(p)?) } else { .None }
+        video: flag_or_false(n, "is_video")?
+    }
+}

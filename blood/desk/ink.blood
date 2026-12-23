@@ -1,0 +1,388 @@
+/// Measured text: widths, lines, and the place of a letter. The host of `pkg/ui` shapes the text,
+/// and this file breaks it into lines, because a bubble has its time on the last line.
+namespace desk
+
+/// A part of a line that draws in one piece: some words, or one emoji.
+@derive(Copy)
+pub struct Run {
+    x: f32
+    w: f32
+    line: u32
+    start: u64
+    end: u64
+    emoji: bool = false
+    /// The link that covers the run.
+    link: Option<u64> = .None
+}
+
+/// A text in lines.
+pub struct Para {
+    size: f32
+    face: u8
+    line_h: f32
+    lines: u32 = 1
+    runs: Vec<Run> = []
+    /// The widest line and the last line, with no space at the end.
+    w: f32 = 0.0
+    last_w: f32 = 0.0
+}
+
+fn Para.h(p: Para) -> f32 { p.line_h * p.lines.to_f32() }
+
+/// The width of one line, with its spaces.
+fn Para.line_w(p: Para, line: u32) -> f32 {
+    let w: f32 = 0.0
+    for run in p.runs { if run.line == line { w = std.f32.max(w, run.x + run.w) } }
+    w
+}
+
+/// The text measures of one window. Every width stays until the store is full.
+pub struct Ink {
+    host: ui.engine.HostText = ui.engine.HostText.headless()
+    widths: std.Map<u64, f32> = std.Map.new()
+    paras: Vec<Para> = []
+    known: std.Map<u64, u64> = std.Map.new()
+}
+
+const MOST_WIDTHS: u64 = 40_000
+const MOST_PARAS: u64 = 4_000
+/// The cell of an emoji in a text, for each point of the text size.
+const EMOJI_CELL: f32 = 1.3
+
+fn hash_of(seed: u64, text: str) -> u64 {
+    let hash = seed
+    for i in 0..text.len() { hash = (hash ^ text.byte(i).to_u64()).wrapping_mul(0x0100_0000_01b3) }
+    hash
+}
+
+fn hash_n(seed: u64, n: u64) -> u64 { (seed ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (seed >> 29) }
+
+fn text_seed(size: f32, face: u8) -> u64 { hash_n(hash_n(0xcbf2_9ce4_8422_2325, size.to_bits().to_u64()), face.to_u64()) }
+
+/// Takes the text host of the window. The widths from before it are not real.
+fn Ink.attach(mut k: Ink, host: ui.engine.HostText) -> bool {
+    if k.host.handle == host.handle { return false }
+    k.host = host
+    k.forget()
+    true
+}
+
+fn Ink.forget(mut k: Ink) {
+    k.widths.clear()
+    k.paras.clear()
+    k.known.clear()
+}
+
+/// Forgets old texts between two frames.
+fn Ink.trim(mut k: Ink) {
+    if k.widths.len() > MOST_WIDTHS { k.widths.clear() }
+    if k.paras.len() > MOST_PARAS {
+        k.paras.clear()
+        k.known.clear()
+    }
+}
+
+/// The width of a text on one line.
+fn Ink.width(mut k: Ink, text: view str, size: f32, face: u8) -> f32 needs { ui.WindowHost } {
+    if text.is_empty() { return 0.0 }
+    // With no window, each letter is as wide as half its height. The tests count on it.
+    if k.host.handle == 0 { return text.char_count().to_f32() * size * 0.5 }
+    let key = hash_of(text_seed(size, face), text)
+    if k.widths.get_cloned(key) is .Some(w) { return w }
+    let none: [u8] = text[0..0]
+    let w = ui.WindowHost.measure_text(k.host.handle, text, size, face.to_u64(), none)
+    k.widths.insert(key, w)
+    w
+}
+
+fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 0x80 { return false } }
+    true
+}
+
+/// A line can break before and after this letter: Chinese, Japanese, and Korean have no spaces.
+fn breaks_alone(c: u32) -> bool { (c >= 0x2E80 && c < 0xAC00) || (c >= 0xF900 && c < 0xFB00) || (c >= 0xFF00 && c < 0xFFA0) || (c >= 0x20000 && c < 0x30000) }
+
+/// Where the word that starts at `at` ends, and where its spaces end.
+fn word_end(text: str, at: u64, limit: u64, plain: bool) -> (u64, u64) {
+    let i = at
+    while i < limit {
+        let b = text.byte(i)
+        if b == ' ' || b == '\n' || b == '\t' { break }
+        if b < 0x80 {
+            i += 1
+            continue
+        }
+        if !plain && i > at && emoji.end_at(text, i) is .Some(_) { break }
+        let d = text.decode_char(i)
+        let c: u32 = d.c
+        if breaks_alone(c) {
+            if i == at { i += d.len }
+            break
+        }
+        i += d.len
+    }
+    let end = i
+    while i < limit && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    (end, i)
+}
+
+/// The most bytes of `text[at..end]` that fit in `room`, and at least one letter.
+fn Ink.fitting(mut k: Ink, text: view str, at: u64, end: u64, size: f32, face: u8, room: f32) -> u64 needs { ui.WindowHost } {
+    let good = at + text.decode_char(at).len
+    // Halves the text until the border between fits and does not fit is known.
+    let lo = good
+    let hi = end
+    while lo < hi {
+        let mid = letter_start(text, (lo + hi + 1) / 2)
+        if mid <= lo { break }
+        if k.width(text[at..mid], size, face) <= room {
+            lo = mid
+            good = mid
+        } else {
+            if mid == hi { hi = text.char_start_before(mid) } else { hi = mid }
+            if hi <= lo { break }
+        }
+    }
+    good
+}
+
+/// The start of the letter that has the byte `at`.
+fn letter_start(text: view str, at: u64) -> u64 {
+    let i = at
+    while !text.is_char_boundary(i) { i -= 1 }
+    i
+}
+
+struct Line {
+    x: f32 = 0.0
+    /// Where the last letter that is no space ends.
+    ink: f32 = 0.0
+    open: Option<Run> = .None
+}
+
+fn Para.flush(mut p: Para, mut l: Line) {
+    if l.open is .Some(run) { p.runs.push(run) }
+    l.open = .None
+}
+
+fn Para.next_line(mut p: Para, mut l: Line) {
+    p.flush(mut l)
+    p.w = std.f32.max(p.w, l.ink)
+    p.lines += 1
+    l.x = 0.0
+    l.ink = 0.0
+}
+
+/// Breaks `text` into lines of `room` points. The answer is a place in `paras` until the next `trim`.
+fn Ink.para(mut k: Ink, text: view str, size: f32, face: u8, room: f32, links: [tw.Link]) -> u64 needs { ui.WindowHost } {
+    let key = hash_n(hash_of(text_seed(size, face), text), room.to_bits().to_u64())
+    for link in links { key = hash_n(hash_n(key, link.start), link.end) }
+    if k.known.get_cloned(key) is .Some(i) { return i }
+    let p = Para { size, face, line_h: line_h(size) }
+    let plain = is_ascii(text)
+    let l = Line {}
+    let at: u64 = 0
+    let next: u64 = 0
+    while at < text.len() {
+        while next < links.len() && links[next].end <= at { next += 1 }
+        let inside = next < links.len() && links[next].start <= at
+        let link: Option<u64> = if inside { .Some(next) } else { .None }
+        let limit = if inside { std.num.min(links[next].end, text.len()) } else if next < links.len() { std.num.min(links[next].start, text.len()) } else { text.len() }
+        if text.byte(at) == '\n' {
+            p.next_line(mut l)
+            at += 1
+            continue
+        }
+        if emoji.end_at(text, at) is .Some(end) {
+            let w = size * EMOJI_CELL
+            if l.x > 0.0 && l.x + w > room { p.next_line(mut l) }
+            p.flush(mut l)
+            p.runs.push(Run { x: l.x, w, line: p.lines - 1, start: at, end, emoji: true, link })
+            l.x += w
+            l.ink = l.x
+            at = end
+            continue
+        }
+        let (end, after) = word_end(text, at, limit, plain)
+        let w = k.width(text[at..end], size, face)
+        if l.x > 0.0 && l.x + w > room { p.next_line(mut l) }
+        if w > room && end > at {
+            // A word that is longer than the line: a part of it on each line.
+            let stop = k.fitting(text, at, end, size, face, room)
+            if stop < end {
+                p.runs.push(Run { x: 0.0, w: k.width(text[at..stop], size, face), line: p.lines - 1, start: at, end: stop, link })
+                l.ink = room
+                p.next_line(mut l)
+                at = stop
+                continue
+            }
+        }
+        let wide = if after > end { k.width(text[at..after], size, face) } else { w }
+        match l.open {
+            .Some(run) if run.link == link => { l.open = .Some(Run { end: after, w: l.x + wide - run.x, ..run }) }
+            _ => {
+                p.flush(mut l)
+                l.open = .Some(Run { x: l.x, w: wide, line: p.lines - 1, start: at, end: after, link })
+            }
+        }
+        if end > at { l.ink = l.x + w }
+        l.x += wide
+        at = after
+    }
+    p.flush(mut l)
+    p.w = std.f32.max(p.w, l.ink)
+    p.last_w = l.ink
+    k.paras.push(move p)
+    k.known.insert(key, k.paras.len() - 1)
+    k.paras.len() - 1
+}
+
+/// The text with no line break and no link.
+fn Ink.lines(mut k: Ink, text: view str, size: f32, face: u8, room: f32) -> u64 needs { ui.WindowHost } {
+    let none: [tw.Link; 0] = []
+    k.para(text, size, face, room, none)
+}
+
+/// The letter of paragraph `i` under a point of it.
+fn Ink.letter_at(mut k: Ink, i: u64, text: view str, x: f32, y: f32) -> u64 needs { ui.WindowHost } {
+    let (size, face) = (k.paras[i].size, k.paras[i].face)
+    let line = std.f32.clamp(std.f32.floor(y / k.paras[i].line_h), 0.0, (k.paras[i].lines - 1).to_f32()).to_u32()
+    let best: Option<Run> = .None
+    let before: u64 = 0
+    for run in k.paras[i].runs {
+        if run.line < line { before = run.end }
+        if run.line != line { continue }
+        if best is .None || run.x <= x { best = .Some(run) }
+    }
+    let .Some(run) = best else {
+        // An empty line: after the line break of the line before.
+        return empty_line(text, k.paras[i], line, before)
+    }
+    if x <= run.x { return run.start }
+    if run.emoji { return if x > run.x + run.w / 2.0 { run.end } else { run.start } }
+    let at = run.start
+    let left = run.x
+    while at < run.end {
+        let next = at + text.decode_char(at).len
+        let right = run.x + k.width(text[run.start..next], size, face)
+        if x < (left + right) / 2.0 { return at }
+        left = right
+        at = next
+    }
+    run.end
+}
+
+/// The place of an empty line: the line breaks after the last text before it.
+fn empty_line(text: str, p: Para, line: u32, before: u64) -> u64 {
+    let last: u32 = 0
+    for run in p.runs { if run.line < line { last = std.num.max(last, run.line) } }
+    let at = before
+    let left = line - last
+    while left > 0 && at < text.len() {
+        if text.byte(at) == '\n' { left -= 1 }
+        at += 1
+    }
+    at
+}
+
+/// The line and the x of the caret before the letter at `at`.
+fn Ink.caret(mut k: Ink, i: u64, text: view str, at: u64) -> (u32, f32) needs { ui.WindowHost } {
+    let (size, face) = (k.paras[i].size, k.paras[i].face)
+    let found: Option<Run> = .None
+    for run in k.paras[i].runs { if run.start <= at { found = .Some(run) } }
+    // Line breaks between the run and the caret start new lines.
+    let from: u64 = if found is .Some(run) { std.num.min(run.end, at) } else { 0 }
+    let breaks: u32 = 0
+    for b in from..at { if text.byte(b) == '\n' { breaks += 1 } }
+    let .Some(run) = found else { return (breaks, 0.0) }
+    if breaks > 0 { return (run.line + breaks, 0.0) }
+    if at >= run.end { return (run.line, run.x + run.w) }
+    if at == run.start || run.emoji { return (run.line, run.x) }
+    (run.line, run.x + k.width(text[run.start..at], size, face))
+}
+
+const TEST_LINK: tw.Link = tw.Link { start: 0, end: 0, target: .Mention(.None) }
+
+priv fn shape(k: Ink, i: u64, text: str) -> str {
+    let out = ""
+    let line: u32 = 0
+    for run in k.paras[i].runs {
+        while line < run.line {
+            out.push("|")
+            line += 1
+        }
+        out.push(text[run.start..run.end])
+    }
+    out
+}
+
+test "text breaks at spaces, line breaks, and inside a word that is too long" {
+    provide { ui.WindowHost } {
+        let k = Ink {}
+        // Ten letters in a line.
+        let a = k.lines("one two three four", 10.0, REGULAR, 50.0)
+        assert shape(k, a, "one two three four") == "one two |three four"
+        let b = k.lines("a\n\nb", 10.0, REGULAR, 50.0)
+        assert k.paras[b].lines == 3
+        let long = "abcdefghijklmnopqrstuvwxyz"
+        let c = k.lines(long, 10.0, REGULAR, 50.0)
+        assert shape(k, c, long) == "abcdefghij|klmnopqrst|uvwxyz"
+        assert k.paras[c].last_w == 30.0
+    }
+}
+
+test "a link and an emoji have their own part of the line" {
+    provide { ui.WindowHost } {
+        let k = Ink {}
+        let text = "see example.com now 👍"
+        let link = tw.Link { start: 4, end: 15, ..TEST_LINK }
+        let i = k.para(text, 10.0, REGULAR, 500.0, [link])
+        let parts = k.paras[i].runs
+        assert parts.len() == 4
+        assert parts[1].link == .Some(0)
+        assert text[parts[1].start..parts[1].end] == "example.com"
+        assert parts[3].emoji
+    }
+}
+
+test "every width keeps every letter, and no line is wider than it" {
+    provide { ui.WindowHost } {
+        for text in ["one two three four", "abcdefghijklmnopqrstuvwxyz", "日本語 mixed 👍 text", "שלום עולם", "e\u{301}a", ""] {
+            for tens in 1..30 {
+                let room = tens.to_f32() * 7.0
+                let k = Ink {}
+                let i = k.lines(text, 10.0, REGULAR, room)
+                let at: u64 = 0
+                for run in k.paras[i].runs {
+                    assert text[at..run.start].trim().is_empty()
+                    assert run.end > run.start
+                    at = run.end
+                    // One letter can be wider than a line.
+                    let one = text[run.start..].decode_char(0).len
+                    assert run.end - run.start == one || k.width(text[run.start..run.end].trim(), 10.0, REGULAR) <= room + 0.01
+                }
+                assert text[at..].trim().is_empty()
+            }
+        }
+    }
+}
+
+test "the caret and the letter under a point agree" {
+    provide { ui.WindowHost } {
+        let k = Ink {}
+        for text in ["one two three four", "a\n\nb c", "", "\n", "ends with a break\n", "日本語 mixed 👍 text and more of it"] {
+            let i = k.lines(text, 10.0, REGULAR, 50.0)
+            let at: u64 = 0
+            loop {
+                let (line, x) = k.caret(i, text, at)
+                let back = k.letter_at(i, text, x + 0.1, line.to_f32() * k.paras[i].line_h + 1.0)
+                let (line2, x2) = k.caret(i, text, back)
+                // The end of a line and the start of the next one are two places for one letter.
+                assert back == at || (line2 == line && x2 == x)
+                if at >= text.len() { break }
+                at += text.decode_char(at).len
+            }
+        }
+    }
+}

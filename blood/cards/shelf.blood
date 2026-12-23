@@ -1,0 +1,71 @@
+namespace cards
+
+@derive(Eq, Hash)
+enum Mark<V> {
+    /// The address waits for a fetch, or its fetch runs.
+    Waiting
+    Ready(V)
+    /// No card. It is not asked again.
+    Failed
+}
+
+@derive(Eq, Hash)
+struct Slot<V> {
+    url: str
+    mark: Mark<V>
+}
+
+/// The answers by address, and the queue of the fetches.
+@derive(Eq, Hash)
+struct Shelf<V> {
+    /// The most answers. The oldest goes first.
+    keep: u64
+    /// The most addresses that wait.
+    line: u64
+    /// The most fetches at the same time.
+    workers: u64
+    /// The oldest first.
+    slots: Vec<Slot<V>> = []
+    waiting: Vec<str> = []
+    running: u64 = 0
+}
+
+fn Shelf.find<V>(s: Shelf<V>, url: str) -> Option<u64> {
+    for i in 0..s.slots.len() {
+        if s.slots[i].url == url { return .Some(i) }
+    }
+    .None
+}
+
+/// Asks for an address. True means: start its fetch now.
+fn Shelf.ask<V>(mut s: Shelf<V>, url: str) -> bool {
+    if s.find(url) is .Some(_) { return false }
+    let now = s.running < s.workers
+    // A full queue asks again in a later frame.
+    if !now && s.waiting.len() >= s.line { return false }
+    s.put(url, .Waiting)
+    if now { s.running += 1 } else { s.waiting.push(url.clone()) }
+    now
+}
+
+/// Keeps the answer of a fetch. Gives the address to fetch next.
+fn Shelf.finish<V>(mut s: Shelf<V>, url: str, move mark: Mark<V>) -> Option<str> {
+    s.put(url, move mark)
+    if s.waiting.is_empty() {
+        s.running -= 1
+        return .None
+    }
+    .Some(s.waiting.remove(0) ?? return .None)
+}
+
+fn Shelf.put<V>(mut s: Shelf<V>, url: str, move mark: Mark<V>) {
+    if s.find(url) is .Some(i) {
+        s.slots[i].mark = move mark
+        return
+    }
+    s.slots.push(Slot { url: url.clone(), mark: move mark })
+    if s.slots.len() <= s.keep { return }
+    // An address with a fetch stays, so no address has two fetches.
+    let oldest = s.slots.find_index({ slot => !(slot.mark is .Waiting) }) ?? return
+    let _ = try s.slots.remove(oldest)
+}

@@ -1,0 +1,179 @@
+/// Sends of the user: text, photos and videos, and a failed message again. Each request of the
+/// core gets one answer: `SendAccepted` or `SendRejected`.
+namespace telegram
+
+/// The most files of one album.
+const ALBUM: u64 = 10
+/// The longest TDLib error text that the window shows, in characters.
+const SHOWN_ERROR: u64 = 120
+
+/// A text with a text mention on each "@" and name of a person who has no public name.
+priv fn put_text(a: Adapter, mut w: std.json.Writer, key: str, chat: i64, text: str) {
+    begin(mut w, key, "formattedText")
+    w.field_str("text", text)
+    w.key("entities")
+    w.begin_array()
+    for (start, end, user) in mentions_in(text, a.nameless.lookup(chat) ?? []) {
+        w.begin_object()
+        w.field_str("@type", "textEntity")
+        w.field_u64("offset", utf16_len(text[0..start]))
+        w.field_u64("length", utf16_len(text[start..end]))
+        begin(mut w, "type", "textEntityTypeMentionName")
+        w.field_i64("user_id", user)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn rejected(mut out: tw.Out, conversation: str, request: u64) {
+    out.tell(.SendRejected { conversation: conversation.clone(), request })
+}
+
+priv fn accepted(mut out: tw.Out, chat: i64, request: u64) {
+    out.tell(.SendAccepted { conversation: conversation_id(chat), request })
+}
+
+priv fn send_text(mut a: Adapter, conversation: str, topic: Option<tw.Topic>, body: str, number: u64, reply_to: Option<str>, mut out: tw.Out) {
+    let .Some(chat) = chat_or_error(a, conversation, "Send", mut out) else { return rejected(mut out, conversation, number) }
+    let text = body.trim()
+    if text.is_empty() || !good_topic(topic) { return rejected(mut out, conversation, number) }
+    let w = request("sendMessage")
+    w.field_i64("chat_id", chat)
+    put_topic(mut w, topic)
+    let reply: i64 = 0
+    if reply_to is .Some(id) {
+        // A reply to a message of another chat goes out with no reply.
+        if parse_message(id) is .Some(place) { if place.0 == chat { reply = place.1 } }
+    }
+    if reply != 0 {
+        begin(mut w, "reply_to", "inputMessageReplyToMessage")
+        w.field_i64("message_id", reply)
+        w.field_i64("checklist_task_id", 0)
+        w.end_object()
+    }
+    begin(mut w, "input_message_content", "inputMessageText")
+    put_text(a, mut w, "text", chat, text)
+    w.field_bool("clear_draft", true)
+    w.end_object()
+    send(mut a, w, .SendText { chat, request: number }, mut out)
+}
+
+priv fn text_sent(mut a: Adapter, chat: i64, number: u64, answer: std.json.DocNode, mut out: tw.Out) {
+    tell_message(mut a, answer, .Listed, mut out)
+    accepted(mut out, chat, number)
+}
+
+priv fn text_refused(chat: i64, number: u64, code: i64, mut out: tw.Out) {
+    rejected(mut out, conversation_id(chat), number)
+    status(mut out, .Error, "Telegram did not send the message (TDLib $code).")
+}
+
+priv fn send_media(mut a: Adapter, conversation: str, topic: Option<tw.Topic>, files: Vec<tw.Outgoing>, caption: str, number: u64, mut out: tw.Out) {
+    let chat = parse_chat(conversation) ?? 0
+    if !a.authorized || chat == 0 || files.is_empty() || !good_topic(topic) { return rejected(mut out, conversation, number) }
+    send_album(mut a, Sending { chat, topic, files: files.clone(), caption: caption.trim(), request: number }, mut out)
+}
+
+/// Sends the next files: one message for one file, or an album. The caption goes with the first file.
+priv fn send_album(mut a: Adapter, move job: Sending, mut out: tw.Out) {
+    let job = move job
+    let end = job.asked + ALBUM
+    if end > job.files.len() { end = job.files.len() }
+    let one = end - job.asked == 1
+    let w = request(if one { "sendMessage" } else { "sendMessageAlbum" })
+    w.field_i64("chat_id", job.chat)
+    put_topic(mut w, job.topic)
+    if one {
+        w.key("input_message_content")
+    } else {
+        w.key("input_message_contents")
+        w.begin_array()
+    }
+    for at in job.asked..end { put_media(a, mut w, job, at) }
+    if !one { w.end_array() }
+    job.asked = end
+    send(mut a, w, .SendMedia { job: move job }, mut out)
+}
+
+/// TDLib reads the file and finds its size by itself.
+priv fn put_media(a: Adapter, mut w: std.json.Writer, job: Sending, at: u64) {
+    let .Some(file) = job.files.get_view(at) else { return }
+    let photo = file.kind is .Photo
+    w.begin_object()
+    w.field_str("@type", if photo { "inputMessagePhoto" } else { "inputMessageVideo" })
+    begin(mut w, if photo { "photo" } else { "video" }, "inputFileLocal")
+    w.field_str("path", file.path)
+    w.end_object()
+    w.field_i64("width", 0)
+    w.field_i64("height", 0)
+    if !photo { w.field_bool("supports_streaming", true) }
+    if at == 0 && !job.caption.is_empty() { put_text(a, mut w, "caption", job.chat, job.caption) }
+    w.end_object()
+}
+
+/// `answer` is one message, or the messages of an album.
+priv fn media_sent(mut a: Adapter, move job: Sending, answer: std.json.DocNode, mut out: tw.Out) {
+    let job = move job
+    if kind_of(answer) == "messages" {
+        each(answer, "messages") { message => tell_message(mut a, message, .Listed, mut out) }
+    } else {
+        tell_message(mut a, answer, .Listed, mut out)
+    }
+    if !job.accepted {
+        job.accepted = true
+        accepted(mut out, job.chat, job.request)
+    }
+    if job.asked < job.files.len() { send_album(mut a, move job, mut out) }
+}
+
+/// The files after a refused album do not go out.
+priv fn media_refused(job: Sending, code: i64, text: str, mut out: tw.Out) {
+    if !job.accepted { rejected(mut out, conversation_id(job.chat), job.request) }
+    let detail = media_failure(code, text)
+    status(mut out, .Error, detail)
+    failed(mut out, job.chat, detail)
+}
+
+/// The text of TDLib shows when it is short and has no file path.
+priv fn media_failure(code: i64, text: str) -> str {
+    let line = text.trim()
+    if line.is_empty() || line.char_count() > SHOWN_ERROR || line.contains("/") || line.contains("\\") {
+        "Telegram did not send the photos or videos (TDLib $code)."
+    } else {
+        "Telegram did not send the photos or videos: $line (TDLib $code)."
+    }
+}
+
+priv fn resend(mut a: Adapter, conversation: str, message: str, number: u64, mut out: tw.Out) {
+    let place = parse_message(message)
+    if !a.authorized || place is .None {
+        resend_refused(conversation, message, number, if a.authorized { "" } else { "Telegram is not ready. Retry after authorization." }, mut out)
+        return
+    }
+    let (chat, id) = place ?? (0, 0)
+    let w = request("resendMessages")
+    w.field_i64("chat_id", chat)
+    numbers(mut w, "message_ids", [id])
+    w.field_i64("paid_message_star_count", 0)
+    send(mut a, w, .Resend { chat, message: message.clone(), request: number }, mut out)
+}
+
+priv fn resend_refused(conversation: str, message: str, number: u64, detail: str, mut out: tw.Out) {
+    out.tell(.Delivery { conversation: conversation.clone(), message: message.clone(), delivery: .Failed })
+    rejected(mut out, conversation, number)
+    if !detail.is_empty() { status(mut out, .Error, detail) }
+}
+
+/// TDLib deletes the failed message and gives a new one, or null when it cannot go again.
+priv fn resent(mut a: Adapter, chat: i64, message: str, number: u64, answer: std.json.DocNode, mut out: tw.Out) {
+    let old = if parse_message(message) is .Some(place) { place.1 } else { 0 }
+    let count: u64 = 0
+    each(answer, "messages") { row =>
+        count += 1
+        if count == 1 { put_message(mut a, row, .Listed, .History, old, mut out) }
+    }
+    if count == 0 { return resend_refused(conversation_id(chat), message, number, "Telegram cannot send this message again.", mut out) }
+    accepted(mut out, chat, number)
+}

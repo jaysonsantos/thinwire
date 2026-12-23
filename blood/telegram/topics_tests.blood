@@ -1,0 +1,147 @@
+namespace telegram
+
+/// A forum with the chat id -6 in the chat list. Its topic list is asked.
+fn forum() -> Rig {
+    let r = linked()
+    r.td("{'@type':'updateSupergroup','supergroup':{'id':6,'is_forum':true,'member_count':3,'status':{'@type':'chatMemberStatusMember'}}}")
+    r.td(chat_json(-6, super_chat(6, false), "Club", 7))
+    let _ = r.told()
+    r
+}
+
+fn topic_json(id: i64, name: str, unread: i64, read: i64) -> str {
+    "{'info':{'chat_id':-6,'forum_topic_id':$id,'name':'$name','is_general':${id == 1}},'unread_count':$unread,'last_read_inbox_message_id':$read,'last_message':{'date':1700},'notification_settings':{'use_default_mute_for':true,'mute_for':0}}"
+}
+
+fn topic_page(topics: Vec<str>, total: i64, next: i64) -> str {
+    "{'@type':'forumTopics','total_count':$total,'topics':[${std.text.join(topics, ",")}],'next_offset_date':$next,'next_offset_message_id':$next,'next_offset_forum_topic_id':$next}"
+}
+
+fn row(id: i64, name: str, unread: u32) -> tw.ChatTopic {
+    tw.ChatTopic { conversation: "telegram:-6", topic: .Forum(id), name: name.clone(), unread, last_at: 1700, general: id == 1 }
+}
+
+fn message_json(chat: i64, id: i64, from: i64, text: str, more: str) -> str {
+    "{'@type':'message','id':$id,'chat_id':$chat,'date':1700,'sender_id':{'@type':'messageSenderUser','user_id':$from},'content':{'@type':'messageText','text':{'text':'$text'}}$more}"
+}
+
+fn new_message(message: str) -> str { "{'@type':'updateNewMessage','message':$message}" }
+
+fn in_topic(id: i64) -> str { ",'topic_id':{'@type':'messageTopicForum','forum_topic_id':$id}" }
+
+test "the topic list of a forum loads by itself, page by page" {
+    let r = forum()
+    assert r.waits() == ["getForumTopics"]
+    let first = r.reply("getForumTopics", topic_page([topic_json(1, "General", 0, 0), topic_json(2, "Tea", 3, 10)], 3, 50))
+    assert first.contains(quoted("'offset_date':0,'offset_message_id':0,'offset_forum_topic_id':0,'limit':100"))
+    assert r.told() == [.Topic(row(1, "General", 0)), .Topic(row(2, "Tea", 3))]
+    let second = r.reply("getForumTopics", topic_page([topic_json(3, "Cake", 0, 0)], 3, 60))
+    assert second.contains(quoted("'offset_date':50,'offset_message_id':50,'offset_forum_topic_id':50"))
+    assert r.waits() == [] && r.told().len() == 1
+}
+
+test "a topic list that does not go on ends" {
+    let r = forum()
+    let _ = r.reply("getForumTopics", topic_page([topic_json(1, "General", 0, 0)], 9, 0))
+    assert r.waits() == []
+}
+
+test "a failed topic list waits longer each time" {
+    let r = forum()
+    for wait in [30000u64, 60000, 120000, 240000, 480000, 600000, 600000] {
+        let _ = r.refuse("getForumTopics", 500, "x")
+        assert r.did() == [.Timer { id: TIMER_TOPICS, after_ms: wait }] && r.waits() == []
+        r.now += wait.to_i64()
+        r.wake(.Timer(TIMER_TOPICS))
+        assert r.waits() == ["getForumTopics"]
+    }
+}
+
+test "a topic loads again only when its read mark moved" {
+    let r = forum()
+    let update = "{'@type':'updateForumTopic','chat_id':-6,'forum_topic_id':2,'last_read_inbox_message_id':10,'notification_settings':{'mute_for':0}}"
+    // The list is not here yet: TDLib sends one update for each topic at start.
+    r.td(update)
+    assert r.waits() == ["getForumTopics"]
+    let _ = r.reply("getForumTopics", topic_page([topic_json(2, "Tea", 3, 10)], 1, 0))
+    r.td(update)
+    assert r.waits() == []
+    let _ = r.told()
+    r.td(update.replace(":10", ":11"))
+    let _ = r.reply("getForumTopic", topic_json(2, "Tea", 0, 11))
+    assert r.told() == [.Topic(row(2, "Tea", 0))]
+    r.td("{'@type':'updateForumTopic','chat_id':-6,'forum_topic_id':2,'last_read_inbox_message_id':11,'notification_settings':{'mute_for':5}}")
+    let muted = row(2, "Tea", 0)
+    muted.muted = true
+    assert r.told() == [.Topic(muted)] && r.waits() == []
+}
+
+test "a new name of a topic, and a new topic" {
+    let r = forum()
+    let _ = r.reply("getForumTopics", topic_page([topic_json(2, "Tea", 3, 10)], 1, 0))
+    let _ = r.told()
+    r.td("{'@type':'updateForumTopicInfo','info':{'chat_id':-6,'forum_topic_id':2,'name':'Coffee','is_closed':true}}")
+    let closed = row(2, "Coffee", 3)
+    closed.closed = true
+    assert r.told() == [.Topic(closed)]
+    r.td("{'@type':'updateForumTopicInfo','info':{'chat_id':-6,'forum_topic_id':9,'name':'New'}}")
+    assert r.request("getForumTopic").contains(quoted("'forum_topic_id':9"))
+}
+
+test "a message in an unknown topic waits for its topic, and the order stays" {
+    let r = forum()
+    r.td(new_message(message_json(-6, 100, 5, "one", in_topic(4))))
+    r.td(new_message(message_json(-6, 101, 5, "two", in_topic(4))))
+    r.td("{'@type':'updateDeleteMessages','chat_id':-6,'message_ids':[100]}")
+    assert r.told() == [] && r.waits() == ["getForumTopics", "getForumTopic"]
+    let _ = r.reply("getForumTopic", topic_json(4, "Late", 2, 0))
+    let kinds: Vec<str> = []
+    for event in r.told() {
+        match event {
+            .Topic(_) => kinds.push("topic")
+            .Message(m) => kinds.push("${m.body} ${m.arrival is .Live} ${m.topic == .Some(.Forum(4))}")
+            .Removed { conversation: _, messages: _ } => kinds.push("removed")
+            _ => {}
+        }
+    }
+    assert kinds == ["topic", "one true true", "two true true", "removed"]
+}
+
+test "a topic that TDLib does not give does not hold its message" {
+    let r = forum()
+    r.td(new_message(message_json(-6, 100, 5, "one", in_topic(4))))
+    r.td(new_message(message_json(-6, 101, 5, "two", in_topic(8))))
+    let _ = r.refuse("getForumTopic", 400, "x")
+    let bodies: Vec<str> = []
+    for event in r.told() { if event is .Message(m) { bodies.push(m.body.clone()) } }
+    assert bodies == ["one"]
+    let _ = r.refuse("getForumTopic", 400, "x")
+    for event in r.told() { if event is .Message(m) { bodies.push(m.body.clone()) } }
+    assert bodies == ["one", "two"] && r.a.held.is_empty()
+}
+
+test "a group with no topics drops the reply thread of a message" {
+    let r = linked()
+    r.td(chat_json(-6, super_chat(6, false), "Club", 7))
+    let _ = r.told()
+    r.td(new_message(message_json(-6, 100, 5, "x", ",'topic_id':{'@type':'messageTopicThread','message_thread_id':100}")))
+    let topics = [m.topic for event in r.told() if event is .Message(m)]
+    assert topics.len() == 1 && topics[0] is .None
+}
+
+test "a bot chat with topics" {
+    let r = linked()
+    r.td(chat_json(8, private_chat(8), "Bot", 7))
+    r.td("{'@type':'updateUser','user':{'id':8,'first_name':'Bot','type':{'@type':'userTypeBot','has_topics':true}}}")
+    let events = r.told()
+    assert rows(events)[1].topics && r.waits() == ["getForumTopics"]
+}
+
+test "a chat that leaves the list forgets its topics" {
+    let r = forum()
+    let _ = r.reply("getForumTopics", topic_page([topic_json(2, "Tea", 3, 10)], 1, 0))
+    r.td("{'@type':'updateChatPosition','chat_id':-6,'position':{'list':{'@type':'chatListMain'},'order':'0'}}")
+    assert r.a.topics.is_empty()
+    r.td("{'@type':'updateChatPosition','chat_id':-6,'position':{'list':{'@type':'chatListMain'},'order':'5'}}")
+    assert r.waits() == ["getForumTopics"]
+}

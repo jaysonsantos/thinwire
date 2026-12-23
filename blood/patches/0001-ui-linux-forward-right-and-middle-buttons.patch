@@ -1,0 +1,31 @@
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index e8f192e1..fcc57a10 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -569,6 +569,10 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t,
+     if (button == 0x110u) {
+         s->ptr_down = state == WL_POINTER_BUTTON_STATE_PRESSED;
+         push_point(s, s->ptr_down ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
++    } else if (button == 0x111u || button == 0x112u) {
++        // Bits 16..17 of `mods` carry the button (`ui.engine.BUTTON_SHIFT`): 1 right, 2 middle.
++        push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP,
++                   xkb_mods(s->xkb_st) | ((button == 0x111u ? 1u : 2u) << 16), s->ptr_x, s->ptr_y);
+     }
+ }
+ // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+diff --git a/pkg/ui/linux/x11_linux.c b/pkg/ui/linux/x11_linux.c
+index 3d807a5c..8cd8a38c 100644
+--- a/pkg/ui/linux/x11_linux.c
++++ b/pkg/ui/linux/x11_linux.c
+@@ -1221,6 +1221,11 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
+                 if (bp->detail == 1) {
+                     push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state),
+                                bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
++                } else if (bp->detail == 2 || bp->detail == 3) {
++                    // Bits 16..17 of `mods` carry the button (`ui.engine.BUTTON_SHIFT`): 1 right, 2 middle.
++                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP,
++                               x11_pointer_mods(s, bp->state) | ((bp->detail == 3 ? 1u : 2u) << 16),
++                               bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+                 } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
+                     ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = x11_pointer_mods(s, bp->state),
+                                                  .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });

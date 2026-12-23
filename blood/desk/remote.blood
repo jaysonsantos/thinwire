@@ -1,0 +1,316 @@
+/// The requests of the command line and of the MCP server, inside the running app. A read opens no
+/// chat and marks nothing as read. A window request acts on the parts of the last layout, as a click
+/// or a key of the user does.
+namespace desk
+
+/// A request with no answer yet.
+enum Waits {
+    /// The number of the send in the core.
+    Send { number: u64, kind: tw.Kind }
+    /// The file that the next frame fills.
+    Picture(str)
+}
+
+struct Waiting { id: u64, what: Waits, since: i64 }
+
+fn App.request(mut a: App, mut w: Wires, id: u64, line: str) needs { host.Native, std.sys.Host, ui.WindowHost } {
+    let command = match control.parse_request(line) {
+        .Ok(c) => c.clone()
+        .Err(why) => {
+            w.answer(id, why.reply())
+            return
+        }
+    }
+    if a.core.closing {
+        w.answer(id, control.Refusal.Closing.reply())
+        return
+    }
+    let on = control.Switches { on: a.core.prefs.local_control, window: a.core.prefs.local_control_ui, send: a.core.prefs.local_control_send }
+    if on.refuse(command) is .Some(why) {
+        w.answer(id, why.reply())
+        return
+    }
+    match command {
+        .Status => w.answer(id, status_reply(a.core))
+        .Chats { account, limit } => w.answer(id, chats_reply(a.core, account, limit))
+        .Messages { account, chat, limit } => w.answer(id, messages_reply(a.core, account, chat, limit))
+        .Screenshot => {
+            let path = std.path.join(w.h.folders().cache, "window-$id.png")
+            w.waiting.push(Waiting { id, what: .Picture(path.clone()), since: a.ui.ms })
+            w.shot = path.clone()
+        }
+        .Send { account, chat, text } => match a.core.control_send(tw.Account.parse(account), chat, text, a.now_ms) {
+            .Ok(number) => {
+                let kind = if tw.Account.parse(account) is .Some(who) { who.kind } else { tw.Kind.Telegram }
+                w.waiting.push(Waiting { id, what: .Send { number, kind }, since: a.ui.ms })
+            }
+            .Err(why) => w.answer(id, send_refusal(why).reply())
+        }
+        _ => {
+            // The parts must show the state of now.
+            a.serve(mut w)
+            a.after_core()
+            a.lay_out()
+            w.answer(id, match a.window_request(command) { .Ok(reply) => reply.clone(), .Err(why) => why.reply() })
+        }
+    }
+}
+
+fn Wires.answer(w: Wires, id: u64, reply: control.Reply) needs { host.Native } { w.h.reply(id, control.reply_line(reply)) }
+
+fn send_refusal(why: core.Refusal) -> control.Refusal {
+    match why {
+        .NoText => .NoText
+        .NoAccount => .NoAccount
+        .NoChat => .NoChat
+        .HasTopics => .SendTopics
+        .ReadOnly => .ReadOnly
+        .NotLinked => .CannotSend
+        .Busy => .SendWaits
+    }
+}
+
+/// Answers the sends that ended, and the pictures that are ready.
+fn App.finish_requests(mut a: App, mut w: Wires) needs { host.Native, std.sys.Fs } {
+    for done in a.core.take_answers() {
+        let .Some(i) = w.waiting.find_index({ r => if r.what is .Send { number, .. } { number == done.0 } else { false } }) else { continue }
+        let id = w.waiting[i].id
+        let kind = if w.waiting[i].what is .Send { kind, .. } { kind } else { tw.Kind.Telegram }
+        w.answer(id, match done.1 {
+            .Done => control.Reply.Done
+            .NotSent => control.not_accepted(kind)
+            .Unknown => control.Refusal.SendUnknown.reply()
+        })
+        let _ = w.waiting.try_remove(i)
+    }
+    let i: u64 = 0
+    while i < w.waiting.len() {
+        let .Picture(path) = w.waiting[i].what else {
+            i += 1
+            continue
+        }
+        let (id, since) = (w.waiting[i].id, w.waiting[i].since)
+        let bytes = read_file(path)
+        let late = a.ui.ms - since > control.FRAME_MS.to_i64()
+        if bytes.is_empty() && !late {
+            i += 1
+            continue
+        }
+        if bytes.is_empty() { w.answer(id, control.Refusal.NoFrame.reply()) }
+        else if image.probe(bytes, image.Caps { max_pixels: MOST_PIXELS }) is .Some(head) {
+            w.answer(id, .Screenshot { width: head.w, height: head.h, pixels_per_point: a.p.scale, png_base64: std.enc.base64_str(bytes, .Standard) })
+        } else { w.answer(id, control.Refusal.NoPicture.reply()) }
+        if !bytes.is_empty() { let _ = try std.sys.Fs.remove(path) }
+        if w.shot == path { w.shot = "" }
+        let _ = w.waiting.try_remove(i)
+    }
+}
+
+// region: reads
+
+fn status_reply(c: core.Core) -> control.Reply {
+    let accounts: Vec<control.AccountInfo> = []
+    for b in c.inboxes {
+        accounts.push(control.AccountInfo {
+            account: b.account.key(), name: b.account.label(),
+            state: match b.link { .Linked => "linked", .Linking => "linking", .Unlinked => "unlinked" },
+            unread: small(c.account_unread(b.account, .None)),
+        })
+    }
+    .Status { version: control.VERSION, accounts, unread: small(c.unread_total()) }
+}
+
+fn small(n: u64) -> u32 { std.num.min(n, 4_000_000_000).to_u32() }
+
+fn chats_reply(c: core.Core, account: Option<str>, limit: Option<u32>) -> control.Reply {
+    let only: Option<tw.Account> = .None
+    if account is .Some(key) {
+        only = tw.Account.parse(key)
+        if only is .None { return control.Refusal.NoAccount.reply() }
+    }
+    let chats: Vec<control.ChatInfo> = []
+    for r in c.all_chats() {
+        if chats.len() >= control.row_count(limit) { break }
+        let who = c.inboxes[r.inbox].account
+        if only is .Some(one) && one != who { continue }
+        let chat = c.chat(r)
+        chats.push(control.ChatInfo {
+            account: who.key(), id: chat.id.clone(), title: chat.title.clone(), preview: chat.preview.clone(),
+            unread: chat.unread, muted: c.mute(r).is_muted(), group: chat.group, last_at: chat.last_at,
+        })
+    }
+    .Chats { chats }
+}
+
+fn messages_reply(c: core.Core, account: str, chat: str, limit: Option<u32>) -> control.Reply {
+    let .Some(who) = tw.Account.parse(account) else { return control.Refusal.NoAccount.reply() }
+    let here = false
+    let topics = false
+    for r in c.all_chats() {
+        if c.inboxes[r.inbox].account == who && c.chat(r).id == chat {
+            here = true
+            topics = c.chat(r).topics
+        }
+    }
+    if !here { return control.Refusal.NoChat.reply() }
+    if topics { return control.Refusal.ReadTopics.reply() }
+    let .Some(i) = c.at(who) else { return control.Refusal.NoAccount.reply() }
+    let .Some(t) = c.inboxes[i].thread_at(chat, .None) else { return .Messages { loaded: false, messages: [] } }
+    let rows = c.inboxes[i].threads[t].rows.len()
+    let most = control.row_count(limit)
+    let from = if rows > most { rows - most } else { 0 }
+    .Messages { loaded: true, messages: [message_info(c.inboxes[i].threads[t].rows[k]) for k in from..rows] }
+}
+
+fn message_info(m: tw.Message) -> control.MessageInfo {
+    let media: Option<str> = if m.video is .Some(_) { .Some("video") } else if m.photo is .Some(_) { .Some("photo") }
+        else if m.audio is .Some(_) { .Some("audio") } else if m.file is .Some(_) { .Some("file") } else { .None }
+    let word = match m.delivery { .Pending => "sending", .Sent => "sent", .Read => "read", .Failed => "not sent" }
+    control.MessageInfo {
+        id: m.id.clone(), sender: m.sender.clone(), text: m.body.clone(), outbound: m.outbound, sent_at: m.sent_at,
+        edited: m.edited, delivery: if m.outbound { .Some(word) } else { .None }, reply_to: m.reply_to.clone(), media,
+    }
+}
+
+// endregion
+
+// region: the window
+
+/// The number of a part. It stays while the part shows, and it fits into a JSON number.
+fn zone_id(z: Zone, seen: u64) -> u64 { hash_n(hash_of(z.pane.to_u64() + 11, z.name), seen) >> 12 }
+
+/// The named parts of the last layout, and their places in the scene.
+fn App.widgets(mut a: App) -> (Vec<control.WidgetInfo>, Vec<u64>) {
+    let list: Vec<control.WidgetInfo> = []
+    let places: Vec<u64> = []
+    let known: Vec<u64> = []
+    for i in 0..a.p.scene.zones.len() {
+        if a.p.scene.zones[i].name.is_empty() { continue }
+        let act = a.p.scene.zones[i].act.clone()
+        let seen: u64 = 0
+        let id = zone_id(a.p.scene.zones[i], seen)
+        while known.contains(id) {
+            seen += 1
+            id = zone_id(a.p.scene.zones[i], seen)
+        }
+        known.push(id)
+        let field: Option<Field> = if act is .Focus(f) { .Some(f) } else { .None }
+        let value: Option<str> = .None
+        let focused = a.p.focused(act)
+        if field is .Some(f) {
+            let k = a.ui.typed(f)
+            if !a.ui.fields[k].secret { value = .Some(a.ui.fields[k].e.text.clone()) }
+            focused = a.ui.field == .Some(f)
+        }
+        let at = a.p.scene.zones[i].at
+        let role = a.p.scene.zones[i].role
+        if role is .Toggle(on) { value = .Some(if on { "on" } else { "off" }) }
+        let actions: Vec<str> = match role {
+            .Button | .Toggle(_) => ["click", "focus"]
+            .Field => ["click", "focus", "set_value"]
+            .Label | .Back => ["click"]
+        }
+        list.push(control.WidgetInfo {
+            id
+            role: match role { .Button => "Button", .Toggle(_) => "CheckBox", .Field => "TextInput", .Label => "Label", .Back => "GenericContainer" }
+            name: a.p.scene.zones[i].name.clone(), value, x: at.x, y: at.y, width: at.w, height: at.h
+            focused, disabled: !a.p.scene.zones[i].enabled, actions
+        })
+        places.push(i)
+    }
+    (list, places)
+}
+
+fn App.window_request(mut a: App, command: control.Command) -> Result<control.Reply, control.Refusal> needs { ui.WindowHost, std.sys.Clock } {
+    let (list, places) = a.widgets()
+    match command {
+        .UiTree => return .Ok(.UiTree { widgets: list })
+        .UiClick { target, button } => {
+            let how = match control.parse_button(button) { .Ok(b) => b, .Err(why) => return .Err(why) }
+            let found = match control.find(list, target) { .Ok(at) => at, .Err(why) => return .Err(why) }
+            let .Some(k) = found else { return .Err(.ClickNeedsWidget) }
+            a.click_zone(places[k], how)
+        }
+        .UiType { text, target } => {
+            let found = match control.find(list, target) { .Ok(at) => at, .Err(why) => return .Err(why) }
+            if found is .Some(k) {
+                a.to_pane(a.p.scene.zones[places[k]].pane)
+                if a.p.scene.zones[places[k]].act.clone() is .Focus(f) { a.focus_on(.Some(f)) } else { a.p.focus = .Some(a.p.scene.zones[places[k]].act.clone()) }
+            }
+            a.type_text(text)
+        }
+        .UiKey { key, modifiers } => {
+            let held = match control.parse_modifiers(modifiers) { .Ok(h) => h, .Err(why) => return .Err(why) }
+            let .Some(own) = key_of(key) else { return .Err(.BadKey) }
+            a.key(own, ui.Mods { cmd: held.ctrl || held.command, shift: held.shift, opt: held.alt })
+        }
+        .UiScroll { target, dy, .. } => {
+            let found = match control.find(list, target) { .Ok(at) => at, .Err(why) => return .Err(why) }
+            let (x, y) = if found is .Some(k) { middle(a.p.scene.zones[places[k]].at) } else { (a.ui.w / 2.0, a.ui.h / 2.0) }
+            a.wheel(x, y, -dy.to_f32())
+        }
+        _ => return .Err(.BadLine)
+    }
+    a.stale = true
+    .Ok(.Done)
+}
+
+fn middle(at: ui.Rect) -> (f32, f32) { (at.x + at.w / 2.0, at.y + at.h / 2.0) }
+
+/// A click on a part, also when another part is over its middle.
+fn App.click_zone(mut a: App, i: u64, how: control.Click) needs { ui.WindowHost, std.sys.Clock } {
+    if !a.p.scene.zones[i].enabled { return }
+    let (x, y) = middle(a.p.scene.zones[i].at)
+    let act = a.p.scene.zones[i].act.clone()
+    let menu = a.p.scene.zones[i].menu.clone()
+    a.to_pane(a.p.scene.zones[i].pane)
+    match how {
+        .Secondary => a.run(menu, x, y)
+        .Primary => a.press_act(act, a.p.scene.zones[i].at)
+        .Double => {
+            a.left_down(x, y, 1, ui.Mods {})
+            a.left_up(x, y)
+            a.left_down(x, y, 2, ui.Mods {})
+            a.left_up(x, y)
+        }
+    }
+}
+
+/// A key by its name: Enter, Escape, ArrowUp, F10, A, 7.
+fn key_of(name: str) -> Option<ui.KeyIn> {
+    let key: ui.KeyIn = match name {
+        "Tab" => .Tab
+        "Enter" => .Enter
+        "Escape" | "Esc" => .Escape
+        "Backspace" => .Backspace
+        "Space" => .Space
+        "Delete" => .Delete
+        "Home" => .Home
+        "End" => .End
+        "PageUp" => .PageUp
+        "PageDown" => .PageDown
+        "Left" | "ArrowLeft" => .Left
+        "Right" | "ArrowRight" => .Right
+        "Up" | "ArrowUp" => .Up
+        "Down" | "ArrowDown" => .Down
+        _ => {
+            if name.len() == 1 && std.text.is_ascii_alnum(name.byte(0)) { return .Some(.Char { ch: name.clone().ascii_lower_str().byte(0).to_u32() }) }
+            if name.len() < 2 || name.byte(0) != 'F' { return .None }
+            let n = std.text.parse_u64(name[1..]) ?? return .None
+            if n < 1 || n > 35 { return .None }
+            return .Some(.F { n: n.to_u8() })
+        }
+    }
+    .Some(key)
+}
+
+test "a key of the command line has the name of egui" {
+    assert key_of("Enter") == .Some(ui.KeyIn.Enter)
+    assert key_of("ArrowUp") == .Some(ui.KeyIn.Up)
+    assert key_of("A") == .Some(ui.KeyIn.Char { ch: 97 })
+    assert key_of("F10") == .Some(ui.KeyIn.F { n: 10 })
+    assert key_of("Nope") is .None
+    assert key_of("F0") is .None
+}
+
+// endregion

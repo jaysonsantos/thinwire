@@ -1,0 +1,10 @@
+/// The Blood build of thinwire (Linux). `pkg/` comes from `scripts/setup.sh` and is not in git.
+Workspace {
+    toolchain: "0.0.19"
+    members: [
+        "model", "core", "telegram", "discord", "slack", "helper", "host", "host/demo",
+        "prefs", "qr", "cards", "update", "control", "emoji", "desk",
+        "pkg/abi", "pkg/ui", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan",
+        "pkg/ui/tokens", "pkg/ui/app", "pkg/verify", "pkg/toml", "pkg/image",
+    ]
+}

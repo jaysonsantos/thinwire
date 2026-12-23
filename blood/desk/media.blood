@@ -1,0 +1,273 @@
+/// The players of the window: one voice note, one video, and the GIFs in view. The window asks the
+/// host with `Errand`s, and the host tells what a player does.
+namespace desk
+
+/// A message of an account.
+@derive(Eq)
+pub struct MsgKey { account: tw.Account, message: str }
+
+/// What the one player of a kind does.
+@derive(Eq)
+pub enum Slot {
+    Idle
+    /// The file is on its way.
+    Waiting(MsgKey)
+    Playing(MsgKey)
+    Failed(MsgKey)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Face { Idle, Waiting, Playing, Failed }
+
+fn Slot.key(s: Slot) -> Option<MsgKey> {
+    match s {
+        .Idle => .None
+        .Waiting(k) | .Playing(k) | .Failed(k) => .Some(k.clone())
+    }
+}
+
+/// How the row of a message shows this player.
+fn Slot.face(s: Slot, account: tw.Account, message: view str) -> Face {
+    let same = if s.key() is .Some(k) { k.account == account && k.message == message } else { false }
+    if !same { return .Idle }
+    match s { .Idle => .Idle, .Waiting(_) => .Waiting, .Playing(_) => .Playing, .Failed(_) => .Failed }
+}
+
+/// A GIF in the open threads.
+pub struct Gif {
+    key: MsgKey
+    player: u64
+    path: str = ""
+    /// What the user chose with a click. With no click, it plays by itself.
+    choice: Option<bool> = .None
+    failed: bool = false
+    /// The player runs, and whether it plays now.
+    open: bool = false
+    playing: bool = false
+    /// The last layout wants it to play.
+    wants: bool = false
+    image: ui.ImageId = ui.ImageId.none()
+    w: u32 = 0
+    h: u32 = 0
+    /// The last frame that had it in view.
+    drawn: u64 = 0
+}
+
+/// Something that the window asks of the outside.
+@derive(Eq)
+pub enum Errand {
+    OpenUrl(str)
+    OpenFile { path: str, message: str }
+    Copy(str)
+    Paste
+    PickMedia
+    PickSave { name: str, from: str }
+    Play { player: u64, path: str, video: bool, gif: bool, side: u32 }
+    Pause(u64)
+    Resume(u64)
+    Stop(u64)
+    Update(update.Action)
+    Quit
+}
+
+const VOICE: u64 = 1
+const CLIP: u64 = 2
+const FIRST_GIF: u64 = 10
+/// GIFs that play at one time.
+const MOST_GIFS: u64 = 8
+
+/// The place of the GIF of a message. A new one starts here.
+fn Ui.gif_at(mut u: Ui, account: tw.Account, message: str) -> u64 {
+    for i in 0..u.gifs.len() { if u.gifs[i].key.message == message && u.gifs[i].key.account == account { return i } }
+    u.gif_count += 1
+    u.gifs.push(Gif { key: MsgKey { account, message: message.clone() }, player: FIRST_GIF + u.gif_count })
+    u.gifs.len() - 1
+}
+
+/// The row of a message in the open threads.
+fn App.find_message(a: App, key: MsgKey) -> Option<(bool, u64)> {
+    if a.core.pane.account == key.account { if a.core.row_at(a.core.pane, key.message) is .Some(i) { return .Some((false, i)) } }
+    if a.core.other is .Some(p) && p.account == key.account { if a.core.row_at(p, key.message) is .Some(i) { return .Some((true, i)) } }
+    .None
+}
+
+fn App.audio_of(a: App, key: MsgKey) -> Option<tw.Audio> {
+    let (other, i) = a.find_message(key)?
+    if !other { return a.core.rows(a.core.pane)[i].audio.clone() }
+    let .Some(p) = a.core.other else { return .None }
+    a.core.rows(p)[i].audio.clone()
+}
+
+fn App.video_of(a: App, key: MsgKey) -> Option<tw.Video> {
+    let (other, i) = a.find_message(key)?
+    if !other { return a.core.rows(a.core.pane)[i].video.clone() }
+    let .Some(p) = a.core.other else { return .None }
+    a.core.rows(p)[i].video.clone()
+}
+
+/// A click on the button of a voice note.
+fn App.press_voice(mut a: App, message: str) {
+    let key = MsgKey { account: a.core.pane.account, message: message.clone() }
+    let same = a.ui.voice.key() == .Some(key.clone())
+    if same && a.ui.voice is .Waiting(_) { return }
+    if a.ui.voice is .Playing(_) {
+        a.ui.errands.push(.Stop(VOICE))
+        a.ui.voice = .Idle
+        if same { return }
+    }
+    let .Some(audio) = a.audio_of(key) else { return }
+    if audio.path.is_empty() {
+        a.act(.PlayAudio { account: key.account, message: message.clone() })
+        a.ui.voice = .Waiting(key)
+    } else { a.start_voice(key, audio.path) }
+}
+
+fn App.start_voice(mut a: App, move key: MsgKey, path: str) {
+    a.ui.errands.push(.Play { player: VOICE, path: path.clone(), video: false, gif: false, side: 0 })
+    a.ui.voice = .Playing(move key)
+}
+
+/// A click on Play of a video, or on its thumbnail.
+fn App.press_clip(mut a: App, message: str) {
+    let key = MsgKey { account: a.core.pane.account, message: message.clone() }
+    let same = a.ui.clip.key() == .Some(key.clone())
+    if same && a.ui.clip is .Waiting(_) | .Playing(_) { return }
+    a.stop_clip()
+    let .Some(video) = a.video_of(key) else { return }
+    if video.path.is_empty() {
+        a.act(.PlayVideo { account: key.account, message: message.clone() })
+        a.ui.clip = .Waiting(key)
+    } else { a.start_clip(key, video) }
+}
+
+fn App.start_clip(mut a: App, move key: MsgKey, video: tw.Video) {
+    a.ui.errands.push(.Play { player: CLIP, path: video.path.clone(), video: true, gif: false, side: 1920 })
+    a.ui.clip = .Playing(move key)
+    a.ui.clip_inline = !(video.clip is .File)
+    a.ui.clip_paused = false
+    a.ui.clip_ended = false
+}
+
+fn App.stop_clip(mut a: App) {
+    if a.ui.clip is .Playing(_) { a.ui.errands.push(.Stop(CLIP)) }
+    a.ui.clip = .Idle
+    a.ui.clip_w = 0
+    a.ui.clip_h = 0
+    a.ui.clip_shown = false
+}
+
+/// Pause, play on, or play again.
+fn App.toggle_clip(mut a: App) {
+    if !(a.ui.clip is .Playing(_)) { return }
+    let stopped = a.ui.clip_paused || a.ui.clip_ended
+    a.ui.errands.push(if stopped { .Resume(CLIP) } else { .Pause(CLIP) })
+    a.ui.clip_paused = !stopped
+    a.ui.clip_ended = false
+}
+
+fn App.press_gif(mut a: App, message: str) {
+    let account = a.core.pane.account
+    let i = a.ui.gif_at(account, message)
+    let here = if a.video_of(a.ui.gifs[i].key) is .Some(v) { !v.path.is_empty() } else { return }
+    let plays = here && !a.ui.gifs[i].failed && (a.ui.gifs[i].choice ?? !a.ui.still)
+    a.ui.gifs[i].choice = .Some(!plays)
+    a.ui.gifs[i].failed = false
+    if !plays && !here { a.act(.PlayVideo { account, message: message.clone() }) }
+}
+
+/// Follows the core: a file that came starts to play, and a message that left stops.
+fn App.sync_media(mut a: App) {
+    if a.ui.voice.key() is .Some(key) {
+        match a.audio_of(key) {
+            .None => {
+                if a.ui.voice is .Playing(_) { a.ui.errands.push(.Stop(VOICE)) }
+                a.ui.voice = .Idle
+            }
+            .Some(audio) => if a.ui.voice is .Waiting(_) {
+                if !audio.path.is_empty() { a.start_voice(key.clone(), audio.path) }
+                else if audio.stop is .Some(_) { a.ui.voice = .Failed(key.clone()) }
+            }
+        }
+    }
+    if a.ui.clip.key() is .Some(key) {
+        match a.video_of(key) {
+            .None => a.stop_clip()
+            .Some(video) => if a.ui.clip is .Waiting(_) {
+                if !video.path.is_empty() { a.start_clip(key.clone(), video) }
+                else if video.failed { a.ui.clip = .Failed(key.clone()) }
+            }
+        }
+    }
+    let waiting = std.mem.replace(mut a.ui.fetching, [])
+    for id in move waiting {
+        let done = false
+        for m in a.core.rows(a.core.pane) { if m.id == id && m.file is .Some(f) { done = f.failed || !f.path.is_empty() } }
+        if !done { a.ui.fetching.push(move id) }
+    }
+}
+
+/// Starts, pauses, and stops the GIFs after a layout.
+fn App.sync_gifs(mut a: App) {
+    let room: u64 = 0
+    for g in a.ui.gifs { if g.open { room += 1 } }
+    let focused = a.core.window_focused
+    for i in 0..a.ui.gifs.len() {
+        let seen = a.ui.gifs[i].drawn == a.ui.frame
+        if !seen {
+            if a.ui.gifs[i].open {
+                a.ui.errands.push(.Stop(a.ui.gifs[i].player))
+                a.ui.gifs[i].open = false
+                a.ui.gifs[i].playing = false
+                room -= 1
+            }
+            continue
+        }
+        let wants = a.ui.gifs[i].wants && focused && !a.ui.gifs[i].failed
+        if wants && !a.ui.gifs[i].open {
+            if room >= MOST_GIFS { continue }
+            a.ui.errands.push(.Play { player: a.ui.gifs[i].player, path: a.ui.gifs[i].path.clone(), video: true, gif: true, side: 720 })
+            a.ui.gifs[i].open = true
+            a.ui.gifs[i].playing = true
+            room += 1
+        } else if a.ui.gifs[i].open && wants != a.ui.gifs[i].playing {
+            a.ui.errands.push(if wants { .Resume(a.ui.gifs[i].player) } else { .Pause(a.ui.gifs[i].player) })
+            a.ui.gifs[i].playing = wants
+        }
+    }
+}
+
+/// How a player stands now.
+@derive(Copy, Eq, Show)
+pub enum Played { Going, Paused, Ended, Failed }
+
+/// The host tells what a player does.
+fn App.player_event(mut a: App, player: u64, state: Played) {
+    a.stale = true
+    if player == VOICE {
+        let .Playing(key) = a.ui.voice.clone() else { return }
+        if state is .Ended || state is .Failed { a.ui.errands.push(.Stop(VOICE)) }
+        if state is .Ended { a.ui.voice = .Idle }
+        if state is .Failed { a.ui.voice = .Failed(key) }
+        return
+    }
+    if player == CLIP {
+        let .Playing(key) = a.ui.clip.clone() else { return }
+        match state {
+            .Going => a.ui.clip_ended = false
+            .Paused => ()
+            .Ended => a.ui.clip_ended = true
+            .Failed => {
+                a.stop_clip()
+                a.ui.clip = .Failed(key)
+            }
+        }
+        return
+    }
+    for i in 0..a.ui.gifs.len() {
+        if a.ui.gifs[i].player != player || !(state is .Failed) { continue }
+        a.ui.errands.push(.Stop(player))
+        a.ui.gifs[i].open = false
+        a.ui.gifs[i].playing = false
+        a.ui.gifs[i].failed = true
+    }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "cards"
+    deps: [
+        Dep { name: "tw" }
+        Dep { name: "image" }
+    ]
+    test_deps: [Dep { name: "verify" }]
+}

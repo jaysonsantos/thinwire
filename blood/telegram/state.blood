@@ -1,0 +1,339 @@
+/// The state of the adapter: the TDLib client, the requests on their way, and the books of chats,
+/// people, and topics. Each update of TDLib changes a book, and the chat list comes from the books.
+namespace telegram
+
+/// The TDLib client of this account.
+@derive(Copy, Eq, Show, Hash)
+priv enum Stage {
+    /// No client.
+    Off
+    /// The keychain reads the secrets.
+    Secrets
+    /// A folder with a lost key moves aside.
+    Moving
+    /// The keychain makes a new database key.
+    Making
+    /// TDLib runs.
+    Open
+    /// The client closes. A new client waits for it: two clients cannot open one database.
+    Closing
+}
+
+/// Why the client closes.
+@derive(Copy, Eq, Show, Hash)
+priv enum Closing {
+    /// The user cancels a login or disconnects.
+    Cancel
+    /// The user unlinks the account.
+    Unlink
+    /// The app closes.
+    Quit
+}
+
+/// The keychain answers. The outer none waits for the answer.
+priv struct Secrets {
+    api_id: Option<Option<str>> = .None
+    api_hash: Option<Option<str>> = .None
+    db_key: Option<Option<str>> = .None
+    denied: bool = false
+}
+
+/// What a chat is.
+@derive(Copy, Eq, Show)
+priv enum Peer {
+    Unknown
+    User(i64)
+    Secret(i64)
+    Basic(i64)
+    Super { id: i64, channel: bool }
+}
+
+/// The notification setting that a chat follows.
+@derive(Copy, Eq, Show)
+priv enum Scope {
+    Private
+    Group
+    Channel
+}
+
+/// A chat that TDLib named. It is in the chat list when `order` is above 0.
+priv struct Chat {
+    title: str = "Chat"
+    peer: Peer = .Unknown
+    order: i64 = 0
+    unread: u32 = 0
+    preview: str = ""
+    last_at: i64 = 0
+    /// None follows the setting of the scope.
+    muted: Option<bool> = .None
+    photo: Option<i64> = .None
+    mini: Vec<u8> = []
+    accent: u8 = 0
+    /// The other side read up to this message.
+    outbox: i64 = 0
+    /// The message with the reply keyboard, or 0.
+    markup: i64 = 0
+    can_send: bool = true
+    /// The status line that the core has.
+    status: Option<tw.ChatStatus> = .None
+}
+
+/// A person or a bot.
+priv struct User {
+    name: str = ""
+    handle: Option<str> = .None
+    photo: Option<i64> = .None
+    mini: Vec<u8> = []
+    accent: u8 = 0
+    status: Option<tw.ChatStatus> = .None
+    /// A bot whose chat has topics.
+    topics: bool = false
+    /// A deleted account.
+    gone: bool = false
+}
+
+/// Who can write in a group.
+@derive(Copy, Eq, Show)
+priv enum Writes {
+    Always
+    Never
+    /// The permissions of the chat say it.
+    AsChat
+}
+
+/// A basic group, a supergroup, or a channel.
+@derive(Copy)
+priv struct Group {
+    members: u32 = 0
+    forum: bool = false
+    writes: Writes = .AsChat
+}
+
+/// The state of the topic list of a chat.
+priv struct TopicList {
+    chat: i64
+    loading: bool = false
+    loaded: bool = false
+    /// A failed list loads again at this time.
+    retry_at: i64 = 0
+    wait_ms: i64 = 0
+    rows: Vec<tw.ChatTopic> = []
+    /// The read mark that the last fetch gave for each topic.
+    reads: Vec<(i64, i64)> = []
+}
+
+/// The older pages of a chat.
+@derive(Copy)
+priv struct Older {
+    at_start: bool = false
+    /// The last message that a page went before, or 0.
+    anchor: i64 = 0
+}
+
+/// Which file a download is.
+@derive(Copy, Eq, Show)
+priv enum Media {
+    Photo
+    /// A photo that must not stay on the disk.
+    SecretPhoto
+    Voice
+    Video
+    Document
+}
+
+@derive(Copy)
+priv struct Download {
+    media: Media
+    /// TDLib said that the download runs. When it then stops, it failed.
+    active: bool = false
+}
+
+/// An update that waits until TDLib gives the row of its topic.
+priv struct Held {
+    chat: i64
+    topic: i64
+    line: str
+}
+
+/// The newest message that came while nobody looked at its thread.
+@derive(Copy)
+priv struct Unseen {
+    chat: i64
+    topic: Option<tw.Topic>
+    message: i64
+}
+
+/// A forward on its way.
+priv struct Forwarding {
+    from: i64
+    to: i64
+    topic: Option<tw.Topic> = .None
+    ids: Vec<i64>
+    /// The messages of `ids` that were already asked for.
+    asked: u64 = 0
+    done: u64 = 0
+}
+
+/// Files that still wait for their album.
+priv struct Sending {
+    chat: i64
+    topic: Option<tw.Topic>
+    files: Vec<tw.Outgoing>
+    caption: str
+    request: u64
+    /// The files of `files` that were already asked for.
+    asked: u64 = 0
+    accepted: bool = false
+}
+
+/// Where the next page of a topic list starts.
+@derive(Copy, Eq, Show)
+priv struct TopicPage {
+    date: i64 = 0
+    message: i64 = 0
+    topic: i64 = 0
+    seen: i64 = 0
+    pages: u64 = 0
+}
+
+/// A request that TDLib did not answer yet, with what the answer needs.
+priv enum Asked {
+    Nothing
+    Parameters
+    /// `detail` is the status line after a refusal.
+    LoginStep { detail: str }
+    LogOut
+    ChatList
+    /// `kept` is the first answer, when it was short and the page is asked again.
+    History { chat: i64, kept: str, count: u64, again: bool }
+    TopicHistory { chat: i64, topic: tw.Topic }
+    OlderPage { chat: i64, before: i64, again: bool }
+    OlderTopicPage { chat: i64, topic: tw.Topic, before: str }
+    TopicList { chat: i64, page: TopicPage }
+    OneTopic { chat: i64, topic: i64 }
+    /// `page` says that a page of history was marked: a failure shows.
+    Viewed { chat: i64, topic: Option<tw.Topic>, message: i64, page: bool }
+    Markup { chat: i64 }
+    Entities { chat: i64, message: i64, content: tw.Content }
+    SendText { chat: i64, request: u64 }
+    SendMedia { job: Sending }
+    Resend { chat: i64, message: str, request: u64 }
+    Delete { chat: i64 }
+    React { chat: i64 }
+    EditCheck { chat: i64, message: i64, body: str }
+    EditSave { chat: i64 }
+    NewTopic { job: Forwarding }
+    Forward { job: Forwarding }
+    ReadAll { chat: i64 }
+    /// `found` has the people of the first request.
+    Members { chat: i64, found: Vec<i64>, bots: bool }
+    Press { chat: i64, message: i64 }
+    Search { request: u64, query: str }
+    Download { file: i64 }
+}
+
+/// The Telegram adapter of one account.
+pub struct Adapter {
+    priv account: tw.Account
+    priv now: i64 = 0
+    /// The database folder of TDLib. Empty until the host starts the account.
+    priv folder: str = ""
+    /// A `Connect` that came before the host started the account.
+    priv connect_on_start: bool = false
+
+    priv stage: Stage = .Off
+    priv closing: Closing = .Cancel
+    /// TDLib was started and did not say that it closed.
+    priv client: bool = false
+    /// The keychain has the mark of a saved session.
+    priv saved: bool = false
+    priv secrets: Secrets = Secrets {}
+    /// The answers for the database key that did not come. Only the last one counts: a login that was
+    /// cancelled can still have an older one.
+    priv keys_due: u32 = 0
+    /// A `Connect` that waits for the old client.
+    priv again: bool = false
+    /// The adapter said `Stopped`. It does nothing after that.
+    priv stopped: bool = false
+    /// The setup failed. The next `Connect` starts a new client.
+    priv broken: bool = false
+    /// This client already got a new database key.
+    priv repaired: bool = false
+    /// The name that the database folder gets while it moves aside. Empty when nothing moves.
+    priv moving_to: str = ""
+    priv phase: Option<tw.LoginPhase> = .None
+    priv authorized: bool = false
+    /// This client asked for a login step.
+    priv new_login: bool = false
+    /// The service ended the session, and the client did not close yet.
+    priv ended: bool = false
+
+    priv next_id: u64 = 1
+    priv asked: Map<u64, Asked> = Map.new()
+
+    priv me: i64 = 0
+    priv chats: Map<i64, Chat> = Map.new()
+    priv users: Map<i64, User> = Map.new()
+    priv basics: Map<i64, Group> = Map.new()
+    priv supers: Map<i64, Group> = Map.new()
+    priv muted_scopes: Vec<Scope> = []
+    priv topics: Vec<TopicList> = []
+    /// A topic list can be due.
+    priv look_at_topics: bool = false
+    priv held: Vec<Held> = []
+    priv older: Map<i64, Older> = Map.new()
+    priv list_asked: bool = false
+
+    /// The thread that the user looks at. It stays when no client runs.
+    priv view: Option<(i64, Option<tw.Topic>)> = .None
+    priv unseen: Vec<Unseen> = []
+    priv downloads: Map<i64, Download> = Map.new()
+    /// The files of secret photos that the host reads.
+    priv taken: Vec<(i64, str)> = []
+    /// The people with no public name, by chat: the text of the mention and the user.
+    priv nameless: Map<i64, Vec<(str, i64)>> = Map.new()
+}
+
+/// Sends a request. `then` gets its answer.
+priv fn send(mut a: Adapter, move w: std.json.Writer, move then: Asked, mut out: tw.Out) {
+    let id = a.next_id
+    a.next_id += 1
+    let line = move w
+    line.field_u64("@extra", id)
+    line.end_object()
+    if !(then is .Nothing) { a.asked.insert(id, move then) }
+    out.run(.TdSend(line.finish()))
+}
+
+priv fn status(mut out: tw.Out, status: tw.Status, detail: str) {
+    out.tell(.Status { status, detail: detail.clone() })
+}
+
+/// Shows why a request of the user in `chat` failed.
+priv fn failed(mut out: tw.Out, chat: i64, detail: str) {
+    out.tell(.Failed { conversation: .Some(conversation_id(chat)), detail: detail.clone() })
+}
+
+/// Forgets everything that belongs to the client that ended.
+priv fn forget_session(mut a: Adapter) {
+    a.phase = .None
+    a.authorized = false
+    a.new_login = false
+    a.ended = false
+    a.asked = Map.new()
+    a.me = 0
+    a.chats = Map.new()
+    a.users = Map.new()
+    a.basics = Map.new()
+    a.supers = Map.new()
+    a.muted_scopes = []
+    a.topics = []
+    a.look_at_topics = false
+    a.held = []
+    a.older = Map.new()
+    a.list_asked = false
+    a.unseen = []
+    a.downloads = Map.new()
+    a.taken = []
+    a.nameless = Map.new()
+}

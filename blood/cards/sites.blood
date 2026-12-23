@@ -1,0 +1,61 @@
+namespace cards
+
+/// The user agent for a normal page.
+const PAGE_AGENT: str = "Mozilla/5.0 (compatible; Thinwire link preview)"
+/// The user agent to which Facebook and Instagram give their tags, also for a share link.
+const CRAWLER_AGENT: str = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
+
+/// How to get the card of an address.
+@derive(Eq)
+enum Plan {
+    Page { agent: str }
+    /// YouTube, Vimeo, and TikTok: the page is a large script, and this address gives JSON.
+    OEmbed { url: str }
+}
+
+/// The address when it is `http` or `https`.
+fn web(url: str) -> Option<std.url.Url> {
+    let u = std.url.parse(url) ?? return .None
+    if (u.scheme != "http" && u.scheme != "https") || u.host.is_empty() { return .None }
+    .Some(u)
+}
+
+fn plan(u: std.url.Url) -> Plan {
+    let host = site_host(u)
+    let asked = ""
+    std.url.encode_form(mut asked, u.href())
+    if is_youtube(host) { return .OEmbed { url: "https://www.youtube.com/oembed?url=${asked}&format=json" } }
+    if host == "vimeo.com" || host == "player.vimeo.com" { return .OEmbed { url: "https://vimeo.com/api/oembed.json?url=${asked}" } }
+    if host == "tiktok.com" || host.ends_with(".tiktok.com") { return .OEmbed { url: "https://www.tiktok.com/oembed?url=${asked}" } }
+    .Page { agent: if is_meta(host) { CRAWLER_AGENT.clone() } else { PAGE_AGENT.clone() } }
+}
+
+/// The address names a video, a reel, or a short.
+fn is_video(u: std.url.Url) -> bool {
+    let host = site_host(u)
+    let path = u.path.ascii_lower_str()
+    if host == "fb.watch" || host == "youtu.be" { return true }
+    if is_youtube(host) && (path == "/watch" || path.starts_with("/shorts/") || path.starts_with("/live/")) { return true }
+    if !is_meta(host) && !host.ends_with("tiktok.com") { return false }
+    for part in ["/reel/", "/reels/", "/videos/", "/share/r/", "/share/v/", "/video/"] {
+        if path.contains(part) { return true }
+    }
+    false
+}
+
+/// The host in lower case, with no `www.` or `m.`.
+fn site_host(u: std.url.Url) -> str {
+    let host = u.host.ascii_lower_str()
+    for prefix in ["www.", "m.", "mobile.", "web."] {
+        if host.starts_with(prefix) { return host[prefix.len()..].clone() }
+    }
+    host
+}
+
+fn is_youtube(host: str) -> bool {
+    host == "youtube.com" || host == "youtu.be" || host == "music.youtube.com" || host == "youtube-nocookie.com"
+}
+
+fn is_meta(host: str) -> bool {
+    host == "facebook.com" || host == "fb.com" || host == "fb.watch" || host == "instagram.com" || host == "instagr.am"
+}

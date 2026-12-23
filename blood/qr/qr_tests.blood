@@ -1,0 +1,163 @@
+namespace qr
+
+/// Whether a module is part of a pattern, from the geometry of the standard and not from the encoder.
+fn holds_no_data(version: u64, x: u64, y: u64) -> bool {
+    let n = version * 4 + 17
+    if x == 6 || y == 6 { return true }
+    if (x < 9 && y < 9) || (x >= n - 8 && y < 9) || (x < 9 && y >= n - 8) { return true }
+    if version >= 7 && ((x >= n - 11 && y < 6) || (x < 6 && y >= n - 11)) { return true }
+    let centers = align_centers(version)
+    for cx in centers {
+        for cy in centers {
+            let on_finder = (cx == 6 && cy == 6) || (cx == 6 && cy == n - 7) || (cx == n - 7 && cy == 6)
+            if !on_finder && apart(x, cx) <= 2 && apart(y, cy) <= 2 { return true }
+        }
+    }
+    false
+}
+
+/// A small decoder for a clean matrix. It takes the text only when each block has a good check.
+fn decode(m: Matrix) -> Option<str> {
+    let version = (m.size - 17) / 4
+    let format: u64 = 0
+    for x in [0u64, 1, 2, 3, 4, 5, 7, 8] { format = (format << 1) | (if m.dark(x, 8) { 1 } else { 0 }) }
+    for y in [7u64, 5, 4, 3, 2, 1, 0] { format = (format << 1) | (if m.dark(8, y) { 1 } else { 0 }) }
+    let mask = 8
+    for i in 0..8 {
+        if format_bits(i) == format { mask = i }
+    }
+    if mask == 8 { return .None }
+    let raw = Bits {}
+    let x = m.size - 1
+    let up = true
+    loop {
+        if x == 6 { x -= 1 }
+        for row in 0..m.size {
+            let y = if up { m.size - 1 - row } else { row }
+            for side in 0u64..2 {
+                if !holds_no_data(version, x - side, y) {
+                    raw.push(if m.dark(x - side, y) != mask_at(mask, x - side, y) { 1 } else { 0 }, 1)
+                }
+            }
+        }
+        up = !up
+        if x < 2 { break }
+        x -= 2
+    }
+    let blocks = BLOCKS[version - 1].to_u64()
+    let checks = CHECK_BYTES[version - 1].to_u64()
+    let total = data_bytes(version)
+    let parts: Vec<Vec<u8>> = [Vec.new<u8>() for _ in 0..blocks]
+    let at: u64 = 0
+    for i in 0..total / blocks + 1 {
+        for b in 0..blocks {
+            let len = total / blocks + (if b >= blocks - total % blocks { 1 } else { 0 })
+            if i < len {
+                parts[b].push(raw.bytes[at])
+                at += 1
+            }
+        }
+    }
+    let data: Vec<u8> = []
+    for part in parts { data.append_copy(part) }
+    for _ in 0..checks {
+        for b in 0..blocks {
+            parts[b].push(raw.bytes[at])
+            at += 1
+        }
+    }
+    for part in parts {
+        let root: u8 = 1
+        for _ in 0..checks {
+            let sum: u8 = 0
+            for byte in part { sum = times(sum, root) ^ byte }
+            if sum != 0 { return .None }
+            root = times(root, 2)
+        }
+    }
+    if data[0] >> 4 != 4 { return .None }
+    let wide = version >= 10
+    let len = if wide { ((data[0] & 15).to_u64() << 12) | (data[1].to_u64() << 4) | (data[2] >> 4).to_u64() }
+        else { ((data[0] & 15) << 4).to_u64() | (data[1] >> 4).to_u64() }
+    let first: u64 = if wide { 2 } else { 1 }
+    let text: Vec<u8> = []
+    for i in 0..len { text.push(((data[first + i] & 15) << 4) | (data[first + i + 1] >> 4)) }
+    .Some(std.text.from_utf8_slice(text) ?? return .None)
+}
+
+fn rows(m: Matrix) -> str {
+    let out = ""
+    for y in 0..m.size {
+        for x in 0..m.size { out.push(if m.dark(x, y) { "#" } else { "." }) }
+        out.push("\n")
+    }
+    out
+}
+
+test "the smallest version at level M" {
+    assert version_for(0) == .Some(1) && version_for(14) == .Some(1) && version_for(15) == .Some(2)
+    assert version_for(180) == .Some(9) && version_for(181) == .Some(10)
+    assert version_for(MAX_BYTES) == .Some(40) && version_for(MAX_BYTES + 1) is .None
+}
+
+test "the published format words of level M" {
+    assert format_bits(0) == 0b101010000010010 && format_bits(5) == 0b100000011001110
+}
+
+test "the published alignment centers" {
+    assert align_centers(1).is_empty() && align_centers(2) == [6, 18] && align_centers(7) == [6, 22, 38]
+    assert align_centers(32) == [6, 34, 60, 86, 112, 138]
+    assert align_centers(40) == [6, 30, 58, 86, 114, 142, 170]
+}
+
+test "the published error correction of a version 1 code" {
+    let data: Vec<u8> = [32, 91, 11, 120, 209, 114, 220, 77, 67, 64, 236, 17, 236, 17, 236, 17]
+    assert remainder(data, generator(10)) == [196, 35, 39, 119, 235, 215, 231, 226, 93, 23]
+}
+
+test "a text that is too long has no code" {
+    assert encode("a".repeat(MAX_BYTES + 1)) is .None
+    let full = encode("a".repeat(MAX_BYTES)) ?? return assert false
+    assert full.size == 177 && decode(full) == .Some("a".repeat(MAX_BYTES))
+}
+
+test "a payload of more than one line is one code" {
+    let both = encode("2@alpha-line-of-the-same-code\n2@beta-line-of-the-same-code") ?? return assert false
+    let one = encode("2@alpha-line-of-the-same-code") ?? return assert false
+    assert both.size > one.size && !both.dark(both.size, 0) && !both.dark(0, both.size)
+}
+
+test "each version reads back" (seed: u64, mut t: std.Tape) {
+    let version = 1 + t.pick(24)
+    let least = if version == 1 { 0 } else { (data_bytes(version - 1) * 8 - 4 - length_bits(version - 1)) / 8 + 1 }
+    let most = (data_bytes(version) * 8 - 4 - length_bits(version)) / 8
+    let text = ""
+    let len = least + t.pick(most - least + 1)
+    while text.len() < len { text.push_byte((32 + t.pick(95)).to_u8() & 127) }
+    let m = encode(text) ?? return assert false
+    assert m.size == version * 4 + 17
+    assert decode(m) == .Some(text)
+}
+
+/// Any text gives a code that reads back, with the patterns that a camera looks for.
+test "any text reads back" (seed: u64, mut t: std.Tape) {
+    let text = t.utf8(200)
+    let m = encode(text) ?? return assert false
+    assert decode(m) == .Some(text)
+    let n = m.size
+    for corner in [(0u64, 0u64), (n - 7, 0u64), (0u64, n - 7)] {
+        for i in 0u64..7 {
+            assert m.dark(corner.0 + i, corner.1) && m.dark(corner.0, corner.1 + i) && m.dark(corner.0 + i, corner.1 + 6)
+        }
+        assert !m.dark(corner.0 + 1, corner.1 + 1) && m.dark(corner.0 + 3, corner.1 + 3)
+    }
+    for i in 8..n - 8 { assert m.dark(i, 6) == (i % 2 == 0) && m.dark(6, i) == (i % 2 == 0) }
+    assert m.dark(8, n - 8)
+}
+
+test "the code of qrencode for the same text" {
+    // qrencode -l M -8 -m 0 thinwire
+    let want = "#######..##.#.#######\n#.....#.....#.#.....#\n#.###.#.#.#.#.#.###.#\n#.###.#.#.#...#.###.#\n#.###.#.#..##.#.###.#\n#.....#.#...#.#.....#\n#######.#.#.#.#######\n........#..##........\n#.#####..#..#.#####..\n...#.#..###.##.##...#\n....###..#.#.#....##.\n##.#.#..#......####..\n####..##..##...#...#.\n........#######.#..##\n#######...#.#.#..###.\n#.....#.##.####..##..\n#.###.#.#.#.#..##...#\n#.###.#.###.#..###...\n#.###.#.####.#.......\n#.....#..##.....###..\n#######.#.##.#...#.#.\n"
+    let m = encode("thinwire") ?? return assert false
+    assert rows(m) == want
+}

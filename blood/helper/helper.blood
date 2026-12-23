@@ -1,0 +1,629 @@
+/// The adapter of one WhatsApp or Signal account. The client is another program, the helper, because its
+/// libraries have the AGPL license. This package has only the pipe to it, and it starts and stops it.
+///
+/// - The helper starts when the user accepted the gate or starts a pairing, never before.
+/// - One process at most: a new one starts only after `HostEvent.HelperExited` of the old one. Two
+///   processes on one session store break it.
+/// - When it ends by itself, it starts again after 1, 2, 4, and 8 s, and it gets the gate, the choice of
+///   automatic downloads, the pairing, and the open chat again. After 5 failures the user must click Restart.
+/// - A phone number crosses the pipe one time. A pairing that a restart sends again has no phone.
+///
+/// The host gives every line of a process before its `HelperExited`, and `HelperKill` closes the pipes too.
+namespace helper
+
+const HELLO_WAIT_MS: i64 = 10000
+/// A request with no `ack` after this time makes the account busy.
+const BUSY_AFTER_MS: i64 = 1500
+const RESTART_BASE_MS: i64 = 1000
+const MAX_FAILURES: u32 = 5
+/// A helper that ran this long did not fail at its start: the count of failures starts again.
+const STABLE_RUN_MS: i64 = 60000
+/// The app closes after 5 s at most, so `Stopped` comes before that.
+const STOP_WAIT_MS: i64 = 4750
+/// The longest wait for the end of a killed process.
+const KILL_WAIT_MS: i64 = 5000
+/// The adapter has one timer, for its next deadline.
+const TIMER: u64 = 1
+
+/// What the client of `kind` can do. It is the same while no helper runs.
+pub fn capabilities(kind: tw.Kind) -> tw.Capabilities {
+    let whatsapp = kind is .WhatsApp
+    tw.Capabilities {
+        support: .Experimental
+        sends_media: true
+        actions: tw.Actions {
+            reply: true, react: true, delete_for_me: whatsapp, delete_for_everyone: true, one_reaction: true, forward: whatsapp,
+        }
+    }
+}
+
+/// A line on the pipe with no `ack` yet.
+@derive(Copy, Eq)
+struct Sent {
+    id: u64
+    at: i64
+}
+
+/// The connection to a process.
+@derive(Copy, Eq)
+enum Pipe {
+    Closed
+    /// The process started, and `hello` did not come.
+    Starting
+    Open
+}
+
+/// What a new process gets again.
+@derive(Eq)
+struct Replay {
+    gate: bool = false
+    pairing: Option<u64> = .None
+    /// A choice of the app, not of the account: an unlink keeps it.
+    auto_download: Option<bool> = .None
+    view: Option<str> = .None
+}
+
+/// A send with no answer yet.
+@derive(Eq)
+struct OpenSend {
+    request: u64
+    conversation: str
+}
+
+/// The state of one account with a helper. Its values hold chat ids and can hold a phone number.
+@derive(Eq)
+pub struct Adapter {
+    account: tw.Account
+    pipe: Pipe = .Closed
+    /// When the process started.
+    started: i64 = 0
+    /// Commands that wait for `hello`.
+    held: Vec<WireCommand> = []
+    /// Requests with no `ack`, oldest first.
+    unacked: Vec<Sent> = []
+    /// A process did not end yet. It can hold the lock of the session store.
+    alive: bool = false
+    /// A start waits for the end of the old process.
+    start_waits: bool = false
+    old_exit_by: Option<i64> = .None
+    restart_at: Option<i64> = .None
+    stop_by: Option<i64> = .None
+    /// When the timer of the host fires.
+    armed: Option<i64> = .None
+    /// The last helper state that the core got.
+    reported: Option<tw.HelperState> = .None
+    /// Failed runs one after the other.
+    failures: u32 = 0
+    stopping: bool = false
+    stopped: bool = false
+    replay: Replay = Replay {}
+    /// A `BeginLink` that no helper got yet, with its phone. It goes out one time.
+    wake_link: Option<WireCommand> = .None
+    sends: Vec<OpenSend> = []
+    /// The last link state that the core got.
+    linked: tw.LinkState = .Unlinked
+    /// The session store has a device: a restart opens it, with no phone and no code.
+    linked_once: bool = false
+    next_id: u64 = 1
+}
+
+/// The adapter of a WhatsApp or Signal account. It starts no helper.
+pub fn Adapter.new(account: tw.Account) -> Adapter { Adapter { account } }
+
+/// Takes a command of the core.
+pub fn Adapter.ask(mut a: Adapter, move command: tw.Command, now_ms: i64, mut out: tw.Out) {
+    match command {
+        .RestartHelper => a.on_restart(now_ms, mut out)
+        .Shutdown => a.on_shutdown(now_ms, mut out)
+        _ => if !a.stopping {
+            let refused = refusal(a.account, command)
+            match to_wire(a.account.kind, command) {
+                .Some(wire) => a.on_command(wire, now_ms, mut out)
+                .None => if move refused is .Some(event) { out.tell(event) }
+            }
+        }
+    }
+    a.arm(now_ms, mut out)
+}
+
+/// Takes something that happened outside.
+pub fn Adapter.wake(mut a: Adapter, move event: tw.HostEvent, now_ms: i64, mut out: tw.Out) {
+    match event {
+        .Start { .. } => out.tell(.Status { status: .NotSetUp, detail: about(a.account.kind) })
+        .HelperMissing => a.on_missing(mut out)
+        .HelperLine { line } => if a.pipe != .Closed {
+            match read_line(line) {
+                .Some(known) => a.on_line(known, now_ms, mut out)
+                .None => a.on_gone(now_ms, mut out)
+            }
+        }
+        .HelperExited { .. } => {
+            a.alive = false
+            if a.pipe != .Closed { a.on_gone(now_ms, mut out) }
+            if a.start_waits { a.launch(now_ms, mut out) }
+        }
+        .Timer { id } => if id == TIMER {
+            a.armed = .None
+            a.on_timer(now_ms, mut out)
+        }
+        _ => {}
+    }
+    a.arm(now_ms, mut out)
+}
+
+fn read_line(line: str) -> Option<HelperLine> { .Some(decode(line) catch { BadLine {} => return .None }) }
+
+fn about(kind: tw.Kind) -> str {
+    if kind is .WhatsApp {
+        "Unofficial Web / linked-device client in the thinwire-whatsapp-helper process. Experimental. Ban risk. Not a supported messenger."
+    } else {
+        "Linked secondary device (presage) in the thinwire-signal-helper process. Experimental. No supported third-party API, expect breakage."
+    }
+}
+
+/// The answer to a command that no helper takes, so that nothing waits for it. A command that shows no
+/// wait in the window (search, typing, topics, a login) has none.
+fn refusal(account: tw.Account, command: tw.Command) -> Option<tw.Event> {
+    .Some(match command {
+        .SendText { conversation, request, .. } | .SendMedia { conversation, request, .. } => {
+            .SendRejected { conversation: conversation.clone(), request }
+        }
+        .LoadOlder { conversation, topic, before, .. } => {
+            .OlderLoaded { conversation: conversation.clone(), topic, before: before.clone(), more: false, note: .None, cursor: .None }
+        }
+        .Edit { conversation, .. } | .Forward { from: conversation, .. } => {
+            .Failed { conversation: .Some(conversation.clone()), detail: "${account.label()} cannot do this in thinwire yet." }
+        }
+        .DownloadPhoto { file, .. } => .PhotoFailed { file }
+        .DownloadVoice { file } => .VoiceFailed { file, stop: .Unplayable }
+        .DownloadVideo { file } => .VideoFailed { file }
+        .DownloadDocument { file } => .FileFailed { file }
+        _ => return .None
+    })
+}
+
+// Deadlines
+
+fn Adapter.next_deadline(a: Adapter) -> Option<i64> {
+    let next: Option<i64> = .None
+    let add = [a.restart_at, a.stop_by, a.old_exit_by, a.link_deadline()]
+    for at in add {
+        if at is .Some(t) {
+            let sooner = if next is .Some(n) { t < n } else { true }
+            if sooner { next = .Some(t) }
+        }
+    }
+    next
+}
+
+/// When `hello` or an `ack` is late.
+fn Adapter.link_deadline(a: Adapter) -> Option<i64> {
+    match a.pipe {
+        .Closed => .None
+        .Starting => .Some(a.started + HELLO_WAIT_MS)
+        .Open => {
+            if a.reported != .Some(.Running) || a.unacked.is_empty() { return .None }
+            .Some(a.unacked[0].at + BUSY_AFTER_MS)
+        }
+    }
+}
+
+fn Adapter.arm(mut a: Adapter, now: i64, mut out: tw.Out) {
+    let next = a.next_deadline()
+    if next == a.armed { return }
+    a.armed = next
+    if next is .Some(at) {
+        out.run(.Timer { id: TIMER, after_ms: if at > now { (at - now).to_u64() } else { 0 } })
+    }
+}
+
+fn due(at: Option<i64>, now: i64) -> bool { at is .Some(t) && t <= now }
+
+fn Adapter.on_timer(mut a: Adapter, now: i64, mut out: tw.Out) {
+    if due(a.stop_by, now) {
+        // The end of the process ends its sessions, so `Stopped` is true.
+        a.finish_stop(mut out)
+    } else if due(a.old_exit_by, now) {
+        // The killed process still runs. A second one on its session store is not safe.
+        a.stop_for(.StillRunning, mut out)
+    } else if due(a.restart_at, now) {
+        a.launch(now, mut out)
+    } else if due(a.link_deadline(), now) {
+        if a.pipe is .Open { a.report(.Busy, mut out) } else { a.on_gone(now, mut out) }
+    }
+}
+
+// Commands
+
+/// Keeps what a restart must send again.
+fn Adapter.note(mut a: Adapter, command: WireCommand) {
+    match command {
+        .AcceptGate => { a.replay.gate = true }
+        .BeginLink { generation, .. } => { a.replay.pairing = .Some(generation) }
+        .SetAutoDownload { on } => { a.replay.auto_download = .Some(on) }
+        .View { conversation } => { a.replay.view = conversation.clone() }
+        .CancelLink | .Disconnect | .Unlink => {
+            a.replay = Replay { auto_download: a.replay.auto_download }
+            a.linked_once = false
+        }
+        _ => {}
+    }
+}
+
+fn Adapter.on_command(mut a: Adapter, move command: WireCommand, now: i64, mut out: tw.Out) {
+    if a.pipe != .Closed {
+        // An unlink counts when it crosses: a helper that never got it deleted nothing.
+        if command is .Unlink {
+            if a.pipe is .Starting && !a.linked_once { a.replay.pairing = .None }
+        } else {
+            a.note(command)
+        }
+        a.request(command, now, mut out)
+        return
+    }
+    match command {
+        .AcceptGate => {
+            a.note(command)
+            a.failures = 0
+            a.launch(now, mut out)
+        }
+        .BeginLink { .. } => {
+            // It replaces the pairing of before. `launch` sends it, with its phone.
+            a.replay.pairing = .None
+            a.wake_link = .Some(command)
+            a.failures = 0
+            a.launch(now, mut out)
+        }
+        .Unlink => a.answer(command, mut out)
+        _ => {
+            a.note(command)
+            a.answer(command, mut out)
+        }
+    }
+}
+
+/// Sends one command, or keeps it until `hello`.
+fn Adapter.request(mut a: Adapter, move command: WireCommand, now: i64, mut out: tw.Out) {
+    match command {
+        .SendText { conversation, request, .. } | .SendMedia { conversation, request, .. } | .Resend { conversation, request, .. } => {
+            a.end_send(request)
+            a.sends.push(OpenSend { request, conversation: conversation.clone() })
+        }
+        _ => {}
+    }
+    if a.pipe is .Starting {
+        // A pairing that the user gave up, or started again, did not reach the helper: its phone must not cross.
+        if ends_pairing(command) || starts_pairing(command) { a.held.retain { c => !starts_pairing(c) } }
+        a.held.push(command)
+        return
+    }
+    let id = a.next_id
+    a.next_id += 1
+    if encode_request(id, a.account.kind, command) is .Some(line) {
+        a.note(command)
+        a.unacked.push(Sent { id, at: now })
+        out.run(.HelperLine { line })
+    } else if starts_pairing(command) {
+        // The helper never got it, and a restart must not send it with no phone.
+        a.replay.pairing = .None
+        a.wake_link = .None
+        a.linked = .Unlinked
+        out.tell(.Link { state: .Unlinked })
+        out.tell(.Status { status: .Error, detail: "${a.account.label()} pairing did not start: the phone number is too long." })
+    } else {
+        a.answer(command, mut out)
+    }
+}
+
+fn starts_pairing(c: WireCommand) -> bool { c is .BeginLink { .. } }
+
+fn ends_pairing(c: WireCommand) -> bool { c is .CancelLink | .Disconnect | .Unlink }
+
+fn Adapter.end_send(mut a: Adapter, request: u64) { a.sends.retain { s => s.request != request } }
+
+fn Adapter.not_connected(a: Adapter, move conversation: Option<str>, mut out: tw.Out) {
+    out.tell(.Failed { conversation, detail: "${a.account.label()} is not connected. Link a device first." })
+}
+
+/// Ends a command that no helper gets, so that nothing in the window waits for it.
+fn Adapter.answer(mut a: Adapter, command: WireCommand, mut out: tw.Out) {
+    match command {
+        .Connect => a.tell_idle(mut out)
+        .LoadChats => {
+            a.not_connected(.None, mut out)
+            out.tell(.ChatListLoaded)
+        }
+        .OpenChat { conversation } => {
+            a.not_connected(.Some(conversation.clone()), mut out)
+            out.tell(.HistoryLoaded { conversation: conversation.clone(), cursor: .None })
+        }
+        .LoadOlder { conversation, before, .. } => {
+            out.tell(.OlderLoaded { conversation: conversation.clone(), topic: .None, before: before.clone(), more: false, note: .None, cursor: .None })
+        }
+        .SendText { conversation, request, .. } | .SendMedia { conversation, request, .. } | .Resend { conversation, request, .. } => {
+            a.end_send(request)
+            out.tell(.SendRejected { conversation: conversation.clone(), request })
+        }
+        .Delete { conversation, .. } | .React { conversation, .. } | .Forward { from: conversation, .. } => {
+            a.not_connected(.Some(conversation.clone()), mut out)
+        }
+        .CancelLink | .Disconnect => {
+            a.restart_at = .None
+            a.start_waits = false
+            a.old_exit_by = .None
+            a.wake_link = .None
+            a.linked_once = false
+            if a.reported == .Some(.Restarting) { a.report(.Idle, mut out) }
+            a.linked = .Unlinked
+            out.tell(.Link { state: .Unlinked })
+            a.tell_idle(mut out)
+        }
+        // Only a helper can delete the session store. The account stays as it is.
+        .Unlink => out.tell(.Failed {
+            conversation: .None
+            detail: "The ${a.account.label()} helper does not run, so thinwire did not unlink the account. Start the helper again, then unlink."
+        })
+        .DownloadVoice { file } => out.tell(no_voice(file))
+        .DownloadVideo { file } => out.tell(.VideoFailed { file: file.to_i64() })
+        .DownloadDocument { file } => out.tell(.FileFailed { file: file.to_i64() })
+        // A start would send the pairing again, so a retry starts no helper.
+        .RetryStoreKey => out.tell(.StoreAccess { fault: .KeychainDenied })
+        .View { .. } | .MarkRead { .. } | .SetAutoDownload { .. } | .AcceptGate | .BeginLink { .. } => {}
+    }
+}
+
+fn Adapter.tell_idle(a: Adapter, mut out: tw.Out) {
+    let label = a.account.label()
+    match a.reported {
+        .Some(.Missing) => out.tell(.Status { status: .Error, detail: a.missing_text() })
+        .Some(.Stopped(_)) => out.tell(.Status { status: .Error, detail: a.stopped_text() })
+        _ => out.tell(.Status { status: .NotSetUp, detail: "$label has no linked device." })
+    }
+}
+
+fn Adapter.missing_text(a: Adapter) -> str { "${a.account.label()} helper missing. Reinstall thinwire." }
+
+fn Adapter.stopped_text(a: Adapter) -> str {
+    let label = a.account.label()
+    "The $label helper stopped. Click Restart on the $label account."
+}
+
+// The process
+
+/// The only place that starts a process, and only when none runs.
+fn Adapter.launch(mut a: Adapter, now: i64, mut out: tw.Out) {
+    a.restart_at = .None
+    if a.pipe != .Closed || a.stopping { return }
+    if a.alive {
+        a.start_waits = true
+        if a.old_exit_by is .None { a.old_exit_by = .Some(now + KILL_WAIT_MS) }
+        return
+    }
+    a.start_waits = false
+    a.old_exit_by = .None
+    a.alive = true
+    a.pipe = .Starting
+    a.started = now
+    a.held = a.first_commands()
+    out.run(.HelperStart)
+    a.report(.Busy, mut out)
+}
+
+fn Adapter.first_commands(mut a: Adapter) -> Vec<WireCommand> {
+    let first: Vec<WireCommand> = []
+    if a.replay.gate { first.push(.AcceptGate) }
+    if a.replay.auto_download is .Some(on) { first.push(.SetAutoDownload { on }) }
+    if a.replay.pairing is .Some(generation) { first.push(.BeginLink { generation, phone: .None }) }
+    if std.mem.replace(mut a.wake_link, .None) is .Some(command) {
+        a.note(command)
+        first.push(command.clone())
+    }
+    if a.replay.view is .Some(chat) { first.push(.View { conversation: .Some(chat.clone()) }) }
+    first
+}
+
+fn Adapter.on_line(mut a: Adapter, move line: HelperLine, now: i64, mut out: tw.Out) {
+    let own = a.account.kind
+    let open = a.pipe is .Open
+    match move line {
+        .Hello { version, kinds, .. } if !open => {
+            if version != PROTOCOL_VERSION || !kinds.contains(own) {
+                a.stop_for(.VersionMismatch, mut out)
+                return
+            }
+            a.pipe = .Open
+            a.report(.Running, mut out)
+            let held = std.mem.replace(mut a.held, [])
+            for command in move held { a.request(command, now, mut out) }
+        }
+        .Refused { reason } if !open => a.stop_for(match reason {
+            .SessionInUse => .SessionInUse
+            .NoDataDir => .StartFailed
+            .NoClient => .NoClient
+        }, mut out)
+        .Ack { id } if open => a.on_ack(id, now, mut out)
+        .Event { kind, event } if open && kind == own => a.on_event(event, mut out)
+        .Stopped { kind } if open && kind == own => if a.stopping { a.finish_stop(mut out) }
+        // A line at the wrong time or for another protocol: the helper is broken.
+        _ => a.on_gone(now, mut out)
+    }
+}
+
+fn Adapter.on_ack(mut a: Adapter, id: u64, now: i64, mut out: tw.Out) {
+    a.unacked.retain { sent => sent.id > id }
+    let late = !a.unacked.is_empty() && a.unacked[0].at + BUSY_AFTER_MS <= now
+    if !late && a.reported == .Some(.Busy) { a.report(.Running, mut out) }
+}
+
+fn Adapter.on_event(mut a: Adapter, move wire: WireEvent, mut out: tw.Out) {
+    let .Some(event) = from_wire(a.account.kind, wire) else { return }
+    let move_failed = false
+    match event {
+        .Link { state } => {
+            a.linked = state
+            match state {
+                .Linked => { a.linked_once = true }
+                // The link ended for good. A reconnect is `Linking`.
+                .Unlinked => a.end_pairing()
+                .Linking => {}
+            }
+        }
+        .SessionEnded => a.end_pairing()
+        .SendAccepted { request, .. } | .SendRejected { request, .. } => a.end_send(request)
+        .Status { detail, .. } => { move_failed = detail.ends_with(MOVE_FAILED) }
+        _ => {}
+    }
+    out.tell(event)
+    // The wire has this fault only as a status text.
+    if move_failed { out.tell(.StoreAccess { fault: .MoveFailed }) }
+}
+
+/// The pairing is over: a restart must not start a new one that the user did not ask for.
+fn Adapter.end_pairing(mut a: Adapter) {
+    a.linked_once = false
+    a.replay.pairing = .None
+}
+
+/// Leaves the process, and kills it when it still runs. Gives the commands that waited for `hello`.
+fn Adapter.close(mut a: Adapter, mut out: tw.Out) -> Vec<WireCommand> {
+    if a.pipe != .Closed && a.alive { out.run(.HelperKill) }
+    a.pipe = .Closed
+    a.unacked.clear()
+    std.mem.replace(mut a.held, [])
+}
+
+/// The process ended by itself, or it broke the protocol.
+fn Adapter.on_gone(mut a: Adapter, now: i64, mut out: tw.Out) {
+    if a.stopping {
+        a.finish_stop(mut out)
+        return
+    }
+    let stable = now - a.started >= STABLE_RUN_MS
+    a.end_unsent(a.close(mut out), mut out)
+    a.reject_sends(mut out)
+    if !a.replay.gate && a.replay.pairing is .None && a.wake_link is .None {
+        // The user has no link to keep, so no restart.
+        a.failures = 0
+        a.linked_once = false
+        a.set_linked(.Unlinked, mut out)
+        a.report(.Idle, mut out)
+        return
+    }
+    a.failures = if stable { 1 } else { a.failures + 1 }
+    if a.failures >= MAX_FAILURES {
+        a.stop_for(.Crashed, mut out)
+        return
+    }
+    if a.linked != .Unlinked {
+        // The next helper opens the saved session: a reconnect, so the core keeps its rows.
+        let again = a.replay.pairing is .Some(_) || a.wake_link is .Some(_) || a.linked_once
+        a.linked = if again { .Linking } else { .Unlinked }
+        out.tell(.Link { state: a.linked })
+    }
+    a.report(.Restarting, mut out)
+    out.tell(.Notice { text: "The ${a.account.label()} helper stopped. thinwire starts it again." })
+    a.restart_at = .Some(now + (RESTART_BASE_MS << (a.failures - 1).to_i64()))
+}
+
+/// Ends the commands that waited for `hello`: they never crossed the pipe. A phone number that waited
+/// stays for the next helper, when no cancel came after it. A pairing with no phone is in the replay.
+fn Adapter.end_unsent(mut a: Adapter, move unsent: Vec<WireCommand>, mut out: tw.Out) {
+    let last: Option<WireCommand> = .None
+    for command in unsent {
+        a.answer(command, mut out)
+        if command is .BeginLink { phone, .. } { last = if phone is .Some(_) { .Some(command.clone()) } else { .None } }
+        if ends_pairing(command) { last = .None }
+    }
+    if last is .Some(_) {
+        a.replay.pairing = .None
+        a.wake_link = last
+    }
+}
+
+/// Stops until the user clicks Restart or accepts the gate again. A pairing that did not link ends here.
+/// A linked account keeps its pairing, so Restart opens its saved session.
+fn Adapter.stop_for(mut a: Adapter, fault: tw.HelperFault, mut out: tw.Out) {
+    if a.stopping {
+        a.finish_stop(mut out)
+        return
+    }
+    a.halt(.Stopped(fault), mut out)
+    out.tell(.Status { status: .Error, detail: a.stopped_text() })
+}
+
+fn Adapter.halt(mut a: Adapter, state: tw.HelperState, mut out: tw.Out) {
+    for command in a.close(mut out) { a.answer(command, mut out) }
+    a.restart_at = .None
+    a.start_waits = false
+    a.old_exit_by = .None
+    a.wake_link = .None
+    if !a.linked_once { a.replay.pairing = .None }
+    a.reject_sends(mut out)
+    a.set_linked(.Unlinked, mut out)
+    a.report(state, mut out)
+}
+
+/// The host has no helper program for this protocol.
+fn Adapter.on_missing(mut a: Adapter, mut out: tw.Out) {
+    a.alive = false
+    if a.stopping {
+        a.finish_stop(mut out)
+    } else if a.pipe != .Closed {
+        a.halt(.Missing, mut out)
+        out.tell(.Status { status: .Error, detail: a.missing_text() })
+    } else {
+        a.report(.Missing, mut out)
+    }
+}
+
+fn Adapter.reject_sends(mut a: Adapter, mut out: tw.Out) {
+    for open in std.mem.replace(mut a.sends, []) {
+        out.tell(.SendRejected { conversation: open.conversation.clone(), request: open.request })
+    }
+}
+
+fn Adapter.on_restart(mut a: Adapter, now: i64, mut out: tw.Out) {
+    if a.stopping || a.pipe != .Closed { return }
+    a.failures = 0
+    a.launch(now, mut out)
+}
+
+fn Adapter.on_shutdown(mut a: Adapter, now: i64, mut out: tw.Out) {
+    if a.stopping { return }
+    a.stopping = true
+    a.restart_at = .None
+    a.wake_link = .None
+    a.start_waits = false
+    a.old_exit_by = .None
+    if a.pipe is .Closed {
+        a.finish_stop(mut out)
+        return
+    }
+    // A late `hello` must not send the commands that waited.
+    a.held.clear()
+    out.run(.HelperLine { line: SHUTDOWN_LINE.clone() })
+    a.stop_by = .Some(now + STOP_WAIT_MS)
+}
+
+/// The process is gone, or it goes now.
+fn Adapter.finish_stop(mut a: Adapter, mut out: tw.Out) {
+    a.close(mut out)
+    a.stop_by = .None
+    a.sends.clear()
+    if !a.stopped {
+        a.stopped = true
+        out.tell(.Stopped)
+    }
+}
+
+fn Adapter.report(mut a: Adapter, state: tw.HelperState, mut out: tw.Out) {
+    if a.reported == .Some(state) { return }
+    a.reported = .Some(state)
+    out.tell(.Helper { state })
+}
+
+fn Adapter.set_linked(mut a: Adapter, state: tw.LinkState, mut out: tw.Out) {
+    if a.linked == state { return }
+    a.linked = state
+    out.tell(.Link { state })
+}

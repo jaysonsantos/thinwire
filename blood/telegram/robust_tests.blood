@@ -1,0 +1,210 @@
+/// Lines with missing or odd fields, and commands with odd ids, in any order. Nothing traps, and
+/// each request of the core gets one answer.
+namespace telegram
+
+/// Message contents of every kind that the adapter reads.
+fn contents() -> Vec<str> {
+    let file = local(4, "/f/4")
+    let thumb = "'minithumbnail':{'data':'AQID','width':4,'height':3},'thumbnail':{'width':9,'height':8,'format':{'@type':'thumbnailFormatJpeg'},'file':$file}"
+    let caption = "'caption':{'text':'😀 a.example','entities':[{'offset':3,'length':9,'type':{'@type':'textEntityTypeUrl'}}]}"
+    [
+        "{'@type':'messageText','text':{'text':'😀 see a.example','entities':[]},'link_preview':{'url':'https://a.example','title':'T','description':{'text':'D'},'type':{'@type':'linkPreviewTypeArticle','photo':{'sizes':[{'width':9,'height':8,'photo':$file}]}}}}",
+        "{'@type':'messagePhoto',$caption,'photo':{'minithumbnail':{'data':'AQID'},'sizes':[{'width':9,'height':8,'photo':$file}]}}",
+        "{'@type':'messageSticker','sticker':{'emoji':'🐱','width':512,'height':256,'format':{'@type':'stickerFormatWebm'},'sticker':$file,$thumb}}",
+        "{'@type':'messageVideo',$caption,'video':{'duration':3,'width':9,'height':8,'video':$file,$thumb}}",
+        "{'@type':'messageAnimation',$caption,'animation':{'duration':3,'width':9,'height':8,'animation':$file,$thumb}}",
+        "{'@type':'messageVideoNote','video_note':{'duration':3,'length':9,'video':$file,$thumb}}",
+        "{'@type':'messageAudio',$caption,'audio':{'duration':3,'audio':$file}}",
+        "{'@type':'messageVoiceNote','voice_note':{'duration':3,'voice':$file}}",
+        "{'@type':'messageDocument',$caption,'document':{'file_name':'a/b','mime_type':'image/gif','document':$file,$thumb}}",
+        "{'@type':'messageCall','is_video':true,'duration':75,'discard_reason':{'@type':'callDiscardReasonMissed'}}",
+        "{'@type':'messageDice','emoji':'🎲','value':3}",
+        "{'@type':'messageContact','contact':{'first_name':'Ada','last_name':'P'}}",
+        "{'@type':'messagePoll','poll':{'question':{'text':'Q'}}}",
+    ]
+}
+
+fn any_message(mut t: std.Tape) -> str {
+    let all = contents()
+    let chat: i64 = if t.bool() { 5 } else { -6 }
+    let markup = if t.bool() { "'@type':'replyMarkupInlineKeyboard'" } else { "'@type':'replyMarkupShowKeyboard'" }
+    "{'@type':'message','id':${t.pick(200)},'chat_id':$chat,'date':1700,'edit_date':${t.pick(2)},'is_outgoing':${t.bool()},'sender_id':{'@type':'messageSenderUser','user_id':5},'sending_state':{'@type':'messageSendingStatePending'},'reply_to':{'@type':'messageReplyToMessage','chat_id':$chat,'message_id':3},'topic_id':{'@type':'messageTopicForum','forum_topic_id':${t.pick(4)}},'interaction_info':{'reactions':{'reactions':[{'type':{'@type':'reactionTypeEmoji','emoji':'👍'},'total_count':2,'is_chosen':true,'used_sender_id':{'@type':'messageSenderUser','user_id':1},'recent_sender_ids':[{'@type':'messageSenderUser','user_id':5}]}]}},'reply_markup':{$markup,'one_time':true,'rows':[[{'text':'A','type':{'@type':'inlineKeyboardButtonTypeCallback','data':'QQ=='}}]]},'content':${all[t.pick(all.len())]}}"
+}
+
+/// An update of a kind that the adapter reads.
+fn any_update(mut t: std.Tape) -> str {
+    let chat: i64 = if t.bool() { 5 } else { -6 }
+    let message = any_message(mut t)
+    let positions = "'positions':[{'list':{'@type':'chatListMain'},'order':'${t.pick(3)}'}]"
+    match t.pick(26) {
+        0 => chat_json(chat, if chat > 0 { private_chat(5) } else { super_chat(6, false) }, "T", t.pick(3).to_i64())
+        1 => "{'@type':'updateChatTitle','chat_id':$chat,'title':'T'}"
+        2 => "{'@type':'updateChatPhoto','chat_id':$chat,'photo':{'small':{'id':7},'minithumbnail':{'data':'AQID'}}}"
+        3 => "{'@type':'updateChatPosition','chat_id':$chat,'position':{'list':{'@type':'chatListMain'},'order':'${t.pick(3)}'}}"
+        4 => "{'@type':'updateChatNotificationSettings','chat_id':$chat,'notification_settings':{'use_default_mute_for':false,'mute_for':3}}"
+        5 => "{'@type':'updateChatReadInbox','chat_id':$chat,'unread_count':3}"
+        6 => "{'@type':'updateChatReadOutbox','chat_id':$chat,'last_read_outbox_message_id':${t.pick(200)}}"
+        7 => "{'@type':'updateChatReplyMarkup','chat_id':$chat,'reply_markup_message_id':${t.pick(3)}}"
+        8 => "{'@type':'updateChatAction','chat_id':$chat,'topic_id':{'@type':'messageTopicForum','forum_topic_id':2},'sender_id':{'@type':'messageSenderUser','user_id':5},'action':{'@type':'chatActionTyping'}}"
+        9 => "{'@type':'updateScopeNotificationSettings','scope':{'@type':'notificationSettingsScopeGroupChats'},'notification_settings':{'mute_for':${t.pick(2)}}}"
+        10 => "{'@type':'updateForumTopicInfo','info':{'chat_id':-6,'forum_topic_id':${t.pick(4)},'name':'N'}}"
+        11 => "{'@type':'updateForumTopic','chat_id':-6,'forum_topic_id':${t.pick(4)},'last_read_inbox_message_id':${t.pick(3)},'notification_settings':{'mute_for':${t.pick(2)}}}"
+        12 => user_json(5, "Ada", ",'usernames':{'active_usernames':['ada']},'profile_photo':{'small':{'id':7}}")
+        13 => "{'@type':'updateUserStatus','user_id':5,'status':{'@type':'userStatusOffline','was_online':17}}"
+        14 => "{'@type':'updateBasicGroup','basic_group':{'id':3,'member_count':3,'is_active':true,'status':{'@type':'chatMemberStatusMember'}}}"
+        15 => "{'@type':'updateSupergroup','supergroup':{'id':6,'is_forum':${t.bool()},'member_count':${t.pick(9)},'status':{'@type':'chatMemberStatusRestricted','permissions':{'can_send_basic_messages':true}}}}"
+        16 => "{'@type':'updateSupergroupFullInfo','supergroup_id':6,'supergroup_full_info':{'member_count':4}}"
+        17 => update_file(file_json(t.pick(4).to_i64(), t.bool(), if t.bool() { "/f" } else { "" }))
+        18 => "{'@type':'updateChatLastMessage','chat_id':$chat,'last_message':$message,$positions}"
+        19 => "{'@type':'updateMessageSendSucceeded','old_message_id':${t.pick(9)},'message':$message}"
+        20 => "{'@type':'updateMessageSendFailed','old_message_id':${t.pick(9)},'message':$message,'error':{'code':400,'message':'x'}}"
+        21 => "{'@type':'updateMessageContent','chat_id':$chat,'message_id':${t.pick(200)},'new_content':${contents()[t.pick(13)]}}"
+        22 => "{'@type':'updateMessageEdited','chat_id':$chat,'message_id':3,'edit_date':3,'reply_markup':null}"
+        23 => "{'@type':'updateDeleteMessages','chat_id':$chat,'message_ids':[1,2],'from_cache':${t.bool()}}"
+        _ => new_message(message)
+    }
+}
+
+/// An answer that fits `kind`, or one of another kind.
+fn any_answer(mut t: std.Tape, kind: str) -> str {
+    if t.pick(4) == 0 { return "{'@type':'error','code':${400 + t.pick(2) * 4},'message':'x'}" }
+    match kind {
+        "getChatHistory" | "getForumTopicHistory" | "getMessageThreadHistory" | "sendMessageAlbum" | "forwardMessages" | "resendMessages" => {
+            let list: Vec<str> = []
+            for _ in 0..t.pick(3) { list.push(any_message(mut t)) }
+            page(list)
+        }
+        "searchMessages" | "searchChatMessages" => page([any_message(mut t)])
+        "sendMessage" | "getMessage" | "editMessageText" => any_message(mut t)
+        "getForumTopics" => topic_page([topic_json(t.pick(4).to_i64(), "N", 1, 2)], t.pick(5).to_i64(), t.pick(5).to_i64())
+        "getForumTopic" => topic_json(t.pick(4).to_i64(), "N", 1, 2)
+        "getMessageProperties" => "{'@type':'messageProperties','can_be_edited':${t.bool()}}"
+        "createForumTopic" => "{'@type':'forumTopicInfo','forum_topic_id':3}"
+        "searchChatMembers" => members_json([1, 5, 9])
+        "downloadFile" => file_json(t.pick(4).to_i64(), t.bool(), if t.bool() { "/f" } else { "" })
+        "getTextEntities" => "{'@type':'textEntities','entities':[{'offset':${t.pick(20)},'length':${t.pick(20)},'type':{'@type':'textEntityTypeUrl'}}]}"
+        "getChat" => "{'@type':'chat','id':5,'last_message':{'id':7},'is_marked_as_unread':true,'unread_mention_count':1}"
+        "getCallbackQueryAnswer" => "{'@type':'callbackQueryAnswer','text':'x','url':'u'}"
+        _ => "{'@type':'ok'}"
+    }
+}
+
+/// Puts an odd value in place of one value of `json`, or keeps it.
+fn damage(mut t: std.Tape, json: str) -> str {
+    if t.pick(3) == 0 { return json.clone() }
+    let colons: Vec<u64> = []
+    let inside = false
+    for i in 0..json.len() {
+        if json.byte(i) == '\'' { inside = !inside }
+        if json.byte(i) == ':' && !inside { colons.push(i) }
+    }
+    if colons.is_empty() { return json.clone() }
+    let start = colons[t.pick(colons.len())] + 1
+    let odd: Vec<str> = ["null", "0", "-1", "9223372036854775807", "-9223372036854775808", "99999999999", "1.5e300", "true", "''", "'-7'", "'😀é'", "[]", "{}", "[[]]", "[null,3,{}]", "{'@type':'x'}"]
+    "${json[0..start]}${odd[t.pick(odd.len())]}${json[value_end(json, start)..]}"
+}
+
+/// The end of the value that starts at `start`.
+fn value_end(json: str, start: u64) -> u64 {
+    let depth: u64 = 0
+    let inside = false
+    for i in start..json.len() {
+        let b = json.byte(i)
+        if b == '\'' { inside = !inside }
+        if inside { continue }
+        if b == '{' || b == '[' { depth += 1 }
+        if b == '}' || b == ']' {
+            if depth == 0 { return i }
+            depth -= 1
+        }
+        if b == ',' && depth == 0 { return i }
+    }
+    json.len()
+}
+
+fn any_chat(mut t: std.Tape) -> str {
+    let all: Vec<str> = ["telegram:5", "telegram:-6", "telegram:0", "slack:5", "", "telegram:-9223372036854775808"]
+    all[t.pick(all.len())].clone()
+}
+
+fn any_id(mut t: std.Tape) -> str {
+    let all: Vec<str> = ["telegram:5:9", "telegram:-6:100", "telegram:5:", "telegram:0:0", "x", "telegram:5:9223372036854775807"]
+    all[t.pick(all.len())].clone()
+}
+
+fn any_topic(mut t: std.Tape) -> Option<tw.Topic> {
+    match t.pick(4) { 0 => .Some(.Forum(t.pick(4).to_i64())), 1 => .Some(.Thread(3)), _ => .None }
+}
+
+/// `request` is a new number: the answer must have it.
+fn any_command(mut t: std.Tape, request: u64) -> tw.Command {
+    let conversation = any_chat(mut t)
+    let message = any_id(mut t)
+    let topic = any_topic(mut t)
+    match t.pick(20) {
+        0 | 1 | 2 => .SendText { conversation, topic, body: t.utf8(6), request, reply_to: .Some(message) }
+        3 | 4 => .SendMedia { conversation, topic, files: photos(t.pick(24)), caption: t.utf8(4), request }
+        5 => .Resend { conversation, message, request }
+        6 | 7 => .Search { conversation: if t.bool() { .None } else { .Some(conversation) }, query: t.utf8(4), request }
+        8 => .OpenChat(conversation)
+        9 => .OpenTopic { conversation, topic: .Forum(t.pick(3).to_i64()) }
+        10 => .LoadOlder { conversation, topic, before: message, cursor: .None }
+        11 => .View { conversation: .Some(conversation), topic }
+        12 => .Edit { conversation, message, body: t.utf8(4) }
+        13 => .Forward { from: conversation, messages: [message], to: any_chat(mut t), topic: if t.bool() { .Chat } else { .New(t.utf8(4)) } }
+        14 => .MarkRead(conversation)
+        15 => .LoadMembers(conversation)
+        16 => .PressButton { conversation, message, data: "QQ==" }
+        17 => .DownloadPhoto { file: t.pick(4).to_i64(), secret: t.bool() }
+        18 => .DownloadVideo(t.pick(4).to_i64())
+        _ => .SetTyping { conversation, topic, typing: true }
+    }
+}
+
+test "odd JSON never traps, and each request has one answer" (seed: u64, mut t: std.Tape) {
+    let r = if t.bool() { forum() } else { chatting() }
+    let expected: Vec<u64> = []
+    let answers: Vec<u64> = []
+    for step in 0..60 {
+        let number = step + 1
+        match t.pick(3) {
+            0 => {
+                let command = any_command(mut t, number)
+                let asks = command is .SendText { .. } || command is .SendMedia { .. } || command is .Resend { .. } || command is .Search { .. }
+                if asks { expected.push(number) }
+                r.ask(move command)
+            }
+            1 => {
+                let line = any_update(mut t)
+                r.td(damage(mut t, line))
+            }
+            _ => if !r.sent.is_empty() {
+                let kind = r.sent[t.pick(r.sent.len())].kind.clone()
+                let answer = any_answer(mut t, kind)
+                let _ = r.reply(kind, damage(mut t, answer))
+            }
+        }
+    }
+    r.ask(.Shutdown)
+    r.state("Closed")
+    let stops: u64 = 0
+    for event in r.told() {
+        match event {
+            .SendAccepted { conversation: _, request } => answers.push(request)
+            .SendRejected { conversation: _, request } => answers.push(request)
+            .Found { request, results: _ } => answers.push(request)
+            .Stopped => stops += 1
+            _ => {}
+        }
+    }
+    answers.sort()
+    assert answers == expected && stops == 1
+}
+
+test "text that is not JSON does nothing" (seed: u64, mut t: std.Tape) {
+    let r = chatting()
+    r.td(t.utf8(40))
+    let line = any_update(mut t)
+    r.wake(.Td(line[0..line.char_start_before(t.pick(line.len()) + 1)].clone()))
+    assert r.told() == []
+}

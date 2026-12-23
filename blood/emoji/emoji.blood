@@ -1,0 +1,95 @@
+namespace emoji
+
+/// The C code of this package. `provide { emoji.Native }` in `main` or in a test.
+pub extern service Native {
+    priv fn paint(text: [u8], px: u32, mut out: [u8]) -> i32 = "thinwire_emoji_draw"
+}
+
+/// `text` as `px` times `px` straight RGBA pixels, or none when no font of the system has it.
+pub fn draw(text: str, px: u32) -> Option<Vec<u8>> needs { Native } {
+    let out = Vec.zeroed_u8(px.to_u64() * px.to_u64() * 4)
+    if Native.paint(text, px, mut out) == 1 { .Some(move out) } else { .None }
+}
+
+/// Scalars that show in color with no selector. Two numbers for each range.
+const COLOR: [u32; 78] = [
+    0x231A, 0x231B, 0x23E9, 0x23EC, 0x23F0, 0x23F0, 0x23F3, 0x23F3, 0x25FD, 0x25FE, 0x2614, 0x2615,
+    0x2648, 0x2653, 0x267F, 0x267F, 0x2693, 0x2693, 0x26A1, 0x26A1, 0x26AA, 0x26AB, 0x26BD, 0x26BE,
+    0x26C4, 0x26C5, 0x26CE, 0x26CE, 0x26D4, 0x26D4, 0x26EA, 0x26EA, 0x26F2, 0x26F3, 0x26F5, 0x26F5,
+    0x26FA, 0x26FA, 0x26FD, 0x26FD, 0x2705, 0x2705, 0x270A, 0x270B, 0x2728, 0x2728, 0x274C, 0x274C,
+    0x274E, 0x274E, 0x2753, 0x2755, 0x2757, 0x2757, 0x2795, 0x2797, 0x27B0, 0x27B0, 0x27BF, 0x27BF,
+    0x2B1B, 0x2B1C, 0x2B50, 0x2B50, 0x2B55, 0x2B55, 0x1F004, 0x1F004, 0x1F0CF, 0x1F0CF, 0x1F18E, 0x1F19A,
+    0x1F1E6, 0x1F202, 0x1F21A, 0x1F64F, 0x1F680, 0x1FAFF,
+]
+
+fn in_color(c: u32) -> bool {
+    if c < 0x231A { return false }
+    let i: u64 = 0
+    while i < COLOR.len() {
+        if c >= COLOR[i] && c <= COLOR[i + 1] { return true }
+        i += 2
+    }
+    false
+}
+
+/// Where the emoji that starts at `at` ends, or none when the text there is not an emoji. An emoji is
+/// one picture: with its skin tone, a flag of two letters, a keycap, and a joined sequence.
+pub fn end_at(text: str, at: u64) -> Option<u64> {
+    if at >= text.len() { return .None }
+    let first = text.byte(at)
+    // Every emoji starts with a letter of three or four bytes, or is a keycap.
+    if first < 0x80 && !(first == '#' || first == '*' || (first >= '0' && first <= '9')) { return .None }
+    let end = at
+    let next = scalar(text, end)
+    if is_region(next.0) {
+        let second = scalar(text, next.1)
+        return if is_region(second.0) { .Some(second.1) } else { .None }
+    }
+    if first < 0x80 {
+        let after = scalar(text, next.1)
+        if after.0 == 0xFE0F { after = scalar(text, after.1) }
+        return if after.0 == 0x20E3 { .Some(after.1) } else { .None }
+    }
+    loop {
+        let base = scalar(text, end)
+        let follow = scalar(text, base.1)
+        let color = (in_color(base.0) && follow.0 != 0xFE0E) || (follow.0 == 0xFE0F && base.0 > 0xA0)
+            || is_tone(follow.0) || (end > at && base.0 > 0x2000)
+        if !color { return if end == at { .None } else { .Some(end) } }
+        end = base.1
+        loop {
+            let mark = scalar(text, end)
+            if !(mark.0 == 0xFE0F || is_tone(mark.0) || mark.0 == 0x20E3 || (mark.0 >= 0xE0020 && mark.0 <= 0xE007F)) { break }
+            end = mark.1
+        }
+        let join = scalar(text, end)
+        if join.0 != 0x200D || join.1 >= text.len() { return .Some(end) }
+        end = join.1
+    }
+}
+
+fn is_region(c: u32) -> bool { c >= 0x1F1E6 && c <= 0x1F1FF }
+
+fn is_tone(c: u32) -> bool { c >= 0x1F3FB && c <= 0x1F3FF }
+
+/// The scalar at `at` and where the next one starts. 0 at the end of the text.
+fn scalar(text: str, at: u64) -> (u32, u64) {
+    if at >= text.len() { return (0, at) }
+    let d = text.decode_char(at)
+    let c: u32 = d.c
+    (c, at + d.len)
+}
+
+/// How many emoji `text` has when it has nothing else and at most `most`, else none.
+pub fn only(text: str, most: u64) -> Option<u64> {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == ' ' && n > 0 { at += 1 }
+        else if end_at(text, at) is .Some(end) && n < most {
+            n += 1
+            at = end
+        } else { return .None }
+    }
+    if n > 0 { .Some(n) } else { .None }
+}

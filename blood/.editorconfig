@@ -1,0 +1,9 @@
+# C and the XML in a Python string line up a continued line with the text above it.
+[*.{c,h,py}]
+indent_size = unset
+
+# A patch stays byte for byte: an empty context line is one space.
+[*.patch]
+indent_size = unset
+indent_style = unset
+trim_trailing_whitespace = false

@@ -1,0 +1,5 @@
+/// `qr`: makes QR codes for the pairing screens.
+Package {
+    name: "qr"
+    test_deps: [Dep { name: "verify" }]
+}

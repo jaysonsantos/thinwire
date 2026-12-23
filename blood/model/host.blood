@@ -1,0 +1,124 @@
+/// The outside world as data. An adapter is a pure state machine: it takes a `Command` or a
+/// `HostEvent`, and it puts `Event`s and `Effect`s into an `Out`. The app runs the effects.
+/// `Event` text and `Effect` data can hold secrets and message text: never write them to a log.
+namespace tw
+
+/// A header of an HTTP request.
+@derive(Eq)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// The parts of a body of type `multipart/form-data`.
+@derive(Eq)
+pub struct FormPart {
+    pub name: str
+    pub text: str = ""
+    /// The path of a file to send in place of `text`.
+    pub path: str = ""
+    pub filename: str = ""
+}
+
+/// An HTTP request. The answer is `HostEvent.Http` with the same `id`.
+@derive(Eq)
+pub struct Request {
+    pub id: u64
+    pub method: str = "GET"
+    pub url: str
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+    pub form: Vec<FormPart> = []
+    /// Writes the body of the answer to this file (mode 0600), not to the event.
+    pub save_as: str = ""
+    /// A longer answer fails.
+    pub max_bytes: u64 = 16777216
+    /// Refuses each address that is not public, also after a redirect.
+    pub public_only: bool = false
+    pub redirects: u32 = 0
+    pub timeout_ms: u32 = 30000
+}
+
+/// Something that an adapter wants the host to do.
+@derive(Eq)
+pub enum Effect {
+    /// Starts TDLib for this account. Its lines come as `HostEvent.Td`.
+    TdOpen
+    TdSend { json: str }
+    Http { request: Request }
+    WsOpen { id: u64, url: str }
+    WsSend { id: u64, text: str }
+    WsClose { id: u64 }
+    /// Starts the helper program of this account with pipes on its stdin and stdout.
+    HelperStart
+    /// One line, with no line end.
+    HelperLine { line: str }
+    /// Closes stdin of the helper.
+    HelperClose
+    HelperKill
+    /// Sends `HostEvent.Timer { id }` one time. The same `id` replaces the timer before.
+    Timer { id: u64, after_ms: u64 }
+    SecretGet { name: str }
+    SecretSet { name: str, value: str }
+    SecretDelete { name: str }
+    /// Makes a secret of 32 random bytes, as 64 hex digits, and stores it. The answer is
+    /// `HostEvent.Secret`, with `denied` when the keychain did not store it.
+    SecretMake { name: str }
+    /// Listens on `127.0.0.1` for one browser redirect.
+    LoopbackOpen { port: u16 }
+    LoopbackClose
+    OpenUrl { url: str }
+    /// Deletes files or folders below the data folder of this account.
+    Delete { paths: Vec<str> }
+    Rename { from: str, to: str }
+    /// Reads a file below the data folder and deletes it. The answer is `HostEvent.FileTaken`.
+    TakeFile { path: str }
+}
+
+/// Something that happened outside, for one account.
+@derive(Eq)
+pub enum HostEvent {
+    /// The host is ready for this account.
+    Start { data_dir: str, cache_dir: str }
+    Td { json: str }
+    Http { id: u64, status: u32, headers: Vec<Header>, body: Vec<u8> }
+    /// The request had no answer. `error` has no address in it.
+    HttpFailed { id: u64, error: str }
+    WsOpened { id: u64 }
+    WsText { id: u64, text: str }
+    WsClosed { id: u64 }
+    HelperStarted
+    HelperMissing
+    HelperLine { line: str }
+    HelperExited { code: i32 }
+    Timer { id: u64 }
+    /// `value` is none when the keychain has no such secret. `denied` says that it did not answer.
+    Secret { name: str, value: Option<str>, denied: bool }
+    SecretStored { name: str, ok: bool }
+    /// The path and query of the browser redirect.
+    Loopback { target: str }
+    LoopbackFailed
+    Renamed { ok: bool }
+    /// `bytes` is empty when the file did not open.
+    FileTaken { path: str, bytes: Vec<u8> }
+}
+
+/// What an adapter puts out in one step.
+pub struct Out {
+    pub events: Vec<Event> = []
+    pub effects: Vec<Effect> = []
+}
+
+pub fn Out.new() -> Out { Out {} }
+
+/// Tells the core.
+pub fn Out.tell(mut out: Out, move event: Event) { out.events.push(move event) }
+
+/// Asks the host.
+pub fn Out.run(mut out: Out, move effect: Effect) { out.effects.push(move effect) }
+
+/// Takes the events and leaves none.
+pub fn Out.take_events(mut out: Out) -> Vec<Event> { std.mem.replace(mut out.events, []) }
+
+/// Takes the effects and leaves none.
+pub fn Out.take_effects(mut out: Out) -> Vec<Effect> { std.mem.replace(mut out.effects, []) }

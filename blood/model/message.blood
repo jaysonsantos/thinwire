@@ -1,0 +1,201 @@
+/// Chats, topics, and messages.
+namespace tw
+
+/// A row of the chat list.
+@derive(Eq)
+pub struct Conversation {
+    pub id: str
+    pub title: str
+    /// The other person of a one-to-one chat.
+    pub participant: str = ""
+    pub preview: str = ""
+    pub unread: u32 = 0
+    /// The rank of the protocol. Higher is nearer to the top. 0 has no rank.
+    pub order: i64 = 0
+    /// Unix seconds of the newest message, or 0.
+    pub last_at: i64 = 0
+    pub group: bool = false
+    pub writable: bool = true
+    /// A row that says why there are no chats. It does not open.
+    pub placeholder: bool = false
+    /// Muted at the protocol.
+    pub muted: bool = false
+    pub topics: bool = false
+    pub avatar: Avatar = Avatar {}
+}
+
+/// What the protocol says about a chat: the line under its name.
+@derive(Copy, Eq, Show)
+pub enum ChatStatus {
+    Online
+    LastSeen(i64)
+    Recently
+    LastWeek
+    LastMonth
+    LongAgo
+    Bot
+    Members(u32)
+    Subscribers(u32)
+}
+
+/// A person of a group, for the "@" list.
+@derive(Eq)
+pub struct Member {
+    pub name: str
+    pub handle: Option<str> = .None
+}
+
+/// The text that mentions this person.
+pub fn Member.mention(m: Member) -> str {
+    match m.handle {
+        .Some(handle) => "@$handle"
+        .None => "@${m.name}"
+    }
+}
+
+/// A topic of a chat. A forum topic takes forwards. A thread does not.
+@derive(Copy, Eq, Show, Hash)
+pub enum Topic {
+    Forum(i64)
+    Thread(i64)
+}
+
+/// The number that the protocol gives the topic.
+pub fn Topic.number(t: Topic) -> i64 {
+    match t { .Forum(id) => id, .Thread(id) => id }
+}
+
+/// The key of a topic mute in the settings.
+pub fn topic_mute_id(conversation: str, topic: Topic) -> str {
+    match topic {
+        .Forum(id) => "$conversation#forum:$id"
+        .Thread(id) => "$conversation#thread:$id"
+    }
+}
+
+/// A row of the topic list of a chat.
+@derive(Eq)
+pub struct ChatTopic {
+    pub conversation: str
+    pub topic: Topic
+    pub name: str
+    pub unread: u32 = 0
+    pub last_at: i64 = 0
+    pub general: bool = false
+    pub hidden: bool = false
+    pub closed: bool = false
+    pub muted: bool = false
+}
+
+/// The state of an own message.
+@derive(Copy, Eq, Show)
+pub enum Delivery {
+    Sent
+    Pending
+    Failed
+    Read
+}
+
+/// `Read` when the other side read up to `last_read` or later, else `delivery`.
+pub fn Delivery.with_read(delivery: Delivery, id: i64, last_read: i64) -> Delivery {
+    if delivery is .Sent && last_read > 0 && id > 0 && id <= last_read { .Read } else { delivery }
+}
+
+/// Whether a message is from a page of the history or came now.
+@derive(Copy, Eq, Show)
+pub enum Arrival {
+    History
+    Live
+}
+
+/// The message that a reply answers, when it is not loaded.
+@derive(Eq)
+pub struct Quote {
+    pub sender: str
+    pub text: str
+}
+
+/// An emoji under a message.
+@derive(Eq)
+pub struct Reaction {
+    pub emoji: str
+    pub count: u32
+    pub mine: bool = false
+    /// The other people who chose it, as far as the protocol names them.
+    pub names: Vec<str> = []
+}
+
+/// "You, Ada and 2 more", or none when nobody has a name.
+pub fn Reaction.people(r: Reaction) -> Option<str> {
+    let people: Vec<str> = []
+    if r.mine { people.push("You") }
+    for name in r.names { people.push(name.clone()) }
+    if people.is_empty() { return .None }
+    let line = std.text.join(people, ", ")
+    let named = people.len()
+    if r.count.to_u64() > named { line.push(" and ${r.count.to_u64() - named} more") }
+    .Some(line)
+}
+
+/// Sets or clears the own reaction `emoji`. With `one`, another own reaction goes away.
+pub fn toggle_reaction(mut reactions: Vec<Reaction>, emoji: str, add: bool, one: bool) {
+    let found = false
+    for r in mut reactions {
+        if r.emoji == emoji {
+            found = true
+            if add && !r.mine {
+                r.mine = true
+                r.count += 1
+            } else if !add && r.mine {
+                r.mine = false
+                r.count -= if r.count > 0 { 1 } else { 0 }
+            }
+        } else if add && one && r.mine {
+            r.mine = false
+            r.count -= if r.count > 0 { 1 } else { 0 }
+        }
+    }
+    if add && !found { reactions.push(Reaction { emoji: emoji.clone(), count: 1, mine: true }) }
+    reactions.retain { r => r.count > 0 }
+}
+
+/// A message of a thread.
+@derive(Eq)
+pub struct Message {
+    pub conversation: str
+    pub id: str
+    pub sender: str
+    pub body: str
+    pub outbound: bool = false
+    pub delivery: Delivery = .Sent
+    /// Unix seconds.
+    pub sent_at: i64 = 0
+    pub arrival: Arrival = .History
+    pub topic: Option<Topic> = .None
+    pub links: Vec<Link> = []
+    pub photo: Option<Photo> = .None
+    pub audio: Option<Audio> = .None
+    pub video: Option<Video> = .None
+    pub file: Option<File> = .None
+    pub reactions: Vec<Reaction> = []
+    pub reply_to: Option<str> = .None
+    pub quote: Option<Quote> = .None
+    pub edited: bool = false
+    pub keyboard: Option<Keyboard> = .None
+    pub preview: Option<Preview> = .None
+}
+
+/// A message that a search found.
+@derive(Eq)
+pub struct Found {
+    pub conversation: str
+    pub message: str
+    pub topic: Option<Topic> = .None
+    pub sender: str
+    pub outbound: bool = false
+    pub sent_at: i64 = 0
+    pub text: str
+}
+
+/// The most messages of one search answer.
+pub const FOUND_LIMIT: u64 = 50

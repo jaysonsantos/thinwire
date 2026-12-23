@@ -1,0 +1,131 @@
+/// The program.
+namespace desk
+
+/// The folder with the fonts and the pictures of the program: beside the program, or from the environment.
+fn assets_folder() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("THINWIRE_ASSETS") is .Some(folder) { return folder }
+    let program = std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => return "build/assets" }
+    let folder = program.rfind("/") catch { std.NotFound {} => return "build/assets" }
+    "${program[0..folder]}/assets"
+}
+
+pub fn main() -> u8 needs { std.os.Libc } {
+    provide { std.sys.Host, host.Native, ui.WindowHost, emoji.Native } {
+        let args = arguments()
+        if !args.is_empty() && args[0] == "--shot" { return shots(args) }
+        if !args.is_empty() && args[0] == "--walk" { return walk(args) }
+        if args.len() == 2 && args[0] == "--demo" { return run_app(args[1]) }
+        match control.parse_args(args) {
+            .App => run_app("")
+            .Run { invocation } => run_command(invocation)
+            .Wrong { text } => {
+                std.sys.Stdio.eprintln(text)
+                2
+            }
+        }
+    }
+}
+
+fn arguments() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        out.push(a.clone())
+        i += 1
+    }
+    out
+}
+
+// region: the command line
+
+/// Runs a command: it asks the thinwire that runs, and it opens no window.
+fn run_command(run: control.Invocation) -> u8 needs { std.sys.Host, host.Native } {
+    let lock = if run.instance.is_empty() { default_lock() } else { run.instance.clone() }
+    if lock.is_empty() && !(run.action is .Help) {
+        std.sys.Stdio.eprintln(control.NO_FOLDER)
+        return 1
+    }
+    match run.action {
+        .Help => {
+            print(control.USAGE)
+            0
+        }
+        .Ask { command, file } => {
+            let result = ask_app(lock, command)
+            let offsets = [offset_of(at) for at in control.times(result)]
+            let shown = control.show(result, run.json, file, offsets)
+            if !shown.path.is_empty() {
+                std.sys.Fs.write_atomic(shown.path, shown.bytes) catch { e => shown = control.not_written(shown.path.clone(), "$e") }
+            }
+            if !shown.out.is_empty() { print(shown.out) }
+            if !shown.err.is_empty() { std.sys.Stdio.eprintln(shown.err) }
+            shown.code
+        }
+        .Mcp => {
+            serve_mcp(lock)
+            0
+        }
+    }
+}
+
+fn print(text: str) needs { std.sys.Stdio } {
+    let line = text.clone()
+    line.push("\n")
+    // A closed pipe ends the output. There is nobody to tell.
+    let _ = try std.sys.Stdio.write_out_or_broken_pipe(line)
+}
+
+/// The lock file of the usual data folder, as the host names it.
+fn default_lock() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if !base.starts_with("/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { return "" }
+        base = std.path.join(home, ".local/share")
+    }
+    std.path.join(base, "thinwire-blood/instance.lock")
+}
+
+fn ask_app(lock: str, command: control.Command) -> Result<control.Reply, control.AskError> needs { host.Native } {
+    let line = host.ask_control(lock, control.request_line(command)) catch {
+        host.AskError.NotRunning => return .Err(.NotRunning)
+        host.AskError.NoReply => return .Err(.Ended)
+    }
+    control.parse_reply(line)
+}
+
+/// The seconds of the local time after UTC.
+fn offset_of(at: i64) -> i64 needs { std.sys.Clock } {
+    let .Some(t) = local(at) else { return 0 }
+    std.time.days_from_civil(t.date) * 86_400 + t.time.hour.to_i64() * 3600 + t.time.minute.to_i64() * 60 + t.time.second.to_i64() - at
+}
+
+/// The MCP server on stdin and stdout. It ends with its input.
+fn serve_mcp(lock: str) needs { std.sys.Stdio, host.Native } {
+    let input = std.bytes.Bytes.new()
+    let line: Vec<u8> = []
+    loop {
+        input.clear()
+        let got = std.sys.Stdio.read_in(mut input) catch { std.sys.IoError { .. } => 0 }
+        for b in input.view_of() {
+            if b == '\n' {
+                answer_mcp(lock, std.text.from_utf8_lossy(line))
+                line.clear()
+            } else { line.push(b) }
+        }
+        if got == 0 {
+            if !line.is_empty() { answer_mcp(lock, std.text.from_utf8_lossy(line)) }
+            return
+        }
+    }
+}
+
+fn answer_mcp(lock: str, line: str) needs { std.sys.Stdio, host.Native } {
+    match control.mcp_line(line) {
+        .Quiet => ()
+        .Say { line } => print(line)
+        .Ask { id, command } => print(control.mcp_answer(id, ask_app(lock, command)))
+    }
+}
+
+// endregion

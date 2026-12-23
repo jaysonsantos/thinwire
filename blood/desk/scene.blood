@@ -1,0 +1,148 @@
+/// What one frame shows: groups of fills, texts, pictures, and icons, and the zones that take the
+/// pointer. The layout writes a scene, `Scene.draw` gives it to `pkg/ui`, and the pointer, the
+/// keyboard, and the command line read its zones. So a click and a picture never disagree.
+namespace desk
+
+@derive(Copy)
+struct TextMark {
+    at: ui.Rect
+    start: u64
+    end: u64
+    size: f32
+    face: u8
+    ink: ui.Color
+    align: ui.TextAlign
+}
+
+@derive(Copy)
+enum Sprite {
+    Pic { at: ui.Rect, place: u64, opacity: f32 }
+    /// A frame of a video.
+    Live { at: ui.Rect, image: ui.ImageId }
+    Icon { at: ui.Rect, icon: Icon, size: f32, ink: ui.Color }
+}
+
+/// Things that lie on one level: the fills first, then the texts, then the pictures and icons.
+pub struct Group {
+    clip: ui.Rect
+    fills: Vec<ui.PaintRect> = []
+    texts: Vec<TextMark> = []
+    sprites: Vec<Sprite> = []
+}
+
+/// What a zone is, for the command line.
+@derive(Copy, Eq)
+pub enum Role {
+    Button
+    Toggle(bool)
+    Field
+    Label
+    /// Takes the pointer and has no name in the list.
+    Back
+}
+
+/// A part of the window that takes the pointer.
+pub struct Zone {
+    at: ui.Rect
+    act: Act
+    /// The act of a right click.
+    menu: Act
+    name: str
+    role: Role
+    /// The pane that the zone belongs to: 0 is none, 1 is the left one, and 2 is the right one.
+    pane: u8
+    enabled: bool = true
+}
+
+/// The text of a message, to find the letter under the pointer.
+struct TextZone { at: ui.Rect, message: str, para: u64, pane: u8 }
+
+/// The words that show after the pointer rests on a place.
+struct Tip { at: ui.Rect, text: str }
+
+/// A part that takes the wheel.
+struct ScrollZone { at: ui.Rect, area: Area }
+
+pub struct Scene {
+    groups: Vec<Group> = []
+    bytes: str = ""
+    zones: Vec<Zone> = []
+    texts: Vec<TextZone> = []
+    tips: Vec<Tip> = []
+    areas: Vec<ScrollZone> = []
+}
+
+fn Scene.clear(mut s: Scene) {
+    s.groups.clear()
+    s.zones.clear()
+    s.texts.clear()
+    s.tips.clear()
+    s.areas.clear()
+    s.bytes = ""
+}
+
+fn inside(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+/// The part of `a` that is in `b`.
+fn meet(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let x = std.f32.max(a.x, b.x)
+    let y = std.f32.max(a.y, b.y)
+    let w = std.f32.max(std.f32.min(a.x + a.w, b.x + b.w) - x, 0.0)
+    let h = std.f32.max(std.f32.min(a.y + a.h, b.y + b.h) - y, 0.0)
+    ui.Rect.new(x, y, w, h)
+}
+
+fn shrink(r: ui.Rect, x: f32, y: f32) -> ui.Rect { ui.Rect.new(r.x + x, r.y + y, std.f32.max(r.w - 2.0 * x, 0.0), std.f32.max(r.h - 2.0 * y, 0.0)) }
+
+/// The top zone under a point.
+fn Scene.zone_at(s: Scene, x: f32, y: f32) -> Option<u64> {
+    let i = s.zones.len()
+    while i > 0 {
+        i -= 1
+        if inside(s.zones[i].at, x, y) { return .Some(i) }
+    }
+    .None
+}
+
+fn Group.drawn(g: Group) -> bool { !g.fills.is_empty() || !g.texts.is_empty() || !g.sprites.is_empty() }
+
+/// Gives the scene to the view. Each group is a box with its clip, and its marks are local to it.
+fn Scene.draw(s: Scene, pics: Pics, mut v: ui.View<Msg>) {
+    for i in 0..s.groups.len() { s.groups[i].draw(i, s.bytes, pics, mut v) }
+}
+
+fn Group.draw(g: Group, ix: u64, bytes: str, pics: Pics, mut v: ui.View<Msg>) {
+    let c = g.clip
+    if !g.drawn() || c.w <= 0.0 || c.h <= 0.0 { return }
+    let place = ui.Box { w: fixed(c.x + c.w), h: fixed(c.y + c.h), pad: insets(c.x, c.y, 0.0, 0.0) }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack_ix(ix, place) { mut v =>
+        v.stack("g", ui.Box { w: fixed(c.w), h: fixed(c.h), style: clip }) { mut v =>
+            for f in g.fills { let _ = v.paint_rect(ui.PaintRect { at: f.at.offset(-c.x, -c.y), ..f }) }
+            for t in g.texts {
+                let mark = ui.PaintText { at: t.at.offset(-c.x, -c.y), color: t.ink, font: ui.Font { align: t.align, ..font(t.size, t.face) } }
+                let _ = v.paint_text(bytes[t.start..t.end], mark)
+            }
+            for j in 0..g.sprites.len() { g.sprites[j].draw(j, c, pics, mut v) }
+        }
+    }
+}
+
+fn Sprite.draw(p: Sprite, ix: u64, clip: ui.Rect, pics: Pics, mut v: ui.View<Msg>) {
+    let at = match p { .Pic { at, .. } => at, .Live { at, .. } => at, .Icon { at, .. } => at }
+    let (x, y) = (at.x - clip.x, at.y - clip.y)
+    // A pad cannot be negative, so a picture that starts out of view hangs on the end of its box.
+    let place = ui.Box { w: fixed(std.f32.max(x + at.w, 0.0)), h: fixed(std.f32.max(y + at.h, 0.0)), align: .End, justify: .End }
+    v.row_ix(ix, place) { mut v =>
+        match p {
+            .Live { at, image } => v.image("p", ui.Size { w: at.w, h: at.h }, image)
+            .Pic { at, place, opacity } => {
+                let style = v.style(ui.Style { opacity })
+                v.image_styled("p", ui.Size { w: at.w, h: at.h }, pics.all[place].id, style)
+            }
+            .Icon { at, icon, size, ink } => {
+                v.canvas_static("i", ui.Size { w: at.w, h: at.h }) { mut c => draw_icon(mut c, icon, at.w, at.h, size, ink) }
+            }
+        }
+    }
+}

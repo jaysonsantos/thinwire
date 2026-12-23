@@ -1,0 +1,62 @@
+/// The files of the app: the settings, the chats muted in thinwire, and the list of the saved
+/// Telegram sessions. No file has a secret or a message.
+namespace desk
+
+const SETTINGS_FILE: str = "settings.toml"
+const MUTES_FILE: str = "muted_chats"
+const SESSIONS_FILE: str = "telegram_sessions"
+const FILE_LIMIT: u64 = 1024 * 1024
+
+fn Wires.settings_path(w: Wires) -> str needs { host.Native } { std.path.join(w.h.folders().config, SETTINGS_FILE) }
+
+fn text_file(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(read_file(path)) }
+
+/// Reads the files. Gives the mutes, and keeps the rest.
+fn Wires.load(mut w: Wires) -> prefs.Mutes needs { host.Native, std.sys.Fs } {
+    w.prefs = prefs.read(text_file(w.settings_path()))
+    let data = w.h.folders().data
+    let mutes = prefs.read_mutes(read_file(std.path.join(data, MUTES_FILE)))
+    w.mutes = prefs.write_mutes(mutes)
+    w.saved = sessions_of(text_file(std.path.join(data, SESSIONS_FILE)))
+    mutes
+}
+
+/// The accounts of the sessions file, one on each line.
+fn sessions_of(text: str) -> Vec<tw.Account> {
+    let out: Vec<tw.Account> = []
+    for line in text.lines() {
+        if tw.Account.parse(line.trim()) is .Some(account) && account.kind is .Telegram && !out.contains(account) { out.push(account) }
+    }
+    out
+}
+
+/// Writes each file whose content changed.
+fn Wires.save(mut w: Wires, c: core.Core) needs { host.Native, std.sys.Fs, std.sys.Stdio } {
+    if c.prefs != w.prefs {
+        let path = w.settings_path()
+        let text = prefs.write(text_file(path), c.prefs)
+        // A write that fails tries again at the next change, not each second.
+        w.prefs = c.prefs.clone()
+        put_file(path, text)
+    }
+    let data = w.h.folders().data
+    let mutes = prefs.write_mutes(c.mutes)
+    if mutes != w.mutes {
+        put_file(std.path.join(data, MUTES_FILE), mutes)
+        w.mutes = move mutes
+    }
+    if c.saved != w.saved {
+        w.saved = c.saved.clone()
+        put_file(std.path.join(data, SESSIONS_FILE), std.text.join([a.key() for a in c.saved], "\n"))
+    }
+}
+
+fn put_file(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.write_atomic(path, text) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("A settings file was not written.") }
+}
+
+test "the sessions file keeps only Telegram accounts, one time each" {
+    let list = sessions_of("telegram\ntelegram#2\nwhatsapp\n\ntelegram\nnope")
+    assert list.len() == 2
+    assert list[1].key() == "telegram#2"
+}

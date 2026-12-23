@@ -1,0 +1,208 @@
+/// The pen of the layout: it measures and writes the scene.
+namespace desk
+
+pub struct Painter {
+    ink: Ink = Ink {}
+    pics: Pics = Pics {}
+    scene: Scene = Scene {}
+    pal: Pal = Pal.dark()
+    /// Pixels for each point.
+    scale: f32 = 1.0
+    assets: str = ""
+    clip: ui.Rect = ui.Rect.zero()
+    /// The pane that the layout draws now, for its zones.
+    pane: u8 = 0
+    /// The act under the pointer, the act of the pressed button, and the act with the keyboard focus.
+    hover: Option<Act> = .None
+    pressed: Option<Act> = .None
+    focus: Option<Act> = .None
+    focus_shown: bool = false
+    /// Nothing draws: the layout only measures.
+    quiet: bool = false
+    /// The right click of each zone that has none of its own.
+    menu: Act = .Nothing
+    /// What the visible parts need, such as a photo to download.
+    wants: Vec<core.Intent> = []
+}
+
+/// The next things lie over everything before, and only `clip` of them shows.
+fn Painter.group(mut p: Painter, clip: ui.Rect) {
+    p.clip = clip
+    p.scene.groups.push(Group { clip })
+}
+
+/// The next things lie over the things of this group.
+fn Painter.lift(mut p: Painter) {
+    let clip = p.clip
+    p.group(clip)
+}
+
+fn Painter.last(p: Painter) -> u64 { p.scene.groups.len() - 1 }
+
+fn Painter.seen(p: Painter, at: ui.Rect) -> bool {
+    !p.quiet && at.x < p.clip.x + p.clip.w && at.x + at.w > p.clip.x && at.y < p.clip.y + p.clip.h && at.y + at.h > p.clip.y
+}
+
+fn Painter.fill(mut p: Painter, at: ui.Rect, fill: ui.Color, radius: f32) { p.frame(at, fill, radius, 0.0, ui.Color.clear()) }
+
+fn Painter.frame(mut p: Painter, at: ui.Rect, fill: ui.Color, radius: f32, border_w: f32, border: ui.Color) {
+    if !p.seen(at) { return }
+    let i = p.last()
+    let round = std.f32.min(radius, std.f32.min(at.w, at.h) / 2.0)
+    p.scene.groups[i].fills.push(ui.PaintRect { at, fill, radius: round, border_w, border_color: border })
+}
+
+fn Painter.keep_text(mut p: Painter, text: view str) -> (u64, u64) {
+    let start = p.scene.bytes.len()
+    p.scene.bytes.push(text)
+    (start, p.scene.bytes.len())
+}
+
+/// One line in the box `at`. A text that is too long ends with an ellipsis.
+fn Painter.text(mut p: Painter, at: ui.Rect, text: view str, size: f32, face: u8, ink: ui.Color, align: ui.TextAlign) {
+    if text.is_empty() || !p.seen(at) { return }
+    let (start, end) = p.keep_text(text)
+    let i = p.last()
+    p.scene.groups[i].texts.push(TextMark { at, start, end, size, face, ink, align })
+}
+
+fn one_line(text: view str) -> str {
+    let own = text.to_owned()
+    if own.contains("\n") { own.replace("\n", " ") } else { own }
+}
+
+/// One line that starts at `x`, `y` and is `room` wide at most, with its emoji in color. Gives its width.
+fn Painter.label(mut p: Painter, x: f32, y: f32, room: f32, text: view str, size: f32, face: u8, ink: ui.Color) -> f32 needs { ui.WindowHost } {
+    if room <= 0.0 { return 0.0 }
+    let h = line_h(size)
+    if is_ascii(text) && !text.contains("\n") {
+        let w = std.f32.min(p.ink.width(text, size, face) + 1.0, room)
+        p.text(ui.Rect.new(x, y, w, h), text, size, face, ink, .Left)
+        return w
+    }
+    p.mixed_label(x, y, room, one_line(text), size, face, ink)
+}
+
+/// `label` for a text with emoji or with letters outside ASCII.
+fn Painter.mixed_label(mut p: Painter, x: f32, y: f32, room: f32, move flat: str, size: f32, face: u8, ink: ui.Color) -> f32 needs { ui.WindowHost } {
+    let h = line_h(size)
+    let i = p.ink.lines(flat, size, face, 100_000.0)
+    let used: f32 = 0.0
+    for r in 0..p.ink.paras[i].runs.len() {
+        let run = p.ink.paras[i].runs[r]
+        if run.x >= room { break }
+        if run.emoji {
+            if run.x + run.w > room { break }
+            p.emoji(ui.Rect.new(x + run.x, y, run.w, h), flat[run.start..run.end], size)
+            used = run.x + run.w
+        } else {
+            let w = std.f32.min(run.w + 1.0, room - run.x)
+            p.text(ui.Rect.new(x + run.x, y, w, h), flat[run.start..run.end], size, face, ink, .Left)
+            used = run.x + w
+        }
+    }
+    used
+}
+
+/// The width that `label` takes.
+fn Painter.label_w(mut p: Painter, text: view str, size: f32, face: u8) -> f32 needs { ui.WindowHost } {
+    if is_ascii(text) { return p.ink.width(text, size, face) }
+    let i = p.ink.lines(text, size, face, 100_000.0)
+    p.ink.paras[i].last_w
+}
+
+/// One emoji in the middle of `at`, `size` points high as a letter is.
+fn Painter.emoji(mut p: Painter, at: ui.Rect, text: view str, size: f32) {
+    if !p.seen(at) { return }
+    let side = std.f32.round(size * 1.2 * p.scale) / p.scale
+    let px = (side * p.scale).to_u32()
+    let place = p.pics.place(hash_of(0x656d6f6a69, text), px, px, 0) { .Emoji(text.to_owned()) }
+    let x = std.f32.round((at.x + (at.w - side) / 2.0) * p.scale) / p.scale
+    let y = std.f32.round((at.y + (at.h - side) / 2.0) * p.scale) / p.scale
+    if p.pics.ready(place) {
+        let i = p.last()
+        p.scene.groups[i].sprites.push(.Pic { at: ui.Rect.new(x, y, side, side), place, opacity: 1.0 })
+    }
+}
+
+/// The lines of paragraph `i`, from `x`, `y`.
+fn Painter.para(mut p: Painter, x: f32, y: f32, i: u64, text: view str, ink: ui.Color, link: ui.Color) {
+    let (size, face, h) = (p.ink.paras[i].size, p.ink.paras[i].face, p.ink.paras[i].line_h)
+    for r in 0..p.ink.paras[i].runs.len() {
+        let run = p.ink.paras[i].runs[r]
+        let at = ui.Rect.new(x + run.x, y + run.line.to_f32() * h, run.w, h)
+        if !p.seen(at) { continue }
+        let part = text[run.start..run.end]
+        if run.emoji {
+            p.emoji(at, part, size)
+            continue
+        }
+        let color = if run.link is .Some(_) { link } else { ink }
+        p.text(ui.Rect.new(at.x, at.y, at.w + size, h), part, size, face, color, .Left)
+        if run.link is .Some(_) { p.fill(ui.Rect.new(at.x, at.y + h - 2.5, at.w, 1.0), link.with_alpha(link.a * 0.6), 0.0) }
+    }
+}
+
+fn Painter.icon(mut p: Painter, at: ui.Rect, icon: Icon, size: f32, ink: ui.Color) {
+    if !p.seen(at) { return }
+    if icon is .PlayBadge {
+        // The disc lies over the picture and under the mark.
+        p.lift()
+        p.fill(ui.Rect.new(at.x + (at.w - size) / 2.0, at.y + (at.h - size) / 2.0, size, size), black(0.59), size / 2.0)
+    }
+    let i = p.last()
+    p.scene.groups[i].sprites.push(.Icon { at, icon, size, ink })
+}
+
+/// A picture that fills `at`, or nothing until it is ready. `true` when it shows.
+fn Painter.pic(mut p: Painter, at: ui.Rect, key: u64, radius: f32, made: () -> Source) -> bool {
+    if !p.seen(at) { return true }
+    let w = std.f32.max(std.f32.round(at.w * p.scale), 1.0).to_u32()
+    let h = std.f32.max(std.f32.round(at.h * p.scale), 1.0).to_u32()
+    let place = p.pics.place(key, w, h, std.f32.round(radius * p.scale).to_u32(), made)
+    if !p.pics.ready(place) { return false }
+    let i = p.last()
+    p.scene.groups[i].sprites.push(.Pic { at, place, opacity: 1.0 })
+    true
+}
+
+/// A picture file of the program.
+fn Painter.asset(mut p: Painter, at: ui.Rect, name: view str, radius: f32) {
+    let path = "${p.assets}/$name.png"
+    let _ = p.pic(at, hash_of(1, path), radius) { .File(path.clone()) }
+}
+
+/// A frame of a video.
+fn Painter.live(mut p: Painter, at: ui.Rect, image: ui.ImageId) {
+    if !p.seen(at) || image == ui.ImageId.none() { return }
+    let i = p.last()
+    p.scene.groups[i].sprites.push(.Live { at, image })
+}
+
+/// The words for a pointer that rests on `at`.
+fn Painter.tip(mut p: Painter, at: ui.Rect, text: view str) {
+    if text.is_empty() || !p.seen(at) { return }
+    p.scene.tips.push(Tip { at: meet(at, p.clip), text: text.to_owned() })
+}
+
+/// The act is under the pointer, or has the keyboard focus.
+fn Painter.hot(p: Painter, act: Act) -> bool { p.hover is .Some(h) && h == act }
+
+fn Painter.focused(p: Painter, act: Act) -> bool { p.focus is .Some(f) && f == act }
+
+/// A part that takes the pointer.
+fn Painter.zone(mut p: Painter, at: ui.Rect, move act: Act, name: view str, role: Role) {
+    let menu = p.menu.clone()
+    p.zone_with(at, move act, move menu, name, role, true)
+}
+
+fn Painter.zone_with(mut p: Painter, at: ui.Rect, move act: Act, move menu: Act, name: view str, role: Role, enabled: bool) {
+    if p.quiet { return }
+    let seen = meet(at, p.clip)
+    if seen.w <= 0.0 || seen.h <= 0.0 { return }
+    if p.focus_shown && enabled && !(role is .Field | .Back) && p.focused(act) {
+        p.lift()
+        p.frame(shrink(at, 1.0, 1.0), ui.Color.clear(), R_CONTROL, 2.0, p.pal.accent)
+    }
+    p.scene.zones.push(Zone { at: seen, act: move act, menu: move menu, name: name.to_owned(), role, pane: p.pane, enabled })
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "telegram"
+    deps: [Dep { name: "tw" }]
+    test_deps: [Dep { name: "verify" }]
+}

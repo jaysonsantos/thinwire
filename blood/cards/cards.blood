@@ -1,0 +1,248 @@
+/// The cards of web links that the app makes itself, for a message whose protocol sent no card.
+/// The first question for an address starts a fetch of its page, or of the oEmbed answer of a video
+/// site, and then of its picture. The answer stays in memory, also a failure, so a redraw does not
+/// fetch again.
+///
+/// A fetch shows the IP address of the user to the site: ask only when the setting is on.
+/// No text of this package is for a log.
+namespace cards
+
+const KEEP: u64 = 256
+const WAITING: u64 = 16
+const WORKERS: u64 = 2
+const REDIRECTS: u64 = 5
+/// The time of a request with its redirects.
+const REQUEST_MS: i64 = 10000
+/// The tags are at the start of a page: the rest of a longer page is not read.
+const PAGE_READ: u64 = 1048576
+const PAGE_MAX: u64 = 4194304
+const IMAGE_MAX: u64 = 5242880
+/// The longest side of the picture of a card: twice the width of the card.
+const PICTURE_SIDE: u32 = 720
+const PICTURE_PIXELS: u64 = 16000000
+const PICTURE_QUALITY: u32 = 82
+
+/// The link of a message whose card the app makes: the first web link of a text with no card and no
+/// media. Telegram makes a card for each link that it can, so there it is none.
+pub fn wanted(kind: tw.Kind, m: tw.Message) -> Option<str> {
+    if kind is .Telegram || m.preview is .Some(_) || m.photo is .Some(_) || m.video is .Some(_) || m.audio is .Some(_) || m.file is .Some(_) { return .None }
+    for link in m.links {
+        if link.target is .Web(url) {
+            if web(url) is .Some(_) { return .Some(url.clone()) }
+        }
+    }
+    .None
+}
+
+enum Stage {
+    Page { agent: str }
+    OEmbed
+    Picture { agent: str, card: tw.Preview }
+}
+
+/// A fetch that runs.
+struct Job {
+    id: u64
+    /// The address of the message.
+    url: str
+    /// The address of the request, after the redirects so far.
+    at: str
+    stage: Stage
+    hops: u64 = 0
+    deadline: i64
+}
+
+/// The cards of every link. It has its own request ids, from 1: give it its own channel to the host.
+pub struct Cards {
+    priv shelf: Shelf<tw.Preview>
+    priv jobs: Vec<Job> = []
+    priv last_id: u64 = 0
+}
+
+pub fn Cards.new() -> Cards { Cards { shelf: Shelf<tw.Preview> { keep: KEEP, line: WAITING, workers: WORKERS } } }
+
+/// The card of an address, when there is one now.
+pub fn Cards.get(c: Cards, url: str) -> Option<view tw.Preview> {
+    let i = c.shelf.find(url) ?? return .None
+    if c.shelf.slots[i].mark is .Ready(card) { .Some(card) } else { .None }
+}
+
+/// A bubble with this link is on the screen. Call it in each frame: only the first call starts a
+/// fetch, and a full queue takes the address in a later frame.
+pub fn Cards.ask(mut c: Cards, url: str, now_ms: i64, mut out: tw.Out) {
+    if c.shelf.find(url) is .Some(_) { return }
+    if web(url) is .None {
+        c.shelf.put(url, .Failed)
+        return
+    }
+    if c.shelf.ask(url) { c.begin(url, now_ms, mut out) }
+}
+
+/// An answer of the host. True means that there is a new card to draw.
+pub fn Cards.wake(mut c: Cards, event: tw.HostEvent, now_ms: i64, mut out: tw.Out) -> bool {
+    match event {
+        .Http { id, status, headers, body } => {
+            let job = c.take(id) ?? return false
+            if status >= 300 && status < 400 { return c.follow(move job, header(headers, "location"), now_ms, mut out) }
+            let good = status >= 200 && status < 300
+            c.answered(move job, if good { mime(headers) } else { "" }, body, now_ms, mut out)
+        }
+        .HttpFailed { id, .. } => {
+            let job = c.take(id) ?? return false
+            c.answered(move job, "", [], now_ms, mut out)
+        }
+        _ => false
+    }
+}
+
+fn Cards.take(mut c: Cards, id: u64) -> Option<Job> {
+    let i = c.jobs.find_index({ job => job.id == id }) ?? return .None
+    .Some(c.jobs.remove(i) ?? return .None)
+}
+
+fn Cards.begin(mut c: Cards, url: str, now_ms: i64, mut out: tw.Out) {
+    let u = web(url) ?? return
+    let deadline = now_ms + REQUEST_MS
+    let job = match plan(u) {
+        .Page { agent } => Job { id: 0, url: url.clone(), at: join(url, url), stage: .Page { agent: agent.clone() }, deadline }
+        .OEmbed { url: at } => Job { id: 0, url: url.clone(), at: at.clone(), stage: .OEmbed, deadline }
+    }
+    c.send(move job, now_ms, mut out)
+}
+
+/// Each hop is a request of its own, because a relative picture address needs the last address.
+fn Cards.send(mut c: Cards, move job: Job, now_ms: i64, mut out: tw.Out) {
+    c.last_id += 1
+    job.id = c.last_id
+    let (agent, most) = match job.stage {
+        .Page { agent } => (agent.clone(), PAGE_MAX)
+        .OEmbed => (PAGE_AGENT.clone(), PAGE_READ)
+        .Picture { agent, .. } => (agent.clone(), IMAGE_MAX)
+    }
+    out.run(.Http { request: tw.Request {
+        id: job.id
+        url: job.at.clone()
+        headers: [tw.Header { name: "user-agent", value: agent }]
+        max_bytes: most
+        public_only: true
+        timeout_ms: std.num.clamp(job.deadline - now_ms, 1, REQUEST_MS).to_u32()
+    } })
+    c.jobs.push(move job)
+}
+
+fn Cards.follow(mut c: Cards, move job: Job, location: str, now_ms: i64, mut out: tw.Out) -> bool {
+    let next = join(job.at, location)
+    if next.is_empty() || job.hops >= REDIRECTS || now_ms >= job.deadline { return c.answered(move job, "", [], now_ms, mut out) }
+    job.hops += 1
+    job.at = next
+    c.send(move job, now_ms, mut out)
+    false
+}
+
+/// A web address relative to a page, or empty.
+fn join(base: str, reference: str) -> str {
+    if reference.is_empty() { return "" }
+    let u = std.url.resolve(base, reference) ?? return ""
+    let whole = u.href()
+    if web(whole) is .None { return "" }
+    // The part after `#` is not for a server.
+    whole[0..whole.find("#") ?? whole.len()].clone()
+}
+
+/// The end of a request. A failed one has no `kind`.
+fn Cards.answered(mut c: Cards, move job: Job, kind: str, body: Vec<u8>, now_ms: i64, mut out: tw.Out) -> bool {
+    let video = if web(job.url) is .Some(u) { is_video(u) } else { false }
+    let Job { url, at, stage, .. } = move job
+    let (said, image, agent) = match move stage {
+        .Picture { agent: _, card } => {
+            if kind.starts_with("image/") { card.photo = small(body) }
+            return c.done(url, move card, now_ms, mut out)
+        }
+        .Page { agent } => {
+            if kind != "text/html" && kind != "application/xhtml+xml" { return c.fail(url, now_ms, mut out) }
+            let said = page(std.text.from_utf8_lossy(body[0..std.num.min(body.len(), PAGE_READ)]))
+            let image = join(at, said.image)
+            (move said, image, agent)
+        }
+        .OEmbed => {
+            if kind != "application/json" && kind != "text/json" { return c.fail(url, now_ms, mut out) }
+            let said = oembed(std.text.from_utf8_lossy(body)) ?? return c.fail(url, now_ms, mut out)
+            let image = if web(said.image) is .Some(u) { u.href() } else { "" }
+            (move said, image, PAGE_AGENT.clone())
+        }
+    }
+    let card = tw.Preview {
+        url: url.clone()
+        site: one_line(said.site, TITLE_CHARS)
+        title: one_line(said.title, TITLE_CHARS)
+        description: clip(said.description.trim(), DESCRIPTION_CHARS)
+        video: video || said.video
+    }
+    if image.is_empty() { return c.done(url, move card, now_ms, mut out) }
+    c.send(Job { id: 0, url, at: image, stage: .Picture { agent, card }, deadline: now_ms + REQUEST_MS }, now_ms, mut out)
+    false
+}
+
+fn Cards.done(mut c: Cards, url: str, move card: tw.Preview, now_ms: i64, mut out: tw.Out) -> bool {
+    if card.title.is_empty() && card.description.is_empty() && card.photo is .None { return c.fail(url, now_ms, mut out) }
+    c.next(url, .Ready(move card), now_ms, mut out)
+    true
+}
+
+fn Cards.fail(mut c: Cards, url: str, now_ms: i64, mut out: tw.Out) -> bool {
+    c.next(url, .Failed, now_ms, mut out)
+    false
+}
+
+fn Cards.next(mut c: Cards, url: str, move mark: Mark<tw.Preview>, now_ms: i64, mut out: tw.Out) {
+    if c.shelf.finish(url, move mark) is .Some(more) { c.begin(more, now_ms, mut out) }
+}
+
+fn header(headers: Vec<tw.Header>, name: str) -> str {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case(name) { return h.value.trim().clone() }
+    }
+    ""
+}
+
+/// The content type in lower case, with no parameters.
+fn mime(headers: Vec<tw.Header>) -> str {
+    let value = header(headers, "content-type")
+    value[0..value.find(";") ?? value.len()].trim().ascii_lower_str()
+}
+
+/// The picture as a small JPEG, or none when it is no picture or has too many pixels.
+fn small(bytes: Vec<u8>) -> Option<tw.Photo> {
+    let caps = image.Caps { max_pixels: PICTURE_PIXELS }
+    let head = image.probe(bytes, caps) ?? return .None
+    let source = if head.format is .Jpeg {
+        image.jpeg_decode_with(bytes, caps, image.JpegOptions { scale: eighths(std.num.max(head.w, head.h)) }) ?? return .None
+    } else {
+        image.decode(bytes, caps) ?? return .None
+    }
+    let flat = image.flatten_rgba(source, 0xFFFFFF) ?? return .None
+    let (width, height) = fit(head.w, head.h)
+    let shown = if flat.w == width && flat.h == height { move flat } else { image.resample(flat, width, height, .Hamming) ?? return .None }
+    let jpeg = image.jpeg_encode_420(shown, PICTURE_QUALITY) ?? return .None
+    .Some(tw.Photo { width, height, sizes: [tw.PhotoSize { width, height, bytes: jpeg }] })
+}
+
+/// The size of a JPEG decode, in eighths, that is not smaller than the picture of the card.
+fn eighths(side: u32) -> u32 {
+    for scale in [1u32, 2, 4] {
+        if side / 8 * scale >= PICTURE_SIDE { return scale }
+    }
+    8
+}
+
+/// The size of a picture in the card: never larger than the picture.
+fn fit(w: u32, h: u32) -> (u32, u32) {
+    let long = std.num.max(w, h)
+    if long <= PICTURE_SIDE { return (w, h) }
+    (scaled(w, long), scaled(h, long))
+}
+
+fn scaled(side: u32, long: u32) -> u32 {
+    let n = (side.to_u64() * PICTURE_SIDE.to_u64() + long.to_u64() / 2) / long.to_u64()
+    if n == 0 { 1 } else { n.to_u32() }
+}

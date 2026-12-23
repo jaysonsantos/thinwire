@@ -1,0 +1,198 @@
+/// The chat list: the header with the search field, and one row for each chat.
+namespace desk
+
+const AVATAR: f32 = 44.0
+const CHAT_ROW: f32 = AVATAR + 2.0 * INSET_Y
+
+fn chats(c: core.Core, mut u: Ui, mut p: Painter, pane: core.Pane, right: bool, at: ui.Rect) needs { ui.WindowHost, std.sys.Clock } {
+    p.pane = if right { 2 } else { 1 }
+    p.group(at)
+    p.fill(at, p.pal.sidebar, 0.0)
+    let x = at.x + S
+    let w = at.w - 2.0 * S
+    let y = at.y + M
+    let title = if pane.all { ALL_CHATS } else { pane.account.label() }
+    let title_w = p.label(x + INSET_X, y, w - 2.0 * INSET_X, title, HEADING, SEMIBOLD, p.pal.text)
+    let taken = x + INSET_X + title_w
+    if !pane.all && unofficial(pane.account.kind) {
+        let pill = p.ink.width("Ban risk", CAPTION, REGULAR) + 2.0 * S
+        let box = ui.Rect.new(x + INSET_X + title_w + S, y, pill, 24.0)
+        let act: Act = .Do(.ShowReview(pane.account.kind))
+        p.fill(box, if p.hot(act) { p.pal.hover } else { p.pal.surface }, 12.0)
+        p.text(ui.Rect.new(box.x, box.y + 4.0, box.w, 16.0), "Ban risk", CAPTION, REGULAR, p.pal.text2, .Center)
+        p.zone(box, move act, "Ban risk", .Button)
+        taken = box.x + box.w
+    }
+    let busy = c.news().busy
+    let end = x + w - INSET_X
+    let room = std.f32.max(end - taken - S - 20.0, 0.0)
+    if !busy.is_empty() {
+        // The words that do not fit end in dots, and the spinner stays.
+        let says = std.f32.min(p.label_w(busy, SECONDARY, REGULAR) + 1.0, room)
+        let _ = p.label(end - says, y + 4.0, says, busy, SECONDARY, REGULAR, p.pal.text2)
+        p.icon(ui.Rect.new(end - says - 20.0, y + 4.0, 14.0, 14.0), .Spinner, 14.0, p.pal.text2)
+    }
+    y += 24.0 + S
+    let f: Field = .Search(right)
+    u.set_text(f, pane.search)
+    let box = ui.Rect.new(x, y, w, 38.0)
+    field(mut u, mut p, f, box, FieldLook { hint: "Search chats", name: "Search chats", pad_x: M + 14.0 + S, pad_y: 10.0 })
+    p.icon(ui.Rect.new(box.x + M, box.y, 14.0, box.h), .Search, 14.0, p.pal.text3)
+    y += 38.0 + S
+
+    let list = ui.Rect.new(at.x, y, at.w, at.y + at.h - y)
+    p.group(list)
+    let rows = c.list(pane)
+    let step = CHAT_ROW + ROW_GAP
+    let rows_h = if rows.is_empty() { 30.0 } else { rows.len().to_f32() * step }
+    let hits = c.found(pane)
+    let found_h: f32 = match hits {
+        .Off => 0.0
+        .Found(found) => 34.0 + found.len().to_f32() * step
+        _ => 34.0 + 24.0
+    }
+    let area: Area = .List(right)
+    let from = u.scroll(mut p, area, list, rows_h + found_h + S)
+    let top = y - from
+    if rows.is_empty() {
+        if c.list_state(pane) is .Loading { p.icon(ui.Rect.new(x + INSET_X, top + 2.0, 16.0, 16.0), .Spinner, 16.0, p.pal.text3) }
+        else { let _ = wrapped(mut p, x + INSET_X, top + 2.0, w - 2.0 * INSET_X, c.list_line(pane) ?? "", BODY, REGULAR, p.pal.text3) }
+    }
+    let open = c.open_row_key(pane)
+    for i in 0..rows.len() {
+        let row = ui.Rect.new(x, top + i.to_f32() * step, w, CHAT_ROW)
+        if row.y > list.y + list.h || row.y + row.h < list.y { continue }
+        chat_row(c, u, mut p, pane, rows[i], row, open)
+    }
+    found_rows(c, u, mut p, pane, hits, x, top + rows_h, w)
+    u.bar(mut p, area, list)
+}
+
+/// The messages with the search text, under the chats.
+fn found_rows(c: core.Core, u: Ui, mut p: Painter, pane: core.Pane, hits: core.Hits, x: f32, y: f32, w: f32) needs { ui.WindowHost, std.sys.Clock } {
+    if hits is .Off { return }
+    let _ = p.label(x + INSET_X, y + M, w, "Messages", CAPTION, SEMIBOLD, p.pal.text2)
+    let top = y + 34.0
+    let .Found(list) = hits else {
+        let _ = p.label(x + INSET_X, top, w, if hits is .Searching { "Searching…" } else { "No messages found" }, BODY, REGULAR, p.pal.text3)
+        return
+    }
+    for i in 0..list.len() {
+        let h = list[i]
+        let at = ui.Rect.new(x, top + i.to_f32() * (CHAT_ROW + ROW_GAP), w, CHAT_ROW)
+        if !p.seen(at) { continue }
+        let .Some(r) = c.find_chat(h.account, h.chat) else { continue }
+        let row = c.chat(r)
+        let sender = if h.outbound { "You" } else if row.group { h.sender.trim().clone() } else { "" }
+        let line = if sender.is_empty() { h.text.clone() } else { "$sender: ${h.text}" }
+        let act: Act = .Do(.OpenFound { account: h.account, chat: h.chat.clone(), topic: h.topic, message: h.message.clone() })
+        let fill = row_back(mut p, at, p.pal.sidebar, false, p.hot(act))
+        avatar(mut p, ui.Rect.new(at.x + INSET_X, at.y + INSET_Y, AVATAR, AVATAR), row.avatar, row.title, .Some(h.account.kind), fill)
+        want_avatar(mut p, h.account, row)
+        let left = at.x + INSET_X + AVATAR + M
+        let end = at.x + at.w - INSET_X - 6.0
+        let line_y = at.y + (at.h - 40.0) / 2.0
+        let time = list_time(h.sent_at, u.now)
+        let time_w = p.ink.width(time, CAPTION, REGULAR)
+        p.text(ui.Rect.new(end - time_w - 1.0, line_y + 2.0, time_w + 2.0, 15.0), time, CAPTION, REGULAR, p.pal.text3, .Left)
+        let _ = p.label(left, line_y, end - time_w - S - left, row.title, BODY, MEDIUM, p.pal.text)
+        let account = c.row_account(pane, r)
+        let from = left
+        if account is .Some(name) { from += p.label(left, line_y + 23.0, end - left, "$name ·", SECONDARY, REGULAR, p.pal.text3) + XS }
+        let _ = p.label(from, line_y + 23.0, end - from, line, SECONDARY, REGULAR, p.pal.text2)
+        let name = if account is .Some(a) { "Message in ${row.title}, $a, $line" } else { "Message in ${row.title}, $line" }
+        p.zone(at, move act, name, .Button)
+    }
+}
+
+fn chat_row(c: core.Core, u: Ui, mut p: Painter, pane: core.Pane, r: core.ChatRef, at: ui.Rect, open: Option<str>) needs { ui.WindowHost, std.sys.Clock } {
+    let key = c.row_key(pane, r)
+    let selected = open is .Some(o) && o == key
+    let act: Act = .Do(.SelectChat { row: key.clone() })
+    let fill = row_back(mut p, at, p.pal.sidebar, selected, p.hot(act))
+    let unread = c.unread(r)
+    let muted = !(c.mute(r) is .None)
+    let account = c.inboxes[r.inbox].account
+    let row = c.chat(r)
+    let pic = ui.Rect.new(at.x + INSET_X, at.y + INSET_Y, AVATAR, AVATAR)
+    avatar(mut p, pic, row.avatar, row.title, .Some(account.kind), fill)
+    want_avatar(mut p, account, row)
+    let left = pic.x + AVATAR + M
+    let end = at.x + at.w - INSET_X - 6.0
+    let top = at.y + (at.h - 42.0) / 2.0
+    let time = list_time(row.last_at, u.now)
+    let time_w = p.ink.width(time, CAPTION, REGULAR)
+    let time_ink = if unread > 0 && !muted && !selected { p.pal.accent } else { p.pal.text3 }
+    p.text(ui.Rect.new(end - time_w - 1.0, top + 2.0, time_w + 2.0, 16.0), time, CAPTION, REGULAR, time_ink, .Left)
+    let _ = p.label(left, top, end - time_w - S - left, row.title, BODY, if unread > 0 { SEMIBOLD } else { MEDIUM }, p.pal.text)
+    let stop = end
+    if unread > 0 { stop -= unread_badge(mut p, stop, top + 32.0, unread.to_u64(), muted) + S }
+    if muted {
+        let word = p.ink.width("muted", CAPTION, REGULAR)
+        p.text(ui.Rect.new(stop - word - 1.0, top + 24.0, word + 2.0, 16.0), "muted", CAPTION, REGULAR, p.pal.text3, .Left)
+        stop -= word + S
+    }
+    let from = left
+    if c.row_account(pane, r) is .Some(name) { from += p.label(left, top + 23.0, stop - left, "$name ·", SECONDARY, REGULAR, p.pal.text3) + XS }
+    let _ = p.label(from, top + 23.0, stop - from, row.preview, SECONDARY, REGULAR, if unread > 0 { p.pal.text } else { p.pal.text2 })
+    // The ring marks a row that the arrow keys moved to.
+    if pane.focused is .Some(f) && f == key && !selected { p.frame(shrink(at, 1.0, 1.0), ui.Color.clear(), R_ROW, 2.0, p.pal.text) }
+    let name = if muted { "${row.title}, muted" } else { row.title.clone() }
+    p.zone_with(at, move act, .Open(.Chat { account, chat: row.id.clone() }), name, .Toggle(selected), true)
+}
+
+/// The picture of a chat or a person: the photo, else its initials on a color.
+fn avatar(mut p: Painter, at: ui.Rect, a: tw.Avatar, name: view str, kind: Option<tw.Kind>, ring: ui.Color) needs { ui.WindowHost } {
+    let shown = if !a.path.is_empty() { p.pic(at, hash_of(2, a.path), at.w / 2.0) { .File(a.path.clone()) } }
+        else if !a.bytes.is_empty() { p.pic(at, bytes_key(a.bytes), at.w / 2.0) { .Bytes(a.bytes.clone()) } }
+        else { false }
+    if !shown { person(mut p, at, a.accent ?? name_index(name), name) }
+    if kind is .Some(k) {
+        let side = std.f32.clamp(at.w * 0.3, 11.0, 13.0)
+        let r = side * 0.55
+        let (x, y) = (at.x + at.w - r, at.y + at.h - r)
+        p.lift()
+        p.fill(ui.Rect.new(x - r, y - r, 2.0 * r, 2.0 * r), ring, r)
+        let mark = std.f32.round(side * 0.9)
+        p.asset(ui.Rect.new(x - mark / 2.0, y - mark / 2.0, mark, mark), "tile-${k.key()}", mark / 2.0)
+    }
+}
+
+/// The initials of a name on a color.
+fn person(mut p: Painter, at: ui.Rect, accent: u8, name: view str) needs { ui.WindowHost } {
+    p.fill(at, p.pal.avatar_fill(accent), at.w / 2.0)
+    let size = std.f32.round(at.w * 0.36)
+    p.text(ui.Rect.new(at.x, at.y + (at.h - line_h(size)) / 2.0, at.w, line_h(size)), initials(name), size, SEMIBOLD, p.pal.avatar_ink(accent), .Center)
+}
+
+fn bytes_key(bytes: [u8]) -> u64 {
+    let hash = hash_n(3, bytes.len())
+    let step = bytes.len() / 512 + 1
+    let i: u64 = 0
+    while i < bytes.len() {
+        hash = (hash ^ bytes[i].to_u64()).wrapping_mul(0x0100_0000_01b3)
+        i += step
+    }
+    hash
+}
+
+/// The first letters of the first and the last word.
+fn initials(name: str) -> str {
+    let out = ""
+    let words = [w.clone() for w in name.split_whitespace() if letter_of(w) is .Some(_)]
+    if words.is_empty() { return "?" }
+    if letter_of(words[0]) is .Some(c) { out.push(c) }
+    if words.len() > 1 { if letter_of(words[words.len() - 1]) is .Some(c) { out.push(c) } }
+    out
+}
+
+fn letter_of(word: str) -> Option<str> {
+    for c in word.chars() {
+        if std.text.is_alphanumeric(c) {
+            let one = ""
+            one.push_char(std.text.upper_char(c))
+            return .Some(one)
+        }
+    }
+    .None
+}

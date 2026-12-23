@@ -1,0 +1,506 @@
+/// The state of the app. `Core` is a pure state machine: `dispatch` takes what the user did,
+/// `apply` takes what an adapter told, `tick` takes the time, and `take_asks` gives the commands
+/// for the adapters. Nothing here reads a clock, a file, or the network.
+namespace core
+
+/// An error card: what happened, why, and what the user can do.
+@derive(Eq)
+pub struct UserError {
+    pub happened: str
+    pub why: str
+    pub next: str
+}
+
+/// A download that is in flight.
+@derive(Copy, Eq)
+pub enum Media {
+    Photo(i64)
+    Video(i64)
+    File(i64)
+}
+
+@derive(Copy, Eq)
+pub struct Loading {
+    pub media: Media
+    /// The app started it. A failure leaves no mark on the row.
+    pub quiet: bool
+}
+
+/// The messages of a chat, or of one topic of a chat.
+pub struct Thread {
+    pub chat: str
+    pub topic: Option<tw.Topic> = .None
+    pub rows: Vec<tw.Message> = []
+    pub page: Page = Page {}
+}
+
+/// The state of the older pages of a thread.
+@derive(Eq)
+pub struct Page {
+    pub loading: bool = false
+    pub at_start: bool = false
+    pub failed: bool = false
+    /// The oldest message of the last page that added nothing.
+    pub anchor: str = ""
+    pub retry_at: i64 = 0
+    pub tries: u32 = 0
+    /// Where the store of a helper continues.
+    pub cursor: Option<u64> = .None
+}
+
+/// A person who types.
+pub struct Typist {
+    pub chat: str
+    pub topic: Option<tw.Topic>
+    pub who: str
+    pub name: str
+    pub at: i64
+}
+
+/// What the user typed in a thread that is not open, and the files of its compose field.
+pub struct Draft {
+    pub chat: str
+    pub topic: Option<tw.Topic>
+    pub text: str = ""
+    pub files: Vec<tw.Outgoing> = []
+    /// The text that the protocol refused. It stays when the session ends.
+    pub refused: str = ""
+}
+
+@derive(Eq)
+pub enum SendKind {
+    Compose { topic: Option<tw.Topic>, body: str, files: Vec<tw.Outgoing> }
+    Retry { message: str }
+    /// From the command line or the MCP server.
+    Control
+}
+
+/// A send that the protocol did not answer yet.
+pub struct Send {
+    pub chat: str
+    pub request: u64
+    pub kind: SendKind
+    pub since: i64
+    /// The time when the wait ended. A late answer still finds the text.
+    pub expired: Option<i64> = .None
+}
+
+/// A message that Telegram took, and that the server did not confirm yet.
+pub struct Unconfirmed {
+    pub message: str
+    pub at: i64
+}
+
+/// A number of `Map` keys for one chat: the texts and marks that the protocol gives for it.
+pub struct ChatNote {
+    pub chat: str
+    pub status: Option<tw.ChatStatus> = .None
+    pub members: Option<Vec<tw.Member>> = .None
+    pub members_asked: bool = false
+    pub keyboard: Option<tw.ReplyKeyboard> = .None
+    /// The other side read up to this message number.
+    pub outbox_read: i64 = 0
+}
+
+pub struct SenderAvatar {
+    pub chat: str
+    pub sender: str
+    pub avatar: tw.Avatar
+}
+
+/// One account and everything that belongs to its session.
+pub struct Inbox {
+    pub account: tw.Account
+    pub caps: tw.Capabilities
+    pub status: tw.Status = .NotSetUp
+    pub detail: str = ""
+    pub link: tw.LinkState = .Unlinked
+    pub helper: Option<tw.HelperState> = .None
+    pub helper_error: Option<UserError> = .None
+    pub fault: Option<tw.StoreFault> = .None
+    /// The account linked in this run, and its session did not end.
+    pub session: bool = false
+    pub notice: str = ""
+    pub notice_serial: u64 = 0
+    pub notice_at: i64 = 0
+    pub stopped: bool = false
+    pub list_loading: bool = false
+    /// Asks for the chat list when the account links again.
+    pub list_on_link: bool = false
+    /// Opens the chat of the pane again when the account links again.
+    pub open_on_link: bool = false
+
+    pub chats: Vec<tw.Conversation> = []
+    pub threads: Vec<Thread> = []
+    pub topics: Vec<tw.ChatTopic> = []
+    pub notes: Vec<ChatNote> = []
+    pub senders: Vec<SenderAvatar> = []
+    /// Chats with a first page on its way.
+    pub opening: Vec<str> = []
+    pub typing: Vec<Typist> = []
+    pub drafts: Vec<Draft> = []
+    pub sends: Vec<Send> = []
+    pub unconfirmed: Vec<Unconfirmed> = []
+    pub loading: Vec<Loading> = []
+}
+
+/// A search that waits, runs, or has results.
+pub struct Search {
+    pub query: str = ""
+    pub chat: Option<str> = .None
+    pub accounts: Vec<tw.Account> = []
+    pub due: Option<i64> = .None
+    pub waiting: Vec<(tw.Account, u64)> = []
+    pub hits: Vec<(tw.Account, tw.Found)> = []
+}
+
+/// The message that the user edits. `draft` comes back when the edit ends.
+@derive(Eq)
+pub struct Edit {
+    pub message: str
+    pub draft: str
+}
+
+/// The first message that came while the open thread was not viewed.
+@derive(Eq)
+pub struct Unseen {
+    pub chat: str
+    pub topic: Option<tw.Topic>
+    pub first: str
+}
+
+/// One pane: a chat list and a thread.
+pub struct Pane {
+    /// The chat list shows every account.
+    pub all: bool = false
+    /// The account of the open chat.
+    pub account: tw.Account
+    /// The chat list shows the chats of a previous Signal number.
+    pub retained: Option<u32> = .None
+    pub chat: Option<str> = .None
+    pub topic: Option<tw.Topic> = .None
+    pub search: str = ""
+    pub find: str = ""
+    pub find_open: bool = false
+    pub find_at: u64 = 0
+    pub compose: str = ""
+    /// The highlighted row of the chat list.
+    pub focused: Option<str> = .None
+    pub editing: Option<Edit> = .None
+    pub reply: Option<str> = .None
+    pub selected: Vec<str> = []
+    pub found: Search = Search {}
+    pub chat_found: Search = Search {}
+    pub unseen: Option<Unseen> = .None
+}
+
+/// A jump to a message that is not loaded yet.
+pub struct Jump {
+    pub message: str
+    pub pages_left: u32
+    /// Waits for the first page and for a paused anchor.
+    pub patient: bool
+}
+
+/// The open forward picker.
+pub struct Forward {
+    pub account: tw.Account
+    pub from: str
+    pub messages: Vec<str>
+    pub query: str = ""
+    /// The chat whose topics show.
+    pub topic_chat: Option<str> = .None
+}
+
+/// A bot button that waits for its answer.
+@derive(Eq)
+pub struct Pressed {
+    pub account: tw.Account
+    pub message: str
+    pub data: str
+}
+
+/// The text of a bot answer.
+@derive(Eq)
+pub struct ButtonNotice {
+    pub account: tw.Account
+    pub chat: str
+    pub text: str
+    pub alert: bool
+    pub at: i64
+}
+
+/// A send that got no answer in time.
+@derive(Eq)
+pub struct TimedOut {
+    pub account: tw.Account
+    pub chat: str
+    pub topic: Option<tw.Topic>
+    pub request: u64
+    pub retry: bool
+}
+
+/// The thread that the user looks at.
+@derive(Eq)
+pub struct Viewed {
+    pub account: tw.Account
+    pub chat: str
+    pub topic: Option<tw.Topic>
+}
+
+/// How the request of the command line ended.
+@derive(Copy, Eq, Show)
+pub enum SendAnswer {
+    Done
+    NotSent
+    Unknown
+}
+
+pub struct Core {
+    /// In the order of the sidebar.
+    pub inboxes: Vec<Inbox>
+    pub pane: Pane
+    pub other: Option<Pane> = .None
+    /// The pane with the focus is the right one.
+    pub right: bool = false
+    /// The settings. The app writes them to the disk when they change.
+    pub prefs: prefs.Prefs = prefs.Prefs.new()
+    pub mutes: prefs.Mutes = prefs.Mutes.new()
+    pub cost: NetworkCost = .Unknown
+    pub login: Login = Login {}
+    /// WhatsApp, then Signal.
+    pub linkers: [Linker; 2] = [Linker { account: tw.first(.WhatsApp) }, Linker { account: tw.first(.Signal) }]
+    /// The Telegram accounts with a session on this computer. The app keeps the list on the disk.
+    pub saved: Vec<tw.Account> = []
+    /// Accounts that go away, and since when.
+    pub unlinking: Vec<(tw.Account, i64)> = []
+    /// The previous Signal numbers.
+    pub retained: Vec<Retained> = []
+    /// The numbers of the running publish. The others go away at its end.
+    pub publish: Option<Vec<u32>> = .None
+    /// The risk text of this protocol shows.
+    pub review: Option<tw.Kind> = .None
+    pub error: Option<UserError> = .None
+    pub status: str = SIGN_IN_PROMPT
+    /// `status` is the failure of an account: a loading line of another account does not hide it.
+    pub status_failed: bool = false
+    /// The last line that an account that is ready said. It is no news.
+    pub ready_line: str = ""
+    pub attach_note: str = ""
+    pub forward: Option<Forward> = .None
+    pub pressed: Option<Pressed> = .None
+    pub button_notice: Option<ButtonNotice> = .None
+    pub timed_out: Vec<TimedOut> = []
+    pub timeout_shown: bool = false
+    pub viewed: Option<Viewed> = .None
+    pub window_focused: bool = true
+    pub jump: Option<Jump> = .None
+    /// The thread that the other side saw typing in, and when.
+    pub typing_sent: Option<(Viewed, i64)> = .None
+    pub closing: bool = false
+    pub notices: Notices = Notices {}
+    pub notice_serial: u64 = 0
+    pub requests: u64 = 0
+    pub asks: Vec<tw.Ask> = []
+    /// The own Telegram app keys that the user typed.
+    pub api_keys: Option<(str, str)> = .None
+    pub answers: Vec<(u64, SendAnswer)> = []
+    /// What the questions about a thread give when there is none.
+    nothing: Thread = Thread { chat: "" }
+    no_draft: Draft = Draft { chat: "", topic: .None }
+    /// One-shot wishes for the window.
+    pub focus_compose: bool = false
+    pub scroll_to_selected: bool = false
+    pub scroll_to_focused: bool = false
+    pub scroll_to_message: Option<str> = .None
+    pub open_url: Option<str> = .None
+}
+
+pub const SIGN_IN_PROMPT: str = "Sign in with Telegram to get started."
+pub const MAX_ATTACHMENTS: u64 = 30
+pub const ROW_KEY_SEPARATOR: str = "\u{1f}"
+/// A reaction is one emoji. Longer text does not go out.
+pub const MAX_EMOJI_BYTES: u64 = 32
+
+/// A core with the first account of each kind and no session.
+pub fn Core.new(move kinds: Vec<(tw.Kind, tw.Capabilities)>) -> Core {
+    let inboxes: Vec<Inbox> = [Inbox { account: tw.first(k.0), caps: k.1 } for k in kinds]
+    let first = if inboxes.is_empty() { tw.first(.Telegram) } else { inboxes[0].account }
+    Core { inboxes, pane: Pane { account: first } }
+}
+
+/// Takes the commands for the adapters.
+pub fn Core.take_asks(mut c: Core) -> Vec<tw.Ask> { std.mem.replace(mut c.asks, []) }
+
+/// Takes the answers for the command line.
+pub fn Core.take_answers(mut c: Core) -> Vec<(u64, SendAnswer)> { std.mem.replace(mut c.answers, []) }
+
+fn Core.ask(mut c: Core, account: tw.Account, move command: tw.Command) {
+    c.asks.push(tw.Ask { account, command: move command })
+}
+
+/// A previous Signal number, whose chats stay readable.
+@derive(Copy, Eq)
+pub struct Retained {
+    pub slot: u32
+    pub readable: bool
+}
+
+/// What a byte costs on this network.
+@derive(Copy, Eq, Show)
+pub enum NetworkCost {
+    Unknown
+    Unmetered
+    Metered
+}
+
+/// The app downloads media with no click.
+pub fn Core.auto_media(c: Core) -> bool {
+    match c.prefs.media_download {
+        .Never => false
+        .Always => true
+        .Unmetered => c.cost is .Unmetered
+    }
+}
+
+/// Keeps the items that `want` accepts.
+fn keep<T: std.Storable>(mut items: Vec<T>, want: (T) -> bool) { items.retain(want) }
+
+/// Changes what is in an option, when there is something.
+fn edit<T: std.Storable>(mut slot: Option<T>, body: (mut T) -> ()) {
+    let old = std.mem.replace(mut slot, .None)
+    match move old {
+        .Some(v) => {
+            let one = move v
+            body(mut one)
+            slot = .Some(move one)
+        }
+        .None => ()
+    }
+}
+
+/// The place of an account in `inboxes`.
+pub fn Core.at(c: Core, account: tw.Account) -> Option<u64> {
+    for i in 0..c.inboxes.len() {
+        if c.inboxes[i].account == account { return .Some(i) }
+    }
+    .None
+}
+
+/// The place of a chat in the list of its account.
+pub fn Inbox.chat_at(b: Inbox, chat: str) -> Option<u64> {
+    for i in 0..b.chats.len() {
+        if b.chats[i].id == chat { return .Some(i) }
+    }
+    .None
+}
+
+/// The place of a thread.
+pub fn Inbox.thread_at(b: Inbox, chat: str, topic: Option<tw.Topic>) -> Option<u64> {
+    for i in 0..b.threads.len() {
+        if b.threads[i].topic == topic && b.threads[i].chat == chat { return .Some(i) }
+    }
+    .None
+}
+
+fn Inbox.ensure_thread(mut b: Inbox, chat: str, topic: Option<tw.Topic>) -> u64 {
+    if b.thread_at(chat, topic) is .Some(i) { return i }
+    b.threads.push(Thread { chat: chat.clone(), topic })
+    b.threads.len() - 1
+}
+
+/// The thread and the row of a message of a chat.
+pub fn Inbox.message_at(b: Inbox, chat: str, id: str) -> Option<(u64, u64)> {
+    for t in 0..b.threads.len() {
+        if b.threads[t].chat != chat { continue }
+        for r in 0..b.threads[t].rows.len() {
+            if b.threads[t].rows[r].id == id { return .Some((t, r)) }
+        }
+    }
+    .None
+}
+
+fn Inbox.ensure_note(mut b: Inbox, chat: str) -> u64 {
+    if b.note_at(chat) is .Some(i) { return i }
+    b.notes.push(ChatNote { chat: chat.clone() })
+    b.notes.len() - 1
+}
+
+/// The place of the notes of a chat.
+pub fn Inbox.note_at(b: Inbox, chat: str) -> Option<u64> {
+    for i in 0..b.notes.len() {
+        if b.notes[i].chat == chat { return .Some(i) }
+    }
+    .None
+}
+
+fn Inbox.draft_at(b: Inbox, chat: str, topic: Option<tw.Topic>) -> Option<u64> {
+    for i in 0..b.drafts.len() {
+        if b.drafts[i].topic == topic && b.drafts[i].chat == chat { return .Some(i) }
+    }
+    .None
+}
+
+fn Inbox.ensure_draft(mut b: Inbox, chat: str, topic: Option<tw.Topic>) -> u64 {
+    if b.draft_at(chat, topic) is .Some(i) { return i }
+    b.drafts.push(Draft { chat: chat.clone(), topic })
+    b.drafts.len() - 1
+}
+
+/// The account works now.
+pub fn Inbox.linked(b: Inbox) -> bool { b.link is .Linked }
+
+pub fn Inbox.helper_stopped(b: Inbox) -> bool { b.helper is .Some(.Stopped(_)) }
+
+pub fn Inbox.helper_missing(b: Inbox) -> bool { b.helper is .Some(.Missing) }
+
+/// The line of the helper process under the account name, when there is something to say.
+pub fn Inbox.helper_label(b: Inbox) -> Option<str> {
+    match b.helper {
+        .Some(.Busy) => .Some("Helper is busy…")
+        .Some(.Restarting) => .Some("Helper stopped. Restarting…")
+        .Some(.Stopped(_)) => .Some("Helper stopped.")
+        .Some(.Missing) => .Some("Helper missing")
+        _ => .None
+    }
+}
+
+/// The number in an id such as "telegram:12", or none.
+fn message_number(id: str) -> Option<i64> {
+    let from: u64 = 0
+    for i in 0..id.len() {
+        if id.byte(i) == ':' { from = i + 1 }
+    }
+    let digits = id[from..]
+    if digits.is_empty() || digits.len() > 18 { return .None }
+    let n: i64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+const RETAINED_PREFIX: str = "retained:"
+
+/// The slot of a previous Signal number in a chat id "retained:<slot>:<chat>", or none.
+pub fn retained_slot(chat: str) -> Option<u32> {
+    if !chat.starts_with(RETAINED_PREFIX) { return .None }
+    let rest = chat[RETAINED_PREFIX.len()..]
+    let end = rest.find(":") catch { std.NotFound {} => return .None }
+    if end + 1 >= rest.len() { return .None }
+    count_of(rest[0..end])
+}
+
+/// A number from 1 with no sign and no leading zero.
+fn count_of(digits: str) -> Option<u32> {
+    if digits.is_empty() || digits.len() > 9 || digits.byte(0) == '0' { return .None }
+    let n: u32 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u32()
+    }
+    .Some(n)
+}

@@ -1,0 +1,70 @@
+namespace telegram
+
+fn members_json(ids: Vec<i64>) -> str {
+    let rows: Vec<str> = ["{'member_id':{'@type':'messageSenderUser','user_id':$id},'status':{'@type':'chatMemberStatusMember'}}" for id in ids]
+    "{'@type':'chatMembers','members':[${std.text.join(rows, ",")}]}"
+}
+
+test "the people of a group, with its bots, and without this account" {
+    let r = chatting()
+    r.td(user_json(1, "Me", ""))
+    r.td(user_json(6, "Bob", ",'usernames':{'active_usernames':['bob','bobby']}"))
+    r.td(user_json(7, "Ada", ""))
+    r.td(user_json(8, "", ",'usernames':{'active_usernames':['ghost']}"))
+    r.td("{'@type':'updateUser','user':{'id':9,'first_name':'Gone','type':{'@type':'userTypeDeleted'}}}")
+    let _ = r.told()
+    r.ask(.LoadMembers("telegram:-3"))
+    let everyone = r.reply("searchChatMembers", members_json([1, 5, 6, 7, 8, 9]))
+    assert everyone.contains(quoted("'chat_id':-3,'query':'','limit':200")) && !everyone.contains("filter")
+    let bots = r.reply("searchChatMembers", members_json([6]))
+    assert bots.contains("chatMembersFilterBots")
+    // Two people with the name Ada have no public name: the text could not say who is meant.
+    assert r.told() == [.Members { conversation: "telegram:-3", members: [tw.Member { name: "Bob", handle: .Some("bob") }, tw.Member { name: "ghost", handle: .Some("ghost") }] }]
+}
+
+test "a group that hides its people has an empty list" {
+    let r = chatting()
+    r.ask(.LoadMembers("telegram:-3"))
+    let _ = r.refuse("searchChatMembers", 400, "x")
+    let _ = r.refuse("searchChatMembers", 400, "x")
+    assert r.told() == [.Members { conversation: "telegram:-3", members: [] }]
+}
+
+test "a mention is a whole word, and the longest name wins" {
+    let people: Vec<(str, i64)> = [("@Ada Park", 1), ("@Ada", 2)]
+    assert mentions_in("@Ada Park and @Ada, x@Ada @Adam @Ada_", people) == [(0, 9, 1), (14, 18, 2)]
+    assert mentions_in("@Ada", people) == [(0, 4, 2)]
+    assert mentions_in("Ada", people) == []
+    assert mentions_in("é @Ada", people) == [(3, 7, 2)]
+}
+
+/// No text makes the mention search leave the text or overlap.
+test "mentions stay inside the text" (seed: u64, mut t: std.Tape) {
+    let parts: Vec<str> = ["@Ada", " ", "é", "@Ada Park", "_", "😀", "@", t.utf8(4)]
+    let text = ""
+    for _ in 0..t.pick(12) { text.push(parts[t.pick(parts.len())]) }
+    let last: u64 = 0
+    for (start, end, _) in mentions_in(text, [("@Ada Park", 1), ("@Ada", 2)]) {
+        assert start >= last && end <= text.len() && text[start..end].starts_with("@Ada")
+        last = end
+    }
+    assert last <= text.len()
+}
+
+test "a search of the account, and of one chat" {
+    let r = chatting()
+    r.ask(.Search { conversation: .None, query: " tea ", request: 3 })
+    let asked = r.reply("searchMessages", "{'@type':'foundMessages','messages':[${message_json(5, 9, 5, "a cup of tea", "")},${message_json(-3, 8, 1, "tea", ",'is_outgoing':true")}]}")
+    assert asked.contains("chatListMain") && asked.contains(quoted("'query':'tea'")) && asked.contains(quoted("'limit':50"))
+    assert r.told() == [.Found { request: 3, results: [
+        tw.Found { conversation: "telegram:5", message: "telegram:5:9", sender: "Ada", sent_at: 1700, text: "a cup of tea" },
+        tw.Found { conversation: "telegram:-3", message: "telegram:-3:8", sender: "you", outbound: true, sent_at: 1700, text: "tea" },
+    ] }]
+    r.ask(.Search { conversation: .Some("telegram:5"), query: "tea", request: 4 })
+    assert r.request("searchChatMessages").contains(quoted("'chat_id':5"))
+    let _ = r.refuse("searchChatMessages", 500, "x")
+    r.ask(.Search { conversation: .None, query: "  ", request: 5 })
+    r.ask(.Search { conversation: .Some("slack:1"), query: "tea", request: 6 })
+    assert r.waits() == []
+    assert r.told() == [.Found { request: 4, results: [] }, .Found { request: 5, results: [] }, .Found { request: 6, results: [] }]
+}

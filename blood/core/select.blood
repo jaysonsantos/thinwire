@@ -1,0 +1,355 @@
+/// The open account, chat, and topic, the split view, and what the adapters hear about them.
+namespace core
+
+fn Core.pane_at(c: Core) -> Option<u64> { c.at(c.pane.account) }
+
+/// Puts the text of the compose field away, opens another thread, and takes its text out.
+fn Core.set_selection(mut c: Core, chat: Option<str>, topic: Option<tw.Topic>) {
+    if c.pane.chat == chat && c.pane.topic == topic { return }
+    c.cancel_edit()
+    c.jump = .None
+    c.scroll_to_message = .None
+    c.pane.reply = .None
+    c.pane.selected = []
+    c.park_compose()
+    c.pane.topic = topic
+    c.pane.chat = chat.clone()
+    c.take_compose()
+}
+
+/// Moves the compose text into the drafts.
+fn Core.park_compose(mut c: Core) {
+    let text = std.mem.replace(mut c.pane.compose, "")
+    let .Some(chat) = c.pane.chat.clone() else { return }
+    let .Some(i) = c.pane_at() else { return }
+    if text.is_empty() && c.inboxes[i].draft_at(chat, c.pane.topic) is .None { return }
+    let d = c.inboxes[i].ensure_draft(chat, c.pane.topic)
+    c.inboxes[i].drafts[d].text = text
+}
+
+/// Moves the draft of the open thread into the compose field.
+fn Core.take_compose(mut c: Core) {
+    let .Some(chat) = c.pane.chat.clone() else { return }
+    let .Some(i) = c.pane_at() else { return }
+    if c.inboxes[i].draft_at(chat, c.pane.topic) is .Some(d) {
+        c.pane.compose = std.mem.replace(mut c.inboxes[i].drafts[d].text, "")
+    }
+}
+
+fn Core.enter_account(mut c: Core, account: tw.Account) {
+    c.set_selection(.None, .None)
+    c.pane.account = account
+    c.pane.retained = .None
+}
+
+fn Core.show_account(mut c: Core, account: tw.Account) {
+    if c.at(account) is .None { return }
+    c.enter_account(account)
+    c.pane.focused = .None
+    c.ensure_selection()
+}
+
+fn Core.select_account(mut c: Core, account: tw.Account) {
+    if c.at(account) is .None { return }
+    let was_all = c.pane.all
+    c.pane.all = false
+    if was_all && c.pane.account == account && c.pane.retained is .None {
+        c.pane.focused = .None
+        c.ensure_selection()
+        c.scroll_to_selected = true
+        return
+    }
+    c.show_account(account)
+}
+
+fn Core.select_all(mut c: Core) {
+    if c.pane.all { return }
+    c.pane.all = true
+    c.pane.focused = .None
+    c.ensure_selection()
+    c.scroll_to_selected = true
+}
+
+fn Core.select_retained(mut c: Core, slot: u32) {
+    let known = c.retained.any { r => r.slot == slot }
+    if !known { return }
+    c.pane.all = false
+    c.enter_account(tw.first(.Signal))
+    c.pane.retained = .Some(slot)
+    c.pane.focused = .None
+    c.ensure_selection()
+}
+
+/// Opens the first chat of the list when no chat is open.
+fn Core.ensure_selection(mut c: Core) {
+    if c.pane.chat is .Some(_) { return }
+    let rows = if c.pane.all { c.all_chats() } else { c.account_chats(c.pane.account, c.pane.retained) }
+    for r in rows {
+        if c.chat(r).placeholder { continue }
+        let account = c.inboxes[r.inbox].account
+        let id = c.chat(r).id.clone()
+        if c.pane.all && (account != c.pane.account || c.pane.retained is .Some(_)) { c.enter_account(account) }
+        c.set_selection(.Some(id), .None)
+        c.open_on_wire()
+        return
+    }
+}
+
+/// Asks the adapter for the first page of the open thread.
+fn Core.open_on_wire(mut c: Core) {
+    let .Some(chat) = c.pane.chat.clone() else { return }
+    if retained_slot(chat) is .Some(_) { return }
+    let .Some(i) = c.pane_at() else { return }
+    // A chat of an account that links again opens in `set_link`.
+    if !c.inboxes[i].linked() { return }
+    let .Some(j) = c.inboxes[i].chat_at(chat) else { return }
+    if c.inboxes[i].chats[j].placeholder { return }
+    let command: tw.Command = match c.pane.topic {
+        .Some(topic) => .OpenTopic { conversation: chat.clone(), topic }
+        .None => .OpenChat { conversation: chat.clone() }
+    }
+    let account = c.pane.account
+    if c.asks.any({ a => a.account == account && a.command == command }) { return }
+    if !c.inboxes[i].opening.contains(chat) { c.inboxes[i].opening.push(chat) }
+    c.ask(account, move command)
+}
+
+fn Core.open(mut c: Core, account: tw.Account, chat: str) {
+    if account != c.pane.account || (c.pane.all && c.pane.retained is .Some(_)) { c.enter_account(account) }
+    c.pane.focused = .Some(row_key_of(c.pane.all, account, chat))
+    let topics = if c.find_chat(account, chat) is .Some(r) { c.chat(r).topics } else { false }
+    c.set_selection(.Some(chat.clone()), .None)
+    c.focus_compose = !topics
+    c.scroll_to_selected = true
+    c.open_on_wire()
+}
+
+fn Core.select_row(mut c: Core, key: str) {
+    for r in c.list(c.pane) {
+        if c.row_key(c.pane, r) != key { continue }
+        if c.chat(r).placeholder { return }
+        let account = c.inboxes[r.inbox].account
+        let id = c.chat(r).id.clone()
+        c.open(account, id)
+        return
+    }
+}
+
+/// Opens a chat of any account in this pane. The list of the pane does not change its kind.
+fn Core.jump_to_chat(mut c: Core, account: tw.Account, chat: str) {
+    let .Some(r) = c.find_chat(account, chat) else { return }
+    if c.chat(r).placeholder || !c.inboxes[r.inbox].session { return }
+    if c.pane.retained is .Some(_) { c.enter_account(account) }
+    c.open(account, chat)
+}
+
+fn Core.open_notified(mut c: Core, account: tw.Account, chat: str, topic: Option<tw.Topic>) {
+    let .Some(r) = c.find_chat(account, chat) else { return }
+    if !c.inboxes[r.inbox].session { return }
+    if account != c.pane.account || c.pane.retained is .Some(_) { c.enter_account(account) }
+    let opened = if topic is .Some(t) { c.select_topic(chat, t) } else { false }
+    if !opened { c.open(account, chat) }
+}
+
+/// Opens a topic. `false` when the topic is not there.
+fn Core.select_topic(mut c: Core, chat: str, topic: tw.Topic) -> bool {
+    let .Some(i) = c.pane_at() else { return false }
+    let .Some(t) = c.inboxes[i].topic_at(chat, topic) else { return false }
+    if c.inboxes[i].topics[t].hidden { return false }
+    let closed = c.inboxes[i].topics[t].closed
+    if !(c.pane.chat == .Some(chat.clone())) {
+        c.pane.focused = .Some(row_key_of(c.pane.all, c.pane.account, chat))
+        c.scroll_to_selected = true
+    }
+    c.set_selection(.Some(chat.clone()), .Some(topic))
+    c.focus_compose = !closed
+    c.open_on_wire()
+    true
+}
+
+fn Core.close_topic(mut c: Core) {
+    if c.pane.topic is .None { return }
+    let chat = c.pane.chat.clone()
+    c.set_selection(chat, .None)
+    c.focus_compose = false
+}
+
+/// Moves the highlight of the chat list by one row.
+fn Core.move_inbox(mut c: Core, down: bool) {
+    let keys: Vec<str> = [c.row_key(c.pane, r) for r in c.list(c.pane)]
+    if keys.is_empty() { return }
+    let now: Option<str> = match c.pane.focused {
+        .Some(key) => .Some(key.clone())
+        .None => c.open_row_key(c.pane)
+    }
+    let at: Option<u64> = .None
+    if now is .Some(key) {
+        for i in 0..keys.len() {
+            if keys[i] == key { at = .Some(i) }
+        }
+    }
+    let next = match at {
+        .Some(i) => if down { if i + 1 < keys.len() { i + 1 } else { i } } else if i > 0 { i - 1 } else { 0 }
+        .None => if down { 0 } else { keys.len() - 1 }
+    }
+    if c.pane.focused == .Some(keys[next].clone()) { return }
+    c.pane.focused = .Some(keys[next].clone())
+    c.scroll_to_focused = true
+}
+
+/// Drops the highlight when its row left the list.
+fn Core.sync_focused(mut c: Core) {
+    let .Some(key) = c.pane.focused.clone() else { return }
+    let listed = c.list(c.pane).any { r => c.row_key(c.pane, r) == key }
+    if !listed { c.pane.focused = .None }
+}
+
+fn Core.open_split(mut c: Core, account: tw.Account) {
+    if c.at(account) is .None { return }
+    if c.other is .None {
+        c.cancel_edit()
+        c.park_compose()
+        let kept = Pane {
+            all: c.pane.all, account: c.pane.account, retained: c.pane.retained, chat: c.pane.chat.clone(),
+            topic: c.pane.topic, search: c.pane.search.clone(), find: c.pane.find.clone(), find_open: c.pane.find_open,
+            unseen: c.pane.unseen.clone(),
+        }
+        c.take_compose()
+        c.other = .Some(move kept)
+        c.right = true
+        c.pane.search = ""
+    }
+    c.select_account(account)
+}
+
+/// Gives the focus to the other pane.
+fn Core.focus_other(mut c: Core) {
+    let rest = std.mem.replace(mut c.other, .None)
+    match move rest {
+        .None => ()
+        .Some(next) => {
+            if c.pane.editing is .None { c.park_compose() }
+            c.pane.focused = .None
+            c.jump = .None
+            c.scroll_to_message = .None
+            let old = std.mem.replace(mut c.pane, move next)
+            c.other = .Some(move old)
+            c.right = !c.right
+            c.wake_pane()
+        }
+    }
+}
+
+/// After an exchange: the open chat can be gone, and its text comes back from the drafts.
+fn Core.wake_pane(mut c: Core) {
+    if c.pane.chat is .Some(_) && c.open_chat(c.pane) is .None {
+        c.pane.editing = .None
+        c.pane.compose = ""
+        c.pane.chat = .None
+        c.pane.topic = .None
+        c.ensure_selection()
+    } else if c.pane.editing is .Some(_) {
+        if c.edited(c.pane) is .None { c.cancel_edit() }
+    } else {
+        c.take_compose()
+    }
+    if c.rows(c.pane).len() == 0 { c.open_on_wire() }
+}
+
+/// Closes the split when the account of the other pane is gone.
+fn Core.check_split(mut c: Core) {
+    let gone = if c.other is .Some(p) { c.at(p.account) is .None } else { false }
+    if gone { c.other = .None }
+}
+
+/// The thread that the user looks at now.
+fn Core.viewed_now(c: Core) -> Option<Viewed> {
+    if !c.window_focused || !(c.center() is .Thread) { return .None }
+    let open = c.thread_of(c.pane)?
+    let r = c.open_chat(c.pane)?
+    if !c.inboxes[r.inbox].session || c.chat(r).placeholder { return .None }
+    if c.unseen(c.pane) is .Some(_) { return .None }
+    .Some(open)
+}
+
+/// Tells the adapters which thread the user looks at, and clears its unread count.
+fn Core.sync_viewed(mut c: Core) {
+    if c.pane.unseen is .Some(_) && c.unseen(c.pane) is .None { c.pane.unseen = .None }
+    let now = c.viewed_now()
+    if now == c.viewed { return }
+    let before = std.mem.replace(mut c.viewed, now.clone())
+    if before is .Some(old) {
+        let left = if now is .Some(new) { new.account != old.account } else { true }
+        if left { c.ask(old.account, .View { conversation: .None, topic: .None }) }
+    }
+    if now is .Some(new) {
+        c.ask(new.account, .View { conversation: .Some(new.chat.clone()), topic: new.topic })
+        c.clear_viewed_unread()
+        c.fetch_gifs()
+    }
+}
+
+fn Core.is_viewed(c: Core, account: tw.Account, chat: str, topic: Option<tw.Topic>) -> bool {
+    if c.viewed is .Some(v) { c.window_focused && v.account == account && v.chat == chat && v.topic == topic } else { false }
+}
+
+fn Core.clear_viewed_unread(mut c: Core) {
+    if !c.window_focused { return }
+    let .Some(v) = c.viewed.clone() else { return }
+    let .Some(i) = c.at(v.account) else { return }
+    if v.topic is .Some(topic) {
+        if c.inboxes[i].topic_at(v.chat, topic) is .Some(t) { c.inboxes[i].topics[t].unread = 0 }
+        return
+    }
+    if c.inboxes[i].chat_at(v.chat) is .Some(j) && !c.inboxes[i].chats[j].topics { c.inboxes[i].chats[j].unread = 0 }
+}
+
+/// Marks the open thread when a message comes and the user does not look at it.
+fn Core.note_unseen(mut c: Core, account: tw.Account, m: tw.Message) {
+    if !(m.arrival is .Live) || m.outbound || c.unseen(c.pane) is .Some(_) { return }
+    let .Some(open) = c.thread_of(c.pane) else { return }
+    if open.account != account || open.chat != m.conversation || open.topic != m.topic { return }
+    if c.viewed == .Some(open.clone()) || !(c.center() is .Thread) { return }
+    c.pane.unseen = .Some(Unseen { chat: open.chat, topic: open.topic, first: m.id.clone() })
+}
+
+fn Core.see_newest(mut c: Core) {
+    if !c.window_focused || c.pane.unseen is .None { return }
+    c.pane.unseen = .None
+    c.sync_viewed()
+    c.clear_viewed_unread()
+}
+
+fn Core.move_account(mut c: Core, account: tw.Account, up: bool) {
+    let .Some(at) = c.at(account) else { return }
+    if (up && at == 0) || (!up && at + 1 >= c.inboxes.len()) { return }
+    let to = if up { at - 1 } else { at + 1 }
+    c.inboxes.swap(at, to)
+    c.prefs.account_order = [b.account for b in c.inboxes]
+}
+
+/// Sorts the sidebar as the settings say. An account that they do not name goes to the end.
+fn Core.apply_order(mut c: Core) {
+    let order = c.prefs.account_order.clone()
+    if order.is_empty() { return }
+    let rank = [(order_rank(order, b.account), b.account) for b in c.inboxes]
+    for want in 0..rank.len() {
+        let best = want
+        for i in want + 1..rank.len() {
+            if rank[i].0 < rank[best].0 { best = i }
+        }
+        // Moves the row up and keeps the order of the others.
+        while best > want {
+            rank.swap(best, best - 1)
+            c.inboxes.swap(best, best - 1)
+            best -= 1
+        }
+    }
+}
+
+fn order_rank(order: Vec<tw.Account>, account: tw.Account) -> u64 {
+    for i in 0..order.len() {
+        if order[i] == account { return i }
+    }
+    order.len()
+}
