@@ -115,7 +115,7 @@ base64 = "0.23"
 # The update check reads the nightly release on every OS. Only macOS
 # downloads and installs an update.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-quick-xml = "0.42"
+quick-xml = "0.43"
 tar = "0.4"
 flate2 = { version = "1.1.11", default-features = false, features = [
   "rust_backend",
