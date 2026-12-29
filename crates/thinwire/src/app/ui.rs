@@ -3146,7 +3146,7 @@ fn thread(
             outbound: message.outbound,
             person_colors,
             sender: &message.sender,
-            person: snapshot.person(message),
+            user: snapshot.user(message),
             body: shown_body(message),
             links: &message.links,
             photo: message.photo.as_ref(),
@@ -3739,7 +3739,7 @@ struct Bubble<'a> {
     person_colors: bool,
     sender: &'a str,
     /// What the protocol knows about the sender of a group message.
-    person: Option<&'a thinwire_protocol::Person>,
+    user: Option<&'a thinwire_protocol::User>,
     body: &'a str,
     links: &'a [MessageLink],
     photo: Option<&'a MessagePhoto>,
@@ -4549,7 +4549,7 @@ fn bubble(
             message.protocol,
             message.conversation_id,
             message.sender,
-            message.person.map(|person| &person.id),
+            message.user.map(|user| &user.id),
             message.picture,
             out,
         );
@@ -4563,10 +4563,10 @@ fn sender_picture<'a>(
     snapshot: &'a View<'_>,
     message: &thinwire_protocol::ChatMessage,
 ) -> Option<&'a thinwire_protocol::ChatAvatar> {
-    if let Some(person) = snapshot.person(message)
-        && (person.unsaved || person.avatar.ready())
+    if let Some(user) = snapshot.user(message)
+        && (user.unsaved || user.avatar.ready())
     {
-        return person.avatar.ready().then_some(&person.avatar);
+        return user.avatar.ready().then_some(&user.avatar);
     }
     snapshot.sender_avatar(message.protocol, &message.conversation_id, &message.sender)
 }
@@ -4574,17 +4574,17 @@ fn sender_picture<'a>(
 /// The phone number of a sender who is not in the address book.
 fn unsaved_phone<'a>(message: &Bubble<'a>) -> Option<&'a str> {
     message
-        .person
-        .filter(|person| person.unsaved)
-        .and_then(|person| person.phone.as_deref())
+        .user
+        .filter(|user| user.unsaved)
+        .and_then(|user| user.phone.as_deref())
 }
 
-/// The name over the first bubble of a run. A person who is not in the
+/// The name over the first bubble of a run. A sender who is not in the
 /// address book has "~" before the name that they chose, and the phone number
 /// at the right end of the bubble (`right`).
 fn sender_line(ui: &mut egui::Ui, message: &Bubble<'_>, meta: egui::Color32, right: f32) {
     let ink = theme::sender_ink(message.sender, ui.visuals().dark_mode);
-    let name = if message.person.is_some_and(|person| person.unsaved) {
+    let name = if message.user.is_some_and(|user| user.unsaved) {
         format!("~ {}", message.sender)
     } else {
         message.sender.to_owned()

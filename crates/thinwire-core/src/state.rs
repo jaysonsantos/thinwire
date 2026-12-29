@@ -866,9 +866,9 @@ pub struct Snapshot {
     /// The people of each group chat whose protocol sent them, for the name
     /// completion after "@" in the compose field.
     chat_members: HashMap<(ProtocolId, String), Vec<thinwire_protocol::ChatMember>>,
-    /// The people who send in group chats, by their id in the protocol
-    /// (`AdapterEvent::Person`).
-    people: HashMap<(ProtocolId, thinwire_protocol::PersonId), thinwire_protocol::Person>,
+    /// The people and bots that send in group chats, by their id in the protocol
+    /// (`AdapterEvent::User`).
+    users: HashMap<(ProtocolId, thinwire_protocol::UserId), thinwire_protocol::User>,
     /// The chats whose people this session already asked for.
     members_asked: HashSet<(ProtocolId, String)>,
     /// Photos and videos attached to a thread and not sent yet, in order.
@@ -1390,7 +1390,7 @@ impl Snapshot {
             typing: crate::typing::Typing::default(),
             chat_status: HashMap::new(),
             chat_members: HashMap::new(),
-            people: HashMap::new(),
+            users: HashMap::new(),
             members_asked: HashSet::new(),
             attachments: HashMap::new(),
             attachment_note: None,
@@ -2035,8 +2035,8 @@ impl Snapshot {
                 conversation_id,
                 picture,
             } => self.note_sender_avatar(protocol, conversation_id, picture),
-            AdapterEvent::Person { protocol, person } => {
-                self.people.insert((protocol, person.id.clone()), person);
+            AdapterEvent::User { protocol, user } => {
+                self.users.insert((protocol, user.id.clone()), user);
             }
             AdapterEvent::AccountEnded { protocol } => {
                 self.ended_accounts.push(protocol);
@@ -3410,9 +3410,9 @@ impl Snapshot {
     /// The person who sent `message`, when the protocol gave an id and told
     /// more about that person.
     #[must_use]
-    pub fn person(&self, message: &ChatMessage) -> Option<&thinwire_protocol::Person> {
+    pub fn user(&self, message: &ChatMessage) -> Option<&thinwire_protocol::User> {
         let id = message.sender_id.clone()?;
-        self.people.get(&(message.protocol, id))
+        self.users.get(&(message.protocol, id))
     }
 
     /// The people of a group chat, for the name completion after "@" in the
@@ -7840,7 +7840,7 @@ impl Snapshot {
         }
         // A new session asks for the people of a chat again.
         self.chat_members.retain(|(owner, _), _| *owner != protocol);
-        self.people.retain(|(owner, _), _| *owner != protocol);
+        self.users.retain(|(owner, _), _| *owner != protocol);
         self.chat_keyboards
             .retain(|(owner, _), _| *owner != protocol);
         if self
@@ -14231,10 +14231,10 @@ mod tests {
     fn a_person_is_found_by_the_sender_id() {
         let store = SecretStore::memory();
         let mut snapshot = ready_with_chats(&store);
-        let id = thinwire_protocol::PersonId::new("1@lid");
-        let person = |phone: &str| AdapterEvent::Person {
+        let id = thinwire_protocol::UserId::new("1@lid");
+        let user = |phone: &str| AdapterEvent::User {
             protocol: ProtocolId::Telegram,
-            person: thinwire_protocol::Person {
+            user: thinwire_protocol::User {
                 id: id.clone(),
                 unsaved: true,
                 phone: Some(phone.into()),
@@ -14242,17 +14242,17 @@ mod tests {
             },
         };
         let mut row = telegram_text(-5, 1, "hi");
-        assert!(snapshot.person(&row).is_none(), "a message with no id");
+        assert!(snapshot.user(&row).is_none(), "a message with no id");
         row.sender_id = Some(id.clone());
-        snapshot.apply(person("1"));
-        snapshot.apply(person("2"));
-        let found = snapshot.person(&row).expect("the person");
+        snapshot.apply(user("1"));
+        snapshot.apply(user("2"));
+        let found = snapshot.user(&row).expect("the user");
         assert_eq!(found.phone.as_deref(), Some("2"));
         row.protocol = ProtocolId::Signal;
-        assert!(snapshot.person(&row).is_none(), "another account");
+        assert!(snapshot.user(&row).is_none(), "another account");
         row.protocol = ProtocolId::Telegram;
         snapshot.end_session(ProtocolId::Telegram);
-        assert!(snapshot.person(&row).is_none());
+        assert!(snapshot.user(&row).is_none());
     }
 
     #[test]

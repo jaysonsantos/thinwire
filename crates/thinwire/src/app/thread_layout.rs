@@ -345,7 +345,7 @@ mod tests {
             message("Ada", false, NOON + 60),
         ];
         for (row, id) in messages.iter_mut().zip(["1@lid", "2@lid"]) {
-            row.sender_id = Some(thinwire_protocol::PersonId::new(id));
+            row.sender_id = Some(thinwire_protocol::UserId::new(id));
         }
         let rows = thread_rows(&messages, true, &now(0));
         assert!(rows.iter().all(|row| row.show_sender && row.run_end));

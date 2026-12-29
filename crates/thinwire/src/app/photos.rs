@@ -277,7 +277,7 @@ pub(crate) fn paint_person(
     protocol: ProtocolId,
     conversation_id: &str,
     sender: &str,
-    id: Option<&thinwire_protocol::PersonId>,
+    id: Option<&thinwire_protocol::UserId>,
     avatar: Option<&ChatAvatar>,
     out: &mut Vec<Intent>,
 ) {
@@ -292,7 +292,7 @@ pub(crate) fn paint_person(
         .circle_filled(rect.center(), rect.width() * 0.5, ink.fill);
     // The texture key has a hash of the id or of the name, not the value. Two
     // people with one name have two pictures.
-    let who = name_hash(id.map_or(sender, thinwire_protocol::PersonId::as_str));
+    let who = name_hash(id.map_or(sender, thinwire_protocol::UserId::as_str));
     let key = format!("{conversation_id}/sender/{who:016x}");
     let shown = avatar.and_then(|avatar| avatar_image(ui, protocol, &key, avatar));
     if let Some(shown) = &shown {

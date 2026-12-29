@@ -37,7 +37,7 @@ use crate::SecretText;
 /// Version 18 adds calls: [`WireCommand::StartCall`] and the call commands
 /// after it, [`WireEvent::Call`], [`AppLine::CallMedia`], and
 /// [`HelperLine::CallMedia`]. An older peer cannot read those lines.
-/// Version 19 adds [`WireMessage::sender_id`] and [`WireEvent::Person`].
+/// Version 19 adds [`WireMessage::sender_id`] and [`WireEvent::User`].
 pub const PROTOCOL_VERSION: u32 = 19;
 
 /// One unreadable stretch on a history page.
@@ -460,20 +460,20 @@ pub struct WireMessage {
     /// it (version 15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_preview: Option<WireLinkPreview>,
-    /// The id of the sender. [`WireEvent::Person`] has more about that person
-    /// (version 19).
+    /// The id of the account of the sender, with the prefix of the protocol.
+    /// [`WireEvent::User`] has more about that sender (version 19).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_id: Option<String>,
 }
 
-/// What the helper knows about a person who sends in a group chat. `Debug`
+/// An account that sends in a group chat: a person or a bot. `Debug`
 /// shows no id and no phone number.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WirePerson {
+pub struct WireUser {
     /// The same id as [`WireMessage::sender_id`].
     pub id: String,
-    /// The person is not in the address book: the name is their own choice.
+    /// Not in the address book: the name is their own choice.
     #[serde(default)]
     pub unsaved: bool,
     /// The phone number, ready to show.
@@ -484,9 +484,9 @@ pub struct WirePerson {
     pub photo: Option<WirePhoto>,
 }
 
-impl fmt::Debug for WirePerson {
+impl fmt::Debug for WireUser {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("WirePerson(<redacted>)")
+        f.write_str("WireUser(<redacted>)")
     }
 }
 
@@ -818,9 +818,9 @@ pub enum WireEvent {
         conversation_id: String,
         photo: WirePhoto,
     },
-    /// A person who sends in a group chat, or a change of that person.
-    Person {
-        person: WirePerson,
+    /// A person or a bot that sends in a group chat, or a change of it.
+    User {
+        user: WireUser,
     },
     /// The reactions of one message now. An empty list has none.
     Reactions {
@@ -949,7 +949,7 @@ impl WireEvent {
             Self::FileReady { .. } => "file_ready",
             Self::FileFailed { .. } => "file_failed",
             Self::Avatar { .. } => "avatar",
-            Self::Person { .. } => "person",
+            Self::User { .. } => "user",
             Self::Reactions { .. } => "reactions",
             Self::Call { .. } => "call",
         }

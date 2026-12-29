@@ -8,7 +8,7 @@ use thinwire_ipc::{
     SecretText, WireAccountState, WireArrival, WireAudio, WireCall, WireCallMedia, WireCallPhase,
     WireCommand, WireConversation, WireDelivery, WireDocument, WireEvent, WireFile,
     WireHistoryCursor, WireHistorySkip, WireLinkPreview, WireMediaKind, WireMention, WireMessage,
-    WirePerson, WirePhoto, WireProtocol, WireQuote, WireStatus, WireStoreAccess, WireVideo,
+    WirePhoto, WireProtocol, WireQuote, WireStatus, WireStoreAccess, WireUser, WireVideo,
 };
 
 use crate::media::{
@@ -655,16 +655,16 @@ pub(crate) fn event_to_wire(protocol: ProtocolId, event: AdapterEvent) -> Option
             protocol: seen,
             file_id,
         } if own(seen) => WireEvent::FileFailed { file_id },
-        AdapterEvent::Person {
+        AdapterEvent::User {
             protocol: seen,
-            person,
-        } if own(seen) => WireEvent::Person {
-            person: WirePerson {
-                id: person.id.as_str().to_owned(),
-                unsaved: person.unsaved,
-                phone: person.phone,
+            user,
+        } if own(seen) => WireEvent::User {
+            user: WireUser {
+                id: user.id.as_str().to_owned(),
+                unsaved: user.unsaved,
+                phone: user.phone,
                 // A picture that does not fit one line does not cross.
-                photo: person
+                photo: user
                     .avatar
                     .bytes
                     .filter(|bytes| {
@@ -931,14 +931,14 @@ pub(crate) fn event_from_wire(protocol: ProtocolId, event: WireEvent) -> Option<
             conversation_id,
             bytes: ImageBytes::new(photo.bytes),
         },
-        WireEvent::Person { person } => AdapterEvent::Person {
+        WireEvent::User { user } => AdapterEvent::User {
             protocol,
-            person: crate::Person {
-                id: crate::PersonId::new(person.id),
-                unsaved: person.unsaved,
-                phone: person.phone,
+            user: crate::User {
+                id: crate::UserId::new(user.id),
+                unsaved: user.unsaved,
+                phone: user.phone,
                 avatar: crate::ChatAvatar {
-                    bytes: person
+                    bytes: user
                         .photo
                         .filter(|photo| !photo.bytes.is_empty())
                         .map(|photo| ImageBytes::new(photo.bytes)),
@@ -1368,7 +1368,7 @@ fn message_from_wire(protocol: ProtocolId, message: Box<WireMessage>) -> ChatMes
         edited: false,
         keyboard: None,
         link_preview: message.link_preview.and_then(link_preview_from_wire),
-        sender_id: message.sender_id.map(crate::PersonId::new),
+        sender_id: message.sender_id.map(crate::UserId::new),
     }
 }
 
@@ -1875,12 +1875,12 @@ mod tests {
     /// A person crosses with the phone number and with or without a picture,
     /// and a message keeps the id of its sender. `Debug` shows neither.
     #[test]
-    fn a_person_and_the_sender_id_cross_the_pipe() {
-        let id = crate::PersonId::new("223853863252019@lid");
+    fn a_user_and_the_sender_id_cross_the_pipe() {
+        let id = crate::UserId::new("whatsapp:223853863252019@lid");
         for bytes in [Some(ImageBytes::new(vec![0xFF, 0xD8, 1])), None] {
-            let event = AdapterEvent::Person {
+            let event = AdapterEvent::User {
                 protocol: ProtocolId::WhatsApp,
-                person: crate::Person {
+                user: crate::User {
                     id: id.clone(),
                     unsaved: true,
                     phone: Some("+1 212-555-0142".into()),

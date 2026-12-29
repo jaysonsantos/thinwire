@@ -1278,11 +1278,11 @@ pub enum AdapterEvent {
         conversation_id: String,
         picture: SenderPicture,
     },
-    /// A person who sends in a group chat, or a change of that person. It
+    /// A person or a bot that sends in a group chat, or a change of it. It
     /// replaces what the protocol sent before for the same id.
-    Person {
+    User {
         protocol: ProtocolId,
-        person: Person,
+        user: User,
     },
     /// The small picture of a chat, as image bytes: a contact or a group
     /// picture. It changes only the picture of that row. No bytes: the chat
@@ -1544,7 +1544,7 @@ impl AdapterEvent {
             | Self::Call { protocol, .. }
             | Self::ChatMembers { protocol, .. }
             | Self::SenderAvatar { protocol, .. }
-            | Self::Person { protocol, .. }
+            | Self::User { protocol, .. }
             | Self::MessagesFound { protocol, .. }
             | Self::OlderHistoryLoaded { protocol, .. }
             | Self::HistoryLoaded { protocol, .. }
@@ -1631,7 +1631,7 @@ impl AdapterEvent {
             | Self::Call { protocol, .. }
             | Self::ChatMembers { protocol, .. }
             | Self::SenderAvatar { protocol, .. }
-            | Self::Person { protocol, .. }
+            | Self::User { protocol, .. }
             | Self::MessagesFound { protocol, .. }
             | Self::HistoryLoaded { protocol, .. }
             | Self::OlderHistoryLoaded { protocol, .. } => Some(*protocol),
@@ -2118,18 +2118,20 @@ pub struct ChatMessage {
     pub keyboard: Option<crate::keyboard::MessageKeyboard>,
     /// The preview card of a web link, as the protocol sent it.
     pub link_preview: Option<crate::link_preview::LinkPreview>,
-    /// The id of the sender in the protocol, so two people with one name are
-    /// two people. [`AdapterEvent::Person`] has more about that person.
+    /// The account that sent the message, so two senders with one name are
+    /// two senders. [`AdapterEvent::User`] has more about that sender.
     /// `None` when the protocol gives no id.
-    pub sender_id: Option<PersonId>,
+    pub sender_id: Option<UserId>,
 }
 
-/// The id of a person in the protocol: the LID for WhatsApp. `Debug` does not
-/// show it.
+/// The id of an account of a person or a bot: the id that the protocol itself
+/// uses, in the form of the conversation id of the one-to-one chat with that
+/// account. For WhatsApp it is `whatsapp:` and the LID, or the phone JID while
+/// the LID is not known. `Debug` does not show it.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct PersonId(String);
+pub struct UserId(String);
 
-impl PersonId {
+impl UserId {
     #[must_use]
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
@@ -2141,29 +2143,29 @@ impl PersonId {
     }
 }
 
-impl fmt::Debug for PersonId {
+impl fmt::Debug for UserId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PersonId(<redacted>)")
+        f.write_str("UserId(<redacted>)")
     }
 }
 
-/// What the protocol knows about a person who sends in a group chat. The
-/// name stays on each message. `Debug` shows no id and no phone number.
+/// An account of the protocol that sends in a group chat: a person or a bot.
+/// It is never the user of this app. The name stays on each message. `Debug` shows no id and no phone number.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Person {
+pub struct User {
     /// The same id as [`ChatMessage::sender_id`].
-    pub id: PersonId,
-    /// The person is not in the address book of the user: the name is their
-    /// own choice, so the shell marks it.
+    pub id: UserId,
+    /// Not in the address book of this account: the name is their own choice,
+    /// so the shell marks it.
     pub unsaved: bool,
     /// The phone number, ready to show.
     pub phone: Option<String>,
     pub avatar: crate::media::ChatAvatar,
 }
 
-impl fmt::Debug for Person {
+impl fmt::Debug for User {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Person")
+        f.debug_struct("User")
             .field("unsaved", &self.unsaved)
             .finish_non_exhaustive()
     }

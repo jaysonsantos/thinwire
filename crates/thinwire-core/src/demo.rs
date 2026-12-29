@@ -1130,7 +1130,7 @@ fn unsaved_senders_chat() -> Vec<ChatMessage> {
         .enumerate()
         .map(|(index, (id, sender, body, offset))| {
             let mut row = message(BOOK_CLUB, index, sender, body, NOW + offset);
-            row.sender_id = Some(thinwire_protocol::PersonId::new(*id));
+            row.sender_id = Some(thinwire_protocol::UserId::new(*id));
             row
         })
         .collect()
@@ -1143,10 +1143,10 @@ fn unsaved_senders() -> Vec<AdapterEvent> {
         ("long", "+44 1632 960983", None),
     ]
     .into_iter()
-    .map(|(id, phone, picture)| AdapterEvent::Person {
+    .map(|(id, phone, picture)| AdapterEvent::User {
         protocol: ProtocolId::Telegram,
-        person: thinwire_protocol::Person {
-            id: thinwire_protocol::PersonId::new(id),
+        user: thinwire_protocol::User {
+            id: thinwire_protocol::UserId::new(id),
             unsaved: true,
             phone: Some(phone.to_owned()),
             avatar: thinwire_protocol::ChatAvatar {
@@ -1683,7 +1683,7 @@ mod tests {
                     assert_eq!(messages.len(), 5, "{name}");
                     let unsaved = messages
                         .iter()
-                        .filter(|row| view.person(row).is_some_and(|person| person.unsaved));
+                        .filter(|row| view.user(row).is_some_and(|person| person.unsaved));
                     assert_eq!(unsaved.count(), 3, "{name}");
                 }
                 Scenario::LinkPreview => {
