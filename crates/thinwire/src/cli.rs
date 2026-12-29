@@ -725,6 +725,7 @@ mod tests {
             loaded: true,
             messages: vec![MessageInfo {
                 id: "1".into(),
+                sender_id: None,
                 sender: "Ada".into(),
                 text: "hello".into(),
                 outbound: true,

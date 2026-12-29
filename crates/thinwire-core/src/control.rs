@@ -284,7 +284,11 @@ pub struct ChatInfo {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageInfo {
     pub id: String,
-    /// The sender name. Empty for an own message of some protocols.
+    /// The id of the sender. Two people can have one name, and a name can
+    /// change. An own message has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
+    /// The sender name, for a person who reads the reply.
     pub sender: String,
     pub text: String,
     pub outbound: bool,
@@ -610,6 +614,7 @@ fn message_info(row: &ChatMessage, sender: &str) -> MessageInfo {
     });
     MessageInfo {
         id: row.id.clone(),
+        sender_id: row.sender_id.as_ref().map(|id| id.as_str().to_owned()),
         sender: sender.to_owned(),
         text: row.body.clone(),
         outbound: row.outbound,
@@ -1179,6 +1184,19 @@ mod tests {
         };
         assert!(loaded);
         assert_eq!(messages.len(), 2);
+        let view = core.view();
+        for info in &messages {
+            let rows = view.selected_messages();
+            let row = rows.iter().find(|row| row.id == info.id).expect("the row");
+            assert_eq!(info.sender_id.is_none(), info.outbound);
+            assert_eq!(
+                info.sender_id.as_deref(),
+                row.sender_id
+                    .as_ref()
+                    .map(thinwire_protocol::UserId::as_str)
+            );
+            assert_eq!(info.sender, view.sender_name(row));
+        }
         let newest = core
             .view()
             .selected_messages()
@@ -1350,6 +1368,7 @@ mod tests {
             loaded: true,
             messages: vec![MessageInfo {
                 id: "1".into(),
+                sender_id: Some("telegram:777".into()),
                 sender: "Ada Park".into(),
                 text: "the door code is 4711".into(),
                 outbound: false,
@@ -1361,7 +1380,7 @@ mod tests {
             }],
         };
         let text = format!("{reply:?}");
-        for secret in ["Ada", "4711"] {
+        for secret in ["777", "Ada", "4711"] {
             assert!(!text.contains(secret), "{text}");
         }
     }
