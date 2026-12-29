@@ -30,6 +30,7 @@ The WhatsApp client is not in the app. It runs in a separate program, `thinwire-
 - If the helper stops, the app starts it again after 1, 2, 4, and 8 seconds. The account then links again from its session store. Each send with no answer shows "Not sent".
 - After 5 failures in a row, the account row shows "Helper stopped." and Restart. Restart starts the helper again.
 - Only one helper process uses the session store. A second helper finds the lock and does not start.
+- Voice and video calls (ADR `0019`, experimental): a one-to-one chat has a call button when the app also has the feature `video`. Settings > Calls has the camera, the microphone, and the speaker. The call window can float over other windows. On Linux, calls need the GStreamer plugins `good` and `bad` and an H.264 encoder and decoder (`openh264`, or `x264` and `libav`). Group calls ring only on the phone.
 - The device store stays in the platform app-data directory, not in git.
 - The helper encrypts `device.sqlite`. It stores a random key in the OS keychain. The service is `thinwire`. The account is `whatsapp.store_key`. The key is not in a file, a log line, a command line, or an environment variable.
 - This encryption does not stop a program that runs as the same user and can read the keychain.

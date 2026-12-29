@@ -30,7 +30,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender}
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::convert::{command_to_wire, event_from_wire, wire_protocol};
+use super::convert::{
+    command_to_wire, event_from_wire, media_from_wire, media_to_wire, wire_protocol,
+};
 use super::launch::{HelperInput, HelperLauncher, HelperOutput, HelperProcess};
 use crate::adapter::{
     APP_CLOSE_LIMIT, AccountState, AdapterCommand, AdapterError, AdapterEvent, AdapterStatus,
@@ -38,6 +40,7 @@ use crate::adapter::{
     emit_account, emit_chat_list_loaded, emit_command_failed, emit_helper, emit_history_loaded,
     emit_notice, emit_older_history_loaded, emit_send_rejected, emit_status, emit_stopped,
 };
+use crate::call::{CallBus, CallEnd, CallMedia, CallPacket, CallPhase, CallUpdate};
 use crate::whatsapp::WhatsAppPhoneVault;
 
 // region: timing
@@ -132,6 +135,7 @@ pub struct HelperAdapter {
     launcher: Arc<dyn HelperLauncher>,
     phone: Option<Arc<WhatsAppPhoneVault>>,
     timing: HelperTiming,
+    calls: Option<Arc<CallBus>>,
     supervisor: Option<UnboundedSender<Msg>>,
 }
 
@@ -149,6 +153,7 @@ impl HelperAdapter {
             launcher,
             phone,
             timing: HelperTiming::APP,
+            calls: None,
             supervisor: None,
         }
     }
@@ -157,6 +162,15 @@ impl HelperAdapter {
     #[must_use]
     pub const fn with_timing(mut self, timing: HelperTiming) -> Self {
         self.timing = timing;
+        self
+    }
+
+    /// The app has the devices of a call, and `bus` carries their media
+    /// (ADR 0019). Without this, the account row offers no call.
+    #[must_use]
+    pub fn with_calls(mut self, bus: Arc<CallBus>) -> Self {
+        self.spec.capabilities.calls = true;
+        self.calls = Some(bus);
         self
     }
 
@@ -197,6 +211,8 @@ impl ProtocolAdapter for HelperAdapter {
             launcher: Arc::clone(&self.launcher),
             phone: self.phone.clone(),
             timing: self.timing,
+            calls: self.calls.clone(),
+            call: None,
             events,
             inbox: tx.downgrade(),
             link: None,
@@ -367,6 +383,9 @@ struct Supervisor {
     launcher: Arc<dyn HelperLauncher>,
     phone: Option<Arc<WhatsAppPhoneVault>>,
     timing: HelperTiming,
+    calls: Option<Arc<CallBus>>,
+    /// The call that is not over. It ends with the helper process.
+    call: Option<CallUpdate>,
     events: EventTx,
     /// The supervisor's own queue, for the tasks of a helper process. Weak:
     /// when the adapter is dropped, the queue closes and the helper ends.
@@ -737,8 +756,16 @@ impl Supervisor {
             }
             WireCommand::ViewChat { .. }
             | WireCommand::MarkRead { .. }
-            | WireCommand::SetAutoDownload { .. } => {}
-            WireCommand::DeleteMessage {
+            | WireCommand::SetAutoDownload { .. }
+            // A call ends with its helper: `end_call` said so.
+            | WireCommand::AnswerCall { .. }
+            | WireCommand::EndCall { .. }
+            | WireCommand::SetCallMuted { .. }
+            | WireCommand::SetCallCamera { .. } => {}
+            WireCommand::StartCall {
+                conversation_id, ..
+            }
+            | WireCommand::DeleteMessage {
                 conversation_id, ..
             }
             | WireCommand::React {
@@ -865,8 +892,16 @@ impl Supervisor {
         } = process;
         tracing::info!(protocol = %self.protocol, run, ?pid, "helper started");
         let (lines, line_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(write_lines(stdin, line_rx));
-        tokio::spawn(read_lines(stdout, run, self.inbox.clone()));
+        if let Some(calls) = &self.calls {
+            calls.clear();
+        }
+        tokio::spawn(write_lines(stdin, line_rx, self.calls.clone()));
+        tokio::spawn(read_lines(
+            stdout,
+            run,
+            self.inbox.clone(),
+            self.calls.clone(),
+        ));
         if let Some(stderr) = stderr {
             tokio::spawn(log_stderr(stderr, self.protocol));
         }
@@ -1008,9 +1043,23 @@ impl Supervisor {
             | AdapterEvent::SendRejected { request, .. } => {
                 self.sends.remove(request);
             }
+            AdapterEvent::Call { update, .. } => {
+                self.call = (!matches!(update.phase, CallPhase::Ended(_))).then(|| update.clone());
+            }
             _ => {}
         }
         let _ = self.events.send(event);
+    }
+
+    /// The helper process is gone, and its call with it.
+    fn end_call(&mut self) {
+        if let Some(mut update) = self.call.take() {
+            update.phase = CallPhase::Ended(CallEnd::Failed);
+            let _ = self.events.send(AdapterEvent::Call {
+                protocol: self.protocol,
+                update,
+            });
+        }
     }
 
     /// The helper ended by itself, or it broke the protocol (ADR 0012
@@ -1019,6 +1068,7 @@ impl Supervisor {
         let Some(mut link) = self.link.take() else {
             return;
         };
+        self.end_call();
         let stable = link.started.elapsed() >= self.timing.stable_run;
         // Commands that waited for `Hello` never crossed the pipe.
         let unsent = if link.greeted {
@@ -1133,6 +1183,7 @@ impl Supervisor {
     /// from the session store.
     fn stop_for(&mut self, fault: HelperFault) {
         self.link = None;
+        self.end_call();
         self.restart_at = None;
         self.wake_link = None;
         if !self.linked_once {
@@ -1188,6 +1239,7 @@ impl Supervisor {
     /// The helper process is gone, or it goes now. No client runs.
     fn finish_stop(&mut self) {
         self.link = None;
+        self.end_call();
         self.stop_deadline = None;
         self.sends.clear();
         emit_stopped(&self.events, self.protocol);
@@ -1237,8 +1289,37 @@ fn notify(inbox: &WeakUnboundedSender<Msg>, msg: Msg) {
 
 /// Owns the helper's stdin. It ends when the link is dropped, and the pipe
 /// then closes.
-async fn write_lines(mut stdin: HelperInput, mut lines: UnboundedReceiver<String>) {
-    while let Some(line) = lines.recv().await {
+///
+/// The media of a call goes out here and not through the queue of the
+/// supervisor: a helper that reads slowly then makes the bounded queue of
+/// the bus drop old media.
+async fn write_lines(
+    mut stdin: HelperInput,
+    mut lines: UnboundedReceiver<String>,
+    calls: Option<Arc<CallBus>>,
+) {
+    let media = async || match &calls {
+        Some(calls) => calls.to_service.next().await,
+        None => std::future::pending().await,
+    };
+    loop {
+        let line = tokio::select! {
+            biased;
+            line = lines.recv() => match line {
+                Some(line) => line,
+                None => return,
+            },
+            packet = media() => match encode(&AppLine::CallMedia {
+                call: packet.call,
+                media: media_to_wire(packet.media),
+            }) {
+                Ok(line) => line,
+                Err(_) => {
+                    tracing::warn!("a picture of a call is too large for one line");
+                    continue;
+                }
+            },
+        };
         if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
             return;
         }
@@ -1246,10 +1327,30 @@ async fn write_lines(mut stdin: HelperInput, mut lines: UnboundedReceiver<String
 }
 
 /// Reads the helper's stdout until it ends or breaks.
-async fn read_lines(stdout: HelperOutput, run: u64, inbox: WeakUnboundedSender<Msg>) {
+async fn read_lines(
+    stdout: HelperOutput,
+    run: u64,
+    inbox: WeakUnboundedSender<Msg>,
+    calls: Option<Arc<CallBus>>,
+) {
     let mut frames = FrameReader::new(BufReader::new(stdout));
     let why = loop {
         match frames.next::<HelperLine>().await {
+            // Sound does not wait for the supervisor.
+            Ok(Some(HelperLine::CallMedia { call, media })) => {
+                if let Some(calls) = &calls {
+                    let whole = calls.from_service.push(CallPacket {
+                        call,
+                        media: media_from_wire(media),
+                    });
+                    if !whole {
+                        calls.to_service.push(CallPacket {
+                            call,
+                            media: CallMedia::KeyframeNeeded,
+                        });
+                    }
+                }
+            }
             Ok(Some(line)) => notify(&inbox, Msg::Line { run, line }),
             Ok(None) => break Ended::Closed,
             Err(error) => break Ended::BadLine(error),

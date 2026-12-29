@@ -10,7 +10,7 @@
 
 mod gif;
 mod gif_file;
-mod player;
+pub(crate) mod player;
 
 use eframe::egui::{self, RichText};
 use thinwire_core::Intent;

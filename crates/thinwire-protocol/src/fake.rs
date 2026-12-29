@@ -27,6 +27,7 @@ pub(crate) const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     mentions: false,
     message_search: false,
     mark_read: false,
+    calls: false,
 };
 
 /// Worker-side fake. Deliberately has no egui/eframe imports.

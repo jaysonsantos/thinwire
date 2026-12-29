@@ -140,10 +140,12 @@ async fn run(cli: Cli) -> i32 {
     // lock, so no other helper writes there.
     thinwire_whatsapp::clear_voice_files();
     let phone = Arc::new(WhatsAppPhoneVault::new());
-    let adapter = WhatsAppAdapter::new(Arc::clone(&phone));
+    let calls = Arc::new(thinwire_protocol::CallBus::default());
+    let adapter = WhatsAppAdapter::new(Arc::clone(&phone)).with_calls(Arc::clone(&calls));
     let config = ServeConfig {
         helper_version: env!("CARGO_PKG_VERSION"),
         phone: Some(phone),
+        calls: Some(calls),
     };
     match serve(Box::new(adapter), config, tokio::io::stdin(), stdout).await {
         ServeEnd::Shutdown | ServeEnd::AppGone => exit::OK,

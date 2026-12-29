@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
-use thinwire_protocol::ProtocolKind;
+use thinwire_protocol::{CallPhase, ProtocolKind};
 
 #[cfg(feature = "whatsapp-web")]
 use thinwire_protocol::WhatsAppPhoneVault;
@@ -15,6 +15,7 @@ use thinwire_protocol::{
     ordered_topics, telegram_api_available, topic_mute_id, with_outbox_read,
 };
 
+use crate::calls::{ActiveCall, CallAlert, Calls};
 use crate::control::{ErrorCode, Replier, Reply};
 use crate::message_search::{MessageSearch, SEARCH_MIN_CHARS, SearchTarget};
 use crate::mutes::{ChatMute, ChatMutes};
@@ -794,6 +795,10 @@ pub struct Snapshot {
     notices: HashMap<ProtocolId, (String, u64)>,
     /// The number of the last note of any protocol.
     notice_serial: u64,
+    /// The call of the app (ADR 0019).
+    calls: Calls,
+    /// Notifications of the call that the core has not sent yet.
+    call_alerts: Vec<(ProtocolId, CallAlert)>,
     /// The chat the adapters were last told the user looks at (`ViewChat`
     /// or `ViewTopic`). The topic is `None` for a chat that has no topics.
     /// The topic list is not a viewed chat.
@@ -1357,6 +1362,8 @@ impl Snapshot {
             list_on_link: HashSet::new(),
             notices: HashMap::new(),
             notice_serial: 0,
+            calls: Calls::default(),
+            call_alerts: Vec::new(),
             viewed: None,
             window_focused: true,
             timed_out: Vec::new(),
@@ -1702,10 +1709,8 @@ impl Snapshot {
                 conversation_id,
                 detail,
             } => self.command_failed(protocol, conversation_id.as_deref(), &detail),
-            AdapterEvent::Notice { protocol, text } => {
-                self.notice_serial += 1;
-                self.notices.insert(protocol, (text, self.notice_serial));
-            }
+            AdapterEvent::Notice { protocol, text } => self.show_notice(protocol, text),
+            AdapterEvent::Call { protocol, update } => self.apply_call(protocol, update),
             // Internal: the host unwraps stamped login events in poll_events.
             AdapterEvent::Login { .. } => {}
             // `apply` unwraps it.
@@ -3526,6 +3531,133 @@ impl Snapshot {
         self.accounts
             .iter()
             .any(|row| row.caps.id == protocol && row.linked() && row.caps.sends_media)
+    }
+
+    fn show_notice(&mut self, protocol: ProtocolId, text: String) {
+        self.notice_serial += 1;
+        self.notices.insert(protocol, (text, self.notice_serial));
+    }
+
+    /// The call that the window shows.
+    #[must_use]
+    pub const fn call(&self) -> Option<&ActiveCall> {
+        self.calls.active()
+    }
+
+    fn call_devices(&self, protocol: ProtocolId) -> bool {
+        self.accounts
+            .iter()
+            .any(|row| row.caps.id == protocol && row.linked() && row.caps.calls)
+    }
+
+    fn apply_call(&mut self, protocol: ProtocolId, update: thinwire_protocol::CallUpdate) {
+        let devices = self.call_devices(protocol);
+        let note = self
+            .calls
+            .apply(protocol, update, devices, crate::core::unix_now());
+        if let Some(text) = note.notice {
+            self.show_notice(protocol, text);
+        }
+        if let Some(alert) = note.alert {
+            self.call_alerts.push((protocol, alert));
+        }
+    }
+
+    fn forget_call(&mut self, protocol: ProtocolId) {
+        if let Some(call) = self.calls.forget(protocol) {
+            self.dismiss_call_alert(call);
+        }
+    }
+
+    fn dismiss_call_alert(&mut self, call: ActiveCall) {
+        let conversation_id = call.update.conversation_id;
+        self.call_alerts
+            .push((call.protocol, CallAlert::Dismiss { conversation_id }));
+    }
+
+    pub(crate) fn take_call_alerts(&mut self) -> Vec<(ProtocolId, CallAlert)> {
+        std::mem::take(&mut self.call_alerts)
+    }
+
+    /// The header of this chat offers a call: a one-to-one chat of an
+    /// account that can call, and no other call runs.
+    #[must_use]
+    pub fn can_call(&self, protocol: ProtocolId, conversation_id: &str) -> bool {
+        self.calls.active().is_none()
+            && self.call_devices(protocol)
+            && self
+                .conversation(protocol, conversation_id)
+                .is_some_and(|row| !row.is_group && !row.placeholder)
+    }
+
+    pub fn start_call(&mut self, protocol: ProtocolId, conversation_id: &str, video: bool) {
+        if self.can_call(protocol, conversation_id) {
+            self.push(AdapterCommand::StartCall {
+                protocol,
+                conversation_id: conversation_id.to_owned(),
+                video,
+            });
+        }
+    }
+
+    /// Answer the call that rings. The window shows it at once, so a second
+    /// click does nothing.
+    pub fn answer_call(&mut self, video: bool) {
+        let Some(call) = self.calls.active_mut() else {
+            return;
+        };
+        if call.update.phase != CallPhase::Ringing {
+            return;
+        }
+        call.update.phase = CallPhase::Connecting;
+        let video = video && call.update.video;
+        let answered = call.clone();
+        self.push(AdapterCommand::AnswerCall {
+            protocol: answered.protocol,
+            call: answered.update.call,
+            video,
+        });
+        self.dismiss_call_alert(answered);
+    }
+
+    pub fn end_call(&mut self) {
+        if let Some(call) = self.calls.drop_active() {
+            self.push(AdapterCommand::EndCall {
+                protocol: call.protocol,
+                call: call.update.call,
+            });
+            self.dismiss_call_alert(call);
+        }
+    }
+
+    /// The microphone stops at once. The adapter confirms it.
+    pub fn set_call_muted(&mut self, muted: bool) {
+        if let Some(call) = self.calls.active_mut()
+            && call.has_media()
+        {
+            if muted {
+                call.update.muted = true;
+            }
+            let (protocol, call) = (call.protocol, call.update.call);
+            self.push(AdapterCommand::SetCallMuted {
+                protocol,
+                call,
+                muted,
+            });
+        }
+    }
+
+    /// The camera stops at once. It starts when the adapter confirms it.
+    pub fn set_call_camera(&mut self, on: bool) {
+        if let Some(call) = self.calls.active_mut()
+            && call.update.phase == CallPhase::Active
+        {
+            if !on {
+                call.update.camera = false;
+            }
+            let (protocol, call) = (call.protocol, call.update.call);
+            self.push(AdapterCommand::SetCallCamera { protocol, call, on });
+        }
     }
 
     /// The menu of this chat row offers "Mark as read": the protocol has
@@ -7680,6 +7812,7 @@ impl Snapshot {
             .retain(|(owner, _), _| *owner != protocol);
         self.drafts.retain(|(owner, _, _), _| *owner != protocol);
         self.typing.forget(protocol);
+        self.forget_call(protocol);
         // A status is true only while the session is live.
         self.chat_status.retain(|(owner, _), _| *owner != protocol);
         // A request to this session gets no answer: the search stops.

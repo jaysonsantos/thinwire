@@ -18,6 +18,7 @@ use super::ui::{self, Hints};
 struct Scene {
     core: Core,
     hints: Hints,
+    call: super::call::CallWindow,
     /// Height of the last photo box this frame. Zero when the screen has none.
     photo_box_height: f32,
     /// Height of the bubble that holds that photo. Zero when the screen has none.
@@ -48,6 +49,7 @@ fn scene(scenario: Scenario, theme: ThemeMode) -> (Runtime, Scene) {
     let scene = Scene {
         core,
         hints: Hints::default(),
+        call: super::call::CallWindow::new(thinwire_protocol::CallHub::default()),
         photo_box_height: 0.0,
         photo_row_height: 0.0,
     };
@@ -62,8 +64,14 @@ fn draw(ui: &mut egui::Ui, state: &mut Scene) {
     let mut out = Vec::new();
     let view = state.core.view();
     let mut player = super::audio::Player::new();
+    state.call.follow(view.call());
+    if view.call().is_some() {
+        state.call.show_demo(ui.ctx());
+    }
+    state.call.bar(ui, &view, &mut out);
     ui::draw(ui, &view, &mut state.hints, &mut player, &mut out);
     ui::draw_other_pane(ui, &mut state.core, &mut player, &mut out);
+    state.call.overlay(ui.ctx(), &state.core.view(), &mut out);
     state.photo_box_height = ui.data(|data| {
         data.get_temp(egui::Id::unique("thinwire-photo-box-height"))
             .unwrap_or(0.0)
@@ -208,6 +216,86 @@ shots! {
     showcase => Showcase,
     all_chats => AllChats,
     link_preview => LinkPreview,
+    incoming_call => IncomingCall,
+    video_call => VideoCall,
+}
+
+/// The floating call window. A test has one window, so egui draws the
+/// floating one inside it.
+fn float_call(_: &egui::Context, scene: &mut Scene) {
+    scene.call.float_demo();
+}
+
+/// The camera, the microphone, and the speaker of a call.
+fn open_call_devices(ctx: &egui::Context, scene: &mut Scene) {
+    scene.call.show_demo(ctx);
+    super::call::open_devices(ctx);
+}
+
+#[test]
+fn call_float_light() {
+    shoot_call(
+        "call_float",
+        Scenario::VideoCall,
+        ThemeMode::Light,
+        [1100.0, 720.0],
+        float_call,
+    );
+}
+
+#[test]
+fn call_float_dark() {
+    shoot_call(
+        "call_float",
+        Scenario::VideoCall,
+        ThemeMode::Dark,
+        [1100.0, 720.0],
+        float_call,
+    );
+}
+
+#[test]
+fn call_devices_light() {
+    shoot_call(
+        "call_devices",
+        Scenario::LongChat,
+        ThemeMode::Light,
+        [1100.0, 720.0],
+        open_call_devices,
+    );
+}
+
+#[test]
+fn call_devices_dark_in_a_small_window() {
+    shoot_call(
+        "call_devices",
+        Scenario::LongChat,
+        ThemeMode::Dark,
+        [800.0, 600.0],
+        open_call_devices,
+    );
+}
+
+fn shoot_call(
+    name: &str,
+    scenario: Scenario,
+    theme: ThemeMode,
+    size: [f32; 2],
+    open: fn(&egui::Context, &mut Scene),
+) {
+    let (runtime, built) = scene(scenario, theme);
+    let mut harness = Harness::builder()
+        .with_size(size)
+        .wgpu()
+        .build_ui_state(draw, built);
+    harness.run_steps(3);
+    let ctx = harness.ctx.clone();
+    open(&ctx, harness.state_mut());
+    harness.run_steps(6);
+    let (width, height) = (size[0] as u32, size[1] as u32);
+    harness.snapshot(format!("{name}-{}-{width}x{height}", theme_slug(theme)));
+    drop(harness);
+    drop(runtime);
 }
 
 /// A loaded photo and a failed photo of the same size keep the same box

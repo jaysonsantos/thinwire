@@ -286,7 +286,7 @@ const BUNDLE_PLUGIN_DIR: &str = "PlugIns";
 /// So when the environment names no plugin folder, the plugin folders of
 /// the build shell are scanned. A release `Thinwire.app` carries its own
 /// GStreamer runtime, and its plugin folder is scanned too.
-fn init() -> Result<(), VideoError> {
+pub(crate) fn init() -> Result<(), VideoError> {
     static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let started = *STARTED.get_or_init(|| {
         if gst::init().is_err() {
@@ -325,7 +325,7 @@ fn init() -> Result<(), VideoError> {
 }
 
 /// The RGBA picture of one sample, with its rows packed.
-fn frame_of(sample: &gst::Sample) -> Option<Frame> {
+pub(crate) fn frame_of(sample: &gst::Sample) -> Option<Frame> {
     let buffer = sample.buffer()?;
     let info = gst_video::VideoInfo::from_caps(sample.caps()?).ok()?;
     let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info).ok()?;

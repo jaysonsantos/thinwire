@@ -127,6 +127,8 @@ pub struct Settings {
     /// When photos and videos download with no click. Default: on an
     /// unmetered network.
     media_download: crate::MediaDownload,
+    /// The camera, the microphone, and the speaker of calls (ADR 0019).
+    call_devices: crate::CallDevices,
     path: PathBuf,
     persist_pending: bool,
     persist_epoch: u64,
@@ -196,6 +198,11 @@ const PERSON_COLORS_KEY: &str = "person_colors";
 /// Settings key of the automatic download of photos and videos.
 const MEDIA_DOWNLOAD_KEY: &str = "media_download";
 
+/// Settings keys of the devices of calls.
+const CALL_CAMERA_KEY: &str = "call_camera";
+const CALL_MICROPHONE_KEY: &str = "call_microphone";
+const CALL_SPEAKER_KEY: &str = "call_speaker";
+
 /// Settings key of the WhatsApp helper path.
 const WHATSAPP_HELPER_KEY: &str = "whatsapp_helper";
 /// Settings key of the Signal helper path.
@@ -247,6 +254,11 @@ impl Settings {
             media_download: read_word(&path, MEDIA_DOWNLOAD_KEY)
                 .and_then(|word| crate::MediaDownload::parse(&word))
                 .unwrap_or_default(),
+            call_devices: crate::CallDevices {
+                camera: read_text(&path, CALL_CAMERA_KEY),
+                microphone: read_text(&path, CALL_MICROPHONE_KEY),
+                speaker: read_text(&path, CALL_SPEAKER_KEY),
+            },
             path,
             persist_pending: false,
             persist_epoch: 0,
@@ -282,6 +294,7 @@ impl Settings {
             local_control_send: false,
             person_colors: false,
             media_download: crate::MediaDownload::default(),
+            call_devices: crate::CallDevices::default(),
             path: PathBuf::new(),
             persist_pending: false,
             persist_epoch: 0,
@@ -453,6 +466,23 @@ impl Settings {
     #[must_use]
     pub const fn send_typing(&self) -> bool {
         self.send_typing
+    }
+
+    /// The camera, the microphone, and the speaker of calls.
+    #[must_use]
+    pub const fn call_devices(&self) -> &crate::CallDevices {
+        &self.call_devices
+    }
+
+    /// Use another device for calls. Disk persist is queued.
+    pub fn set_call_device(&mut self, kind: crate::CallDeviceKind, device: Option<String>) {
+        // The file has one line for each value.
+        let device = device.filter(|name| !name.is_empty() && !name.contains(char::is_control));
+        let slot = self.call_devices.slot(kind);
+        if *slot != device {
+            *slot = device;
+            self.persist_pending = true;
+        }
     }
 
     /// The app makes a card for a link with no card from its protocol. The
@@ -693,6 +723,15 @@ impl Settings {
                 self.media_download.as_str()
             ));
         }
+        for (key, device) in [
+            (CALL_CAMERA_KEY, &self.call_devices.camera),
+            (CALL_MICROPHONE_KEY, &self.call_devices.microphone),
+            (CALL_SPEAKER_KEY, &self.call_devices.speaker),
+        ] {
+            if let Some(device) = device {
+                text.push_str(&format!("{key} = \"{}\"\n", escape_toml(device)));
+            }
+        }
         if self.signal_notice_version != 0 {
             text.push_str(&format!(
                 "{SIGNAL_NOTICE_VERSION_KEY} = {}\n",
@@ -829,7 +868,11 @@ fn read_recent_emoji(path: &std::path::Path) -> Vec<String> {
     recent
 }
 
-/// A `key = true|false` line. Anything else is `None`.
+/// A `key = "text"` line. An empty value is `None`.
+fn read_text(path: &std::path::Path, wanted: &str) -> Option<String> {
+    read_path(path, wanted).and_then(|value| value.into_os_string().into_string().ok())
+}
+
 /// The raw value of a `key = value` line, with its quotes.
 fn read_word(path: &std::path::Path, wanted: &str) -> Option<String> {
     let contents = fs::read_to_string(path).ok()?;
@@ -839,6 +882,7 @@ fn read_word(path: &std::path::Path, wanted: &str) -> Option<String> {
     })
 }
 
+/// A `key = true|false` line. Anything else is `None`.
 fn read_bool(path: &std::path::Path, wanted: &str) -> Option<bool> {
     let contents = fs::read_to_string(path).ok()?;
     contents.lines().find_map(|line| {
@@ -1138,6 +1182,30 @@ mod tests {
             Settings::load_from(path).notifications(),
             "a bad value is on"
         );
+    }
+
+    /// A device name comes from the OS, so it can have a quote or a sign of
+    /// the file format. `None` goes back to the default of the OS.
+    #[test]
+    fn the_call_devices_persist() {
+        use crate::CallDeviceKind::{Camera, Microphone, Speaker};
+        let path = temp_settings_path();
+        let mut settings = Settings::load_from(path.clone());
+        assert_eq!(settings.call_devices(), &crate::CallDevices::default());
+        let odd = "Desk \"Pro\" = #1 \\ caméra";
+        settings.set_call_device(Camera, Some(odd.into()));
+        settings.set_call_device(Microphone, Some("Headset".into()));
+        settings.set_call_device(Speaker, Some("two\nlines".into()));
+        settings.persist_now().expect("save");
+        let mut loaded = Settings::load_from(path.clone());
+        assert_eq!(loaded.call_devices().get(Camera), Some(odd));
+        assert_eq!(loaded.call_devices().get(Microphone), Some("Headset"));
+        assert_eq!(loaded.call_devices().get(Speaker), None);
+        loaded.set_call_device(Microphone, None);
+        loaded.persist_now().expect("save");
+        let again = Settings::load_from(path);
+        assert_eq!(again.call_devices().get(Microphone), None);
+        assert_eq!(again.call_devices().get(Camera), Some(odd));
     }
 
     #[test]

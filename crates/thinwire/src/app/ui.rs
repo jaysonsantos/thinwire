@@ -77,7 +77,7 @@ const TILE: f32 = theme::TILE_SIDE;
 /// Side of the icon on a sidebar button.
 const RAIL_ICON: f32 = 16.0;
 /// Painter for one of the icons in [`icons`].
-type Icon = fn(&egui::Painter, egui::Pos2, f32, egui::Color32);
+pub(crate) type Icon = fn(&egui::Painter, egui::Pos2, f32, egui::Color32);
 
 const COMPOSE_MAX_ROWS: usize = 5;
 /// Diameter of the round Send button, and the least height of the compose
@@ -515,6 +515,10 @@ fn settings_menu(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) 
             ui.separator();
             typing_control(ui, snapshot, out);
             ui.separator();
+            if super::call::AVAILABLE {
+                calls_control(ui);
+                ui.separator();
+            }
             local_control(ui, snapshot, out);
             ui.separator();
             about_control(ui);
@@ -526,6 +530,15 @@ fn settings_menu(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) 
 const SETTINGS_MENU_MARGIN: f32 = 48.0;
 /// The Settings menu keeps this height in a very small window.
 const SETTINGS_MENU_MIN_HEIGHT: f32 = 160.0;
+
+/// The camera, the microphone, and the speaker of a call (ADR 0019).
+fn calls_control(ui: &mut egui::Ui) {
+    menu_caption(ui, "Calls");
+    if ui.button("Camera and microphone\u{2026}").clicked() {
+        super::call::open_devices(ui.ctx());
+        ui.close();
+    }
+}
 
 /// Settings switch for the control endpoint (ADR 0016). It is off until
 /// the user turns it on here: no request of the endpoint can.
@@ -2307,7 +2320,12 @@ fn mute_control(
 
 /// A quiet round button with a painted icon, 36 px, with no fill until the
 /// pointer is on it. `label` is its name for a screen reader.
-fn icon_button(ui: &mut egui::Ui, label: &str, icon: Icon, ink: egui::Color32) -> egui::Response {
+pub(crate) fn icon_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: Icon,
+    ink: egui::Color32,
+) -> egui::Response {
     let icon_id = egui::IdSalt::new(("icon-button", label));
     let enabled = ui.is_enabled();
     let shown = egui::Button::new(egui::Atom::custom(
@@ -2324,6 +2342,30 @@ fn icon_button(ui: &mut egui::Ui, label: &str, icon: Icon, ink: egui::Color32) -
     let response = shown.response;
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     response
+}
+
+/// The call buttons of the thread header (ADR 0019), from right to left.
+fn header_calls(
+    ui: &mut egui::Ui,
+    conversation: &thinwire_protocol::Conversation,
+    out: &mut Vec<Intent>,
+) {
+    let ink = theme::palette(ui).text2;
+    for (label, icon, video) in [
+        ("Video call", icons::camera as Icon, true),
+        ("Voice call", icons::phone as Icon, false),
+    ] {
+        if icon_button(ui, label, icon, ink)
+            .on_hover_text(label)
+            .clicked()
+        {
+            out.push(Intent::StartCall {
+                protocol: conversation.protocol,
+                conversation_id: conversation.id.clone(),
+                video,
+            });
+        }
+    }
 }
 
 /// The mute button of the thread header: a bell, or a slashed bell once the
@@ -2823,7 +2865,8 @@ fn center_panel(
             )
         });
         if escape {
-            let closed = super::switcher::take_escape(ui.ctx())
+            let closed = super::call::take_escape(ui.ctx())
+                || super::switcher::take_escape(ui.ctx())
                 || super::message_menu::take_escape(ui.ctx())
                 || super::emoji_picker::take_escape(ui.ctx())
                 || super::unlink::take_escape(ui.ctx())
@@ -4143,6 +4186,9 @@ fn thread_header(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) 
                         header_mute(ui, conversation.protocol, &mute_id, mute, open.is_some())
                     {
                         out.push(intent);
+                    }
+                    if snapshot.can_call(conversation.protocol, &conversation.id) {
+                        header_calls(ui, conversation, out);
                     }
                 },
             );

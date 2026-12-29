@@ -73,6 +73,7 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     mentions: false,
     message_search: false,
     mark_read: true,
+    calls: false,
 };
 
 const NOTICE_REQUIRED: &str =

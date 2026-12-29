@@ -1,6 +1,7 @@
 //! Protocol adapters, capability metadata, and the tokio host.
 
 mod adapter;
+pub mod call;
 pub mod clip;
 #[cfg(any(test, feature = "contract-kit"))]
 pub mod contract;
@@ -39,6 +40,7 @@ pub use adapter::{
     emit_older_history_loaded, emit_send_accepted, emit_send_rejected, emit_status, emit_stopped,
     ordered_topics, outgoing_delivery, topic_mute_id, with_outbox_read,
 };
+pub use call::{CallBus, CallEnd, CallHub, CallMedia, CallPacket, CallPhase, CallUpdate};
 pub use discord::{
     DISCORD_SECRET_BOT_TOKEN, DISCORD_SECRET_SERVICE, DiscordAdapter, DiscordOAuthInstall,
     DiscordSecretVault, MemoryDiscordVault,

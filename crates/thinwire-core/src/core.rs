@@ -19,12 +19,15 @@ use thinwire_protocol::{
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
+use crate::calls::CallAlert;
 use crate::clock::Clock;
 use crate::control::{Replier, Reply};
 use crate::intent::{
     AuthField, DiscordIntent, Intent, SignalIntent, SlackIntent, TelegramIntent, WhatsAppIntent,
 };
-use crate::notify::{ChatNow, Notifications, NotifyCommand, NotifyContext};
+use crate::notify::{
+    ChatNow, Notification, Notifications, NotifyCommand, NotifyContext, NotifyKey,
+};
 use crate::secrets::SecretStore;
 use crate::settings::Settings;
 use crate::signal::{ChangeNotifier, ChangeSignal, WeakNotifier, change_channel};
@@ -964,7 +967,49 @@ impl Core {
         let _ = self.notify.on_message(message, chat, &ctx);
     }
 
+    /// The notification of a call. A window with the focus shows the call
+    /// itself.
+    fn notify_calls(&mut self) {
+        for (protocol, alert) in self.state.take_call_alerts() {
+            let key = |conversation_id| NotifyKey {
+                protocol,
+                conversation_id,
+                topic: None,
+            };
+            match alert {
+                CallAlert::Show {
+                    conversation_id,
+                    title,
+                    text,
+                } => {
+                    let chat = self.state.conversation(protocol, &conversation_id);
+                    let muted = chat.is_some_and(|row| row.muted)
+                        || self
+                            .settings
+                            .chat_mutes()
+                            .contains(protocol, &conversation_id);
+                    if self.notify.window_focused() || !self.settings.notifications() || muted {
+                        continue;
+                    }
+                    let avatar = chat.map(|row| row.avatar.clone()).unwrap_or_default();
+                    self.notify.show_call(Notification {
+                        key: key(conversation_id),
+                        title,
+                        sender: None,
+                        preview: text.into(),
+                        count: 1,
+                        avatar,
+                    });
+                }
+                CallAlert::Dismiss { conversation_id } => {
+                    self.notify.dismiss_call(&key(conversation_id));
+                }
+            }
+        }
+    }
+
     fn sync_notifications(&mut self) {
+        self.notify_calls();
         let state = &self.state;
         let viewed = state
             .viewed()
@@ -1135,6 +1180,18 @@ impl Core {
                 if !on {
                     self.state.stop_typing(Instant::now());
                 }
+            }
+            Intent::StartCall {
+                protocol,
+                conversation_id,
+                video,
+            } => self.state.start_call(protocol, &conversation_id, video),
+            Intent::AnswerCall { video } => self.state.answer_call(video),
+            Intent::EndCall => self.state.end_call(),
+            Intent::SetCallMuted(muted) => self.state.set_call_muted(muted),
+            Intent::SetCallCamera(on) => self.state.set_call_camera(on),
+            Intent::SetCallDevice { kind, device } => {
+                self.settings.set_call_device(kind, device);
             }
             Intent::SetUnreadBadge(on) => self.settings.set_unread_badge(on),
             Intent::SetLocalControl(on) => self.settings.set_local_control(on),
@@ -1805,7 +1862,7 @@ fn refreshed_secret_store_status(current: &str, backend: &str) -> Option<String>
 }
 
 /// Unix seconds now. Zero if the clock is before 1970.
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {

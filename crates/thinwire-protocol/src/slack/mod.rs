@@ -109,6 +109,7 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     mentions: false,
     message_search: false,
     mark_read: true,
+    calls: false,
 };
 
 /// Official Slack path. Workspace install UI is out of scope for this spike.

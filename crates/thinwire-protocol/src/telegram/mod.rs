@@ -73,6 +73,7 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     mentions: true,
     message_search: true,
     mark_read: true,
+    calls: false,
 };
 
 /// Official Telegram path. Default builds report TDLib unavailable.
