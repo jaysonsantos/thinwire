@@ -277,19 +277,23 @@ pub(crate) fn paint_person(
     protocol: ProtocolId,
     conversation_id: &str,
     sender: &str,
+    id: Option<&thinwire_protocol::PersonId>,
     avatar: Option<&ChatAvatar>,
     out: &mut Vec<Intent>,
 ) {
     prune_loads(ui.ctx());
-    let accent = avatar.map_or_else(
+    // Only Telegram gives an accent. Else the circle has the hue of the name.
+    let accent = avatar.filter(|_| protocol.downloads_avatar()).map_or_else(
         || super::theme::sender_index(sender) as u8,
         |avatar| avatar.accent,
     );
     let ink = super::theme::avatar_ink(accent, ui.visuals().dark_mode);
     ui.painter()
         .circle_filled(rect.center(), rect.width() * 0.5, ink.fill);
-    // The texture key has a hash of the name, not the name.
-    let key = format!("{conversation_id}/sender/{:016x}", name_hash(sender));
+    // The texture key has a hash of the id or of the name, not the value. Two
+    // people with one name have two pictures.
+    let who = name_hash(id.map_or(sender, thinwire_protocol::PersonId::as_str));
+    let key = format!("{conversation_id}/sender/{who:016x}");
     let shown = avatar.and_then(|avatar| avatar_image(ui, protocol, &key, avatar));
     if let Some(shown) = &shown {
         paint_circle(ui, &avatar_base(protocol, &key), shown, rect);
