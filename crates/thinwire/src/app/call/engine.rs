@@ -768,7 +768,7 @@ impl Camera {
         let encoder = ENCODERS.get(way % ENCODERS.len())?;
         let mut description = format!(
             "capsfilter name=in caps=\"{caps}\" ! decodebin ! queue max-size-buffers=2 leaky=downstream ! videoconvertscale add-borders=true ! videorate drop-only=false ! video/x-raw,width=640,height=480,pixel-aspect-ratio=1/1,framerate=20/1 ! tee name=split \
-             split. ! queue max-size-buffers=1 leaky=downstream ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview sync=false max-buffers=1 drop=true "
+            split. ! queue max-size-buffers=1 leaky=downstream ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview sync=false max-buffers=1 drop=true "
         );
         if want.target.is_some() {
             description.push_str(&format!(
