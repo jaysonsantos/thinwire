@@ -39,7 +39,7 @@ use crate::SecretText;
 /// [`HelperLine::CallMedia`]. An older peer cannot read those lines.
 /// Version 19 adds [`WireMessage::sender_id`] and [`WireEvent::User`].
 /// Version 20 moves the sender names from [`WireMessage`] and [`WireQuote`]
-/// to [`WireUser::name`].
+/// to [`WireUser::name`], and adds [`WireEvent::ConversationMoved`].
 pub const PROTOCOL_VERSION: u32 = 20;
 
 /// One unreadable stretch on a history page.
@@ -717,6 +717,11 @@ pub enum WireEvent {
     ConversationRemoved {
         id: String,
     },
+    /// The chat `from` has the id `to` now (version 20).
+    ConversationMoved {
+        from: String,
+        to: String,
+    },
     // Boxed: a message is much larger than the other events.
     MessageReceived {
         message: Box<WireMessage>,
@@ -932,6 +937,7 @@ impl WireEvent {
             Self::AccountEnded => "account_ended",
             Self::ConversationUpsert { .. } => "conversation_upsert",
             Self::ConversationRemoved { .. } => "conversation_removed",
+            Self::ConversationMoved { .. } => "conversation_moved",
             Self::MessageReceived { .. } => "message_received",
             Self::MessageReplaced { .. } => "message_replaced",
             Self::MessageBody { .. } => "message_body",

@@ -534,8 +534,7 @@ impl WhatsAppAdapter {
             command_failed(events, Some(conversation_id), &unavailable(UNKNOWN_MESSAGE));
             return None;
         };
-        // An old message can have the other JID of this chat.
-        Some((target.chat_jid.clone(), target, sender))
+        Some((jid, target, sender))
     }
 
     /// Delete one message: a revoke for every member, or a delete on the
@@ -824,7 +823,7 @@ impl WhatsAppAdapter {
             conversation_id,
             events,
         );
-        let chat_jid = anchor.chat_jid.clone();
+        let chat_jid = jid.to_string();
         let oldest_id = anchor.id.clone();
         let from_me = anchor.from_me;
         let timestamp_ms = anchor.timestamp.saturating_mul(1_000);
@@ -1064,8 +1063,9 @@ impl ProtocolAdapter for WhatsAppAdapter {
     /// ADR 0010 rule 7. The viewed chat drives unread counts in the inbox.
     fn view_chat(&mut self, conversation_id: Option<&str>, events: &EventTx) {
         let jid = conversation_id.and_then(inbox::parse_conversation_id);
-        let rows = self.session.with_inbox(|inbox| inbox.view(jid));
-        self.session.send_rows(rows, events);
+        if let Some(upsert) = self.session.with_inbox(|inbox| inbox.view(jid)) {
+            let _ = events.send(upsert);
+        }
         self.session.chat_opened(events);
     }
 
@@ -3296,10 +3296,10 @@ mod tests {
         );
     }
 
-    /// The chat has the LID, and its oldest message came under the phone
-    /// JID: the phone gets that JID, and its answer goes to the LID chat.
+    /// The answer of the phone can have the phone JID. It goes to the chat
+    /// of the LID.
     #[tokio::test]
-    async fn an_older_page_of_a_joined_chat_uses_the_phone_jid() {
+    async fn an_older_page_under_the_phone_jid_goes_to_the_lid_chat() {
         const LID: &str = "223853863252019@lid";
         let (tx, mut rx) = unbounded_channel();
         let sender = Arc::new(FakeSender::default());
@@ -3351,7 +3351,7 @@ mod tests {
         })
         .await
         .expect("the phone is asked");
-        assert_eq!(ask.chat_jid, CHAT);
+        assert_eq!(ask.chat_jid, LID);
         adapter.session.apply(
             LinkEvent::History {
                 chats: vec![inbox::HistoryChat {

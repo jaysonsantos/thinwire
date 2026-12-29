@@ -1172,6 +1172,16 @@ pub enum AdapterEvent {
         protocol: ProtocolId,
         id: String,
     },
+    /// The chat `from` has the id `to` now: the protocol found that two ids
+    /// are one chat. The draft, the thinwire mute, and an open thread go to
+    /// `to`, and the row of `from` goes away. The row of `to` comes before
+    /// this event, when the app shows it. `from` can be a chat that the app
+    /// does not have: only its saved mute moves then.
+    ConversationMoved {
+        protocol: ProtocolId,
+        from: String,
+        to: String,
+    },
     /// A pending outgoing id was replaced by the sent message id.
     MessageReplaced {
         protocol: ProtocolId,
@@ -1506,6 +1516,7 @@ impl AdapterEvent {
             | Self::StoreAccess { protocol, .. }
             | Self::AccountEnded { protocol }
             | Self::ConversationRemoved { protocol, .. }
+            | Self::ConversationMoved { protocol, .. }
             | Self::MessageBody { protocol, .. }
             | Self::MessageEdited { protocol, .. }
             | Self::MessageMedia { protocol, .. }
@@ -1595,6 +1606,7 @@ impl AdapterEvent {
             Self::TopicUpsert { topic } => Some(topic.protocol),
             Self::MessageReceived { message } => Some(message.protocol),
             Self::ConversationRemoved { protocol, .. }
+            | Self::ConversationMoved { protocol, .. }
             | Self::MessageReplaced { protocol, .. }
             | Self::MessageBody { protocol, .. }
             | Self::MessageEdited { protocol, .. }

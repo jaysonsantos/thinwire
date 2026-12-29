@@ -1032,7 +1032,6 @@ pub(super) mod tests {
                     read_at: None,
                     history_at: 9,
                     mute: crate::whatsapp::inbox::Mute::Off,
-                    other_jid: Vec::new(),
                     messages: vec![SavedMessage {
                         lost_media: false,
                         id: "m1".into(),

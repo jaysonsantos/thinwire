@@ -764,6 +764,9 @@ impl Core {
                     }
                     _ => None,
                 };
+                if let AdapterEvent::ConversationMoved { protocol, from, to } = &event {
+                    self.settings.move_chat_mute(*protocol, from, to);
+                }
                 self.state.apply(event);
                 if let Some(message) = live {
                     self.notify_message(&message);
@@ -4548,6 +4551,28 @@ mod tests {
             "no telegram line"
         );
         assert!(text.lines().any(|line| line == "slack slack:C1"));
+    }
+
+    /// The thinwire mute of a chat goes to its new id, also in the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mute_moves_with_its_chat() {
+        let (mut core, events, path) = core_with_written_mutes("moved").await;
+        events
+            .send(AdapterEvent::ConversationMoved {
+                protocol: ProtocolId::Telegram,
+                from: "telegram:2".into(),
+                to: "telegram:1".into(),
+            })
+            .expect("event");
+        core.pump();
+        let mutes = core.settings.chat_mutes();
+        assert!(mutes.contains(ProtocolId::Telegram, "telegram:1"));
+        assert!(!mutes.contains(ProtocolId::Telegram, "telegram:2"));
+        wait_for_mutes(&path, |mutes| {
+            mutes.contains(ProtocolId::Telegram, "telegram:1")
+                && !mutes.contains(ProtocolId::Telegram, "telegram:2")
+        })
+        .await;
     }
 
     /// #201 qa B: a WhatsApp logout on the phone (`AccountEnded`) drops the

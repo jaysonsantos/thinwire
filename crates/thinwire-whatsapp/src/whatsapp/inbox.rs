@@ -558,8 +558,6 @@ pub(super) struct WaReaction {
 /// a delete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TargetRef {
-    /// The JID that WhatsApp has for the chat of this message.
-    pub chat_jid: String,
     pub id: String,
     pub from_me: bool,
     pub sender_jid: Option<String>,
@@ -611,8 +609,6 @@ pub(super) fn reaction_counts(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct HistoryAnchor {
-    /// The JID that WhatsApp has for the chat of this message.
-    pub chat_jid: String,
     pub id: String,
     pub from_me: bool,
     pub timestamp: i64,
@@ -730,9 +726,6 @@ struct ChatRecord {
     /// Local ids of photo and video sends. Their files are not kept, so a
     /// failed one cannot be sent again.
     media_sends: HashSet<String>,
-    /// Ids of the messages that WhatsApp has under the other JID of this
-    /// chat: the phone JID of a LID chat. Saved.
-    other_jid: HashSet<String>,
     /// The user saw this chat up to this message time (Unix seconds). A later
     /// history chunk carries the phone's older unread count, so a chat read
     /// here changes its count only by new messages (#98). A message older
@@ -763,15 +756,6 @@ struct ChatRecord {
 }
 
 impl ChatRecord {
-    /// Put `message` in the chat `key`, and keep in mind when it came under
-    /// the other JID of that chat.
-    fn adopt(&mut self, message: &mut WaMessage, key: &str) {
-        if message.chat_jid != key {
-            self.other_jid.insert(message.id.clone());
-            message.chat_jid = key.to_owned();
-        }
-    }
-
     /// Take everything of `old`, the chat of the same account under its
     /// other JID. `key` is the JID of this chat. Returns the ids of the
     /// messages that this chat did not have.
@@ -799,10 +783,6 @@ impl ChatRecord {
         for mut message in old.messages {
             if known.contains(&message.id) {
                 continue;
-            }
-            // What was the other JID there is the JID of this chat.
-            if !old.other_jid.contains(&message.id) {
-                self.other_jid.insert(message.id.clone());
             }
             message.chat_jid = key.to_owned();
             moved.insert(message.id.clone());
@@ -978,9 +958,6 @@ pub(super) struct SavedChat {
     pub history_at: i64,
     pub mute: Mute,
     pub messages: Vec<SavedMessage>,
-    /// See `ChatRecord::other_jid`. Sorted.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub other_jid: Vec<String>,
 }
 
 /// The chat list that a saved session loads at its start.
@@ -1119,16 +1096,6 @@ impl ChatRecord {
                 .filter(|row| !row.id.starts_with(PENDING_PREFIX))
                 .map(saved_message)
                 .collect(),
-            other_jid: {
-                let mut ids: Vec<String> = self
-                    .messages
-                    .iter()
-                    .filter(|row| self.other_jid.contains(&row.id))
-                    .map(|row| row.id.clone())
-                    .collect();
-                ids.sort();
-                ids
-            },
         }
     }
 }
@@ -1159,7 +1126,7 @@ pub(super) struct Inbox {
     phones: HashMap<String, String>,
     /// The LID of each phone JID in `phones`. Built from `phones`, not saved.
     lids: HashMap<String, String>,
-    /// The LIDs already asked for a phone JID.
+    /// The JIDs already asked for their other JID.
     phone_asks: HashSet<String>,
     /// The small pictures of chats and group senders. Saved.
     pictures: Pictures,
@@ -1221,7 +1188,6 @@ impl Inbox {
                 read_at: chat.read_at,
                 history_at: chat.history_at,
                 mute: chat.mute,
-                other_jid: chat.other_jid.into_iter().collect(),
                 messages: chat
                     .messages
                     .into_iter()
@@ -1497,7 +1463,7 @@ impl Inbox {
             let mut added: u32 = 0;
             for mut message in chat.messages {
                 remember_name(&mut self.names, &message);
-                record.adopt(&mut message, &jid);
+                message.chat_jid.clone_from(&jid);
                 record.timestamp = record.timestamp.max(message.timestamp);
                 // A history copy carries the server clock (Codex r4132341439).
                 record.optimistic.remove(&message.id);
@@ -1571,7 +1537,6 @@ impl Inbox {
             .iter()
             .find(|row| row.id == id)?;
         Some(TargetRef {
-            chat_jid: self.wire_jid(jid, id),
             id: message.id.clone(),
             from_me: message.from_me,
             sender_jid: message.sender_jid.clone(),
@@ -1684,7 +1649,7 @@ impl Inbox {
             if message.id.is_empty() {
                 continue;
             }
-            record.adopt(&mut message, jid);
+            message.chat_jid.clone_from(jid);
             record.optimistic.remove(&message.id);
             record.timestamp = record.timestamp.max(message.timestamp);
             if insert_message(&mut record.messages, record.keeps_older, message) {
@@ -1710,7 +1675,7 @@ impl Inbox {
             let jid = self.chat_key(&message.chat_jid);
             let is_open = self.open.as_deref() == Some(jid.as_str());
             let record = self.chats.entry(jid.clone()).or_default();
-            record.adopt(&mut message, &jid);
+            message.chat_jid.clone_from(&jid);
             // A live copy carries the server clock (Codex r4132341439).
             record.optimistic.remove(&message.id);
             let known = record.messages.iter().any(|row| row.id == message.id);
@@ -1852,7 +1817,6 @@ impl Inbox {
             events,
             more_cached: start > 0,
             anchor: Some(HistoryAnchor {
-                chat_jid: self.wire_jid(jid, &anchor.id),
                 id: anchor.id.clone(),
                 from_me: anchor.from_me,
                 timestamp: anchor.timestamp,
@@ -1879,33 +1843,26 @@ impl Inbox {
     /// The chat the user looks at now (`None`: no WhatsApp chat). Messages
     /// in the viewed chat do not raise unread; a chat the user left counts
     /// again. Viewing a known chat marks it read and returns its upsert.
-    ///
-    /// A chat under a phone JID gets its LID when the user leaves it.
-    pub(super) fn view(&mut self, jid: Option<&str>) -> Vec<AdapterEvent> {
+    pub(super) fn view(&mut self, jid: Option<&str>) -> Option<AdapterEvent> {
         let jid = jid.map(|jid| self.chat_key(jid));
         // The chat the user leaves was read up to its newest message. Same
         // rule as an open chat, so its seen ids stay handled (#158 review).
-        let left = self.open.take().filter(|left| Some(left) != jid.as_ref());
-        if let Some(record) = left.as_ref().and_then(|left| self.chats.get_mut(left)) {
+        if let Some(left) = self.open.take()
+            && Some(&left) != jid.as_ref()
+            && let Some(record) = self.chats.get_mut(&left)
+        {
             record.mark_read();
         }
         self.open.clone_from(&jid);
-        let mut events = Vec::new();
-        if let Some(phone) = left
-            && let Some(lid) = self.lids.get(&phone).cloned()
-        {
-            events.extend(self.join_chats(&lid, &phone));
+        let jid = jid?;
+        let record = self.chats.get_mut(&jid)?;
+        let had_unread = record.unread > 0;
+        record.mark_read();
+        if had_unread {
+            self.upsert_event(&jid)
+        } else {
+            None
         }
-        if let Some(jid) = jid
-            && let Some(record) = self.chats.get_mut(&jid)
-        {
-            let had_unread = record.unread > 0;
-            record.mark_read();
-            if had_unread {
-                events.extend(self.upsert_event(&jid));
-            }
-        }
-        events
     }
 
     /// Mark every message of one chat read, from the menu of its row. The
@@ -2314,80 +2271,50 @@ impl Inbox {
             .map(String::as_str)
     }
 
-    /// The JID of the one chat with the account of `jid`: its LID when the
-    /// inbox knows it. WhatsApp uses the LID and the phone JID for the same
-    /// chat. Only a phone chat that is open keeps its JID until the user
-    /// leaves it (see [`Self::join_chats`]).
+    /// The JID of the one chat with the account of `jid`. The LID is the id
+    /// of a WhatsApp account, so the chat has the LID when the inbox knows
+    /// it. The phone JID is the older name of the same chat.
     pub(super) fn chat_key(&self, jid: &str) -> String {
-        if self.chats.contains_key(jid) {
-            return jid.to_owned();
-        }
-        if let Some(lid) = self.lids.get(jid) {
-            return lid.clone();
-        }
-        self.phones
-            .get(jid)
-            .filter(|phone| self.chats.contains_key(*phone))
-            .map_or_else(|| jid.to_owned(), Clone::clone)
+        self.account_jid(jid).to_owned()
     }
 
-    /// The JID that WhatsApp has for the chat of the message `id` in the
-    /// chat `key`. The phone finds an old message only under that JID.
-    fn wire_jid(&self, key: &str, id: &str) -> String {
-        self.chats
-            .get(key)
-            .filter(|record| record.other_jid.contains(id))
-            .and_then(|_| self.alt_jid(key))
-            .unwrap_or(key)
-            .to_owned()
-    }
-
-    /// Make one chat of the chat of a LID and the chat of its phone JID,
-    /// under the LID. The open chat does not leave the window: when it has
-    /// the phone JID, the other chat joins it, and [`Self::view`] gives it
-    /// the LID later.
+    /// Put the chat of a phone JID into the chat of its LID. The app hears
+    /// that the chat has another id, so an open thread, a draft, and a mute
+    /// go with it.
     fn join_chats(&mut self, lid: &str, phone: &str) -> Vec<AdapterEvent> {
-        if !self.chats.contains_key(phone) {
-            return Vec::new();
+        if self.open.as_deref() == Some(phone) {
+            self.open = Some(lid.to_owned());
         }
-        let (from, to) = if self.open.as_deref() == Some(phone) {
-            (lid, phone)
-        } else {
-            (phone, lid)
-        };
-        let Some(old) = self.chats.remove(from) else {
+        let Some(old) = self.chats.remove(phone) else {
             return Vec::new();
         };
         let keys: Vec<(String, String)> = self
             .media
             .keys()
-            .filter(|(jid, _)| jid == from)
+            .filter(|(jid, _)| jid == phone)
             .cloned()
             .collect();
         for key in keys {
             if let Some(state) = self.media.remove(&key) {
-                self.media.entry((to.to_owned(), key.1)).or_insert(state);
+                self.media.entry((lid.to_owned(), key.1)).or_insert(state);
             }
         }
         for key in &mut self.media_ready {
-            if key.0 == from {
-                key.0 = to.to_owned();
+            if key.0 == phone {
+                key.0 = lid.to_owned();
             }
         }
         // The chat list has one row less: the next page skips no chat.
         self.listed = self.listed.saturating_sub(1);
-        let is_open = self.open.as_deref() == Some(to);
-        let record = self.chats.entry(to.to_owned()).or_default();
-        let moved = record.absorb(old, to);
+        let is_open = self.open.as_deref() == Some(lid);
+        let record = self.chats.entry(lid.to_owned()).or_default();
+        let moved = record.absorb(old, lid);
         if is_open {
             record.mark_read();
         }
-        let mut events: Vec<AdapterEvent> = self.upsert_event(to).into_iter().collect();
-        events.push(AdapterEvent::ConversationRemoved {
-            protocol: ProtocolId::WhatsApp,
-            id: conversation_id(from),
-        });
-        if is_open && let Some(record) = self.chats.get(to) {
+        let mut events: Vec<AdapterEvent> = self.upsert_event(lid).into_iter().collect();
+        events.push(moved_event(lid, phone));
+        if is_open && let Some(record) = self.chats.get(lid) {
             events.extend(
                 record
                     .messages
@@ -2399,6 +2326,21 @@ impl Inbox {
             );
         }
         events
+    }
+
+    /// The old id of each LID chat. A join before the app listens, for
+    /// example of a saved cache, sends no event: the app hears it here.
+    pub(super) fn moved_chats(&self) -> Vec<AdapterEvent> {
+        let mut pairs: Vec<(&String, &String)> = self
+            .phones
+            .iter()
+            .filter(|(lid, _)| self.chats.contains_key(*lid))
+            .collect();
+        pairs.sort();
+        pairs
+            .into_iter()
+            .map(|(lid, phone)| moved_event(lid, phone))
+            .collect()
     }
 
     /// Keep a LID and its phone JID. Returns `true` when the pair is new.
@@ -2654,9 +2596,10 @@ impl Inbox {
         (out, ranges)
     }
 
-    /// LIDs that send in the open group, that a message mentions, or that
-    /// are a chat, and that have no phone JID yet. Each
-    /// LID comes one time. At most `limit` in one call.
+    /// The JIDs with no known pair: the senders of the open group, the
+    /// mentioned LIDs, and the one-to-one chats. A LID asks for its phone
+    /// JID, and a phone JID asks for its LID. Each JID comes one time. At
+    /// most `limit` in one call.
     pub(super) fn take_phone_asks(&mut self, limit: usize) -> Vec<String> {
         // The open group first: the user looks at these rows.
         let senders = self.open_group_users().into_iter().map(|user| user.id);
@@ -2665,14 +2608,15 @@ impl Inbox {
                 self.chats
                     .values()
                     .flat_map(|record| &record.messages)
-                    .flat_map(|message| self.mentions_of(message)),
+                    .flat_map(|message| self.mentions_of(message))
+                    .filter(|jid| is_lid(jid)),
             )
             .chain(
                 self.chats
                     .keys()
-                    // Every LID chat asks, also one with a name: the same
-                    // person can have a second chat under the phone JID.
-                    .filter(|jid| is_lid(jid))
+                    // Also a chat with a name: the other JID can have a
+                    // second chat with the same person.
+                    .filter(|jid| is_lid(jid) || jid.ends_with(PHONE_SERVER))
                     .cloned(),
             )
             .collect();
@@ -2681,10 +2625,7 @@ impl Inbox {
             if asks.len() >= limit {
                 break;
             }
-            if is_lid(&jid)
-                && !self.phones.contains_key(&jid)
-                && self.phone_asks.insert(jid.clone())
-            {
+            if self.alt_jid(&jid).is_none() && self.phone_asks.insert(jid.clone()) {
                 asks.push(jid);
             }
         }
@@ -2907,6 +2848,14 @@ impl Inbox {
     }
 }
 
+fn moved_event(lid: &str, phone: &str) -> AdapterEvent {
+    AdapterEvent::ConversationMoved {
+        protocol: ProtocolId::WhatsApp,
+        from: conversation_id(phone),
+        to: conversation_id(lid),
+    }
+}
+
 fn delivery_event(jid: &str, id: &str, delivery: Delivery) -> AdapterEvent {
     AdapterEvent::MessageDelivery {
         protocol: ProtocolId::WhatsApp,
@@ -2987,7 +2936,7 @@ fn body_mentions(body: &str) -> Vec<&str> {
     users
 }
 
-fn is_lid(jid: &str) -> bool {
+pub(super) fn is_lid(jid: &str) -> bool {
     jid.ends_with("@lid")
 }
 
@@ -3258,10 +3207,15 @@ pub(super) mod tests {
             &[ANA_LID],
         )]);
         let _ = inbox.open_chat(GROUP);
-        // The sender of the open group asks first, then the mention.
+        // The sender of the open group asks first, then the mention, then
+        // the phone chat, for its LID.
         assert_eq!(
             inbox.take_phone_asks(10),
-            vec!["99@lid".to_string(), ANA_LID.to_string()]
+            vec![
+                "99@lid".to_string(),
+                ANA_LID.to_string(),
+                ANA_PHONE.to_string()
+            ]
         );
         assert!(inbox.take_phone_asks(10).is_empty(), "one ask for each LID");
         let rows = rows_of(&inbox.apply_phones(vec![(ANA_LID.into(), ANA_PHONE.into())]));
@@ -3327,6 +3281,7 @@ pub(super) mod tests {
             vec![
                 "190838382571528@lid".to_string(),
                 ANA_LID.to_string(),
+                ANA_PHONE.to_string(),
                 "99@lid".to_string(),
             ]
         );
@@ -4155,17 +4110,24 @@ pub(super) mod tests {
         let events =
             inbox.apply_messages(vec![live_from(ANA_LID, "l2", Some("Bia"), Some(ANA_PHONE))]);
         assert!(upserts(&events).iter().all(|row| row.title == "Bia"));
-        assert_eq!(removed_chats(&events), vec![conversation_id(ANA_PHONE)]);
+        assert_eq!(moved(&events), ana_moved());
     }
 
-    fn removed_chats(events: &[AdapterEvent]) -> Vec<String> {
+    /// The moved chats: the old id and the new id.
+    fn moved(events: &[AdapterEvent]) -> Vec<(String, String)> {
         events
             .iter()
             .filter_map(|event| match event {
-                AdapterEvent::ConversationRemoved { id, .. } => Some(id.clone()),
+                AdapterEvent::ConversationMoved { from, to, .. } => {
+                    Some((from.clone(), to.clone()))
+                }
                 _ => None,
             })
             .collect()
+    }
+
+    fn ana_moved() -> Vec<(String, String)> {
+        vec![(conversation_id(ANA_PHONE), conversation_id(ANA_LID))]
     }
 
     fn ids_of(inbox: &Inbox, jid: &str) -> Vec<String> {
@@ -4195,7 +4157,7 @@ pub(super) mod tests {
         let mut inbox = two_chats_of_ana();
         let _ = inbox.apply_mute(ANA_PHONE, Mute::Forever);
         let events = inbox.apply_phones(vec![(ANA_LID.into(), ANA_PHONE.into())]);
-        assert_eq!(removed_chats(&events), vec![conversation_id(ANA_PHONE)]);
+        assert_eq!(moved(&events), ana_moved());
         assert_eq!(ids_of(&inbox, ANA_LID), ["p1", "l1", "p2"]);
         assert_eq!(inbox.chats.len(), 1);
         assert_eq!(inbox.chats[ANA_LID].unread, 3);
@@ -4221,26 +4183,6 @@ pub(super) mod tests {
         assert_eq!(inbox.chats.len(), 1);
         assert_eq!(ids_of(&inbox, ANA_LID), ["p0", "p1", "l1", "p2", "p3"]);
         assert!(inbox.open_chat(ANA_PHONE).is_some(), "an old id opens it");
-    }
-
-    /// The phone finds a message only under the JID that it came with, also
-    /// after a restart.
-    #[test]
-    fn a_message_keeps_the_jid_that_whatsapp_has_for_it() {
-        let mut inbox = two_chats_of_ana();
-        let _ = inbox.apply_phones(vec![(ANA_LID.into(), ANA_PHONE.into())]);
-        let check = |inbox: &Inbox| {
-            let jid = |id: &str| inbox.target(ANA_LID, id).expect("a target").chat_jid;
-            assert_eq!(jid("p1"), ANA_PHONE);
-            assert_eq!(jid("l1"), ANA_LID);
-            let page = inbox.older_decision(ANA_LID, "p1", 10);
-            assert_eq!(page.anchor.expect("an anchor").chat_jid, ANA_PHONE);
-        };
-        check(&inbox);
-        let mut restored = Inbox::default();
-        let hashes = restored.restore(saved_inbox(&inbox));
-        assert!(restored.changes(&hashes).is_empty(), "restored = saved");
-        check(&restored);
     }
 
     fn saved_inbox(inbox: &Inbox) -> SavedInbox {
@@ -4269,39 +4211,36 @@ pub(super) mod tests {
         assert_eq!(changes.removed, vec![ANA_PHONE.to_string()]);
         assert_eq!(changes.chats.len(), 1);
         assert_eq!(upserts(&inbox.chat_page()).len(), 1);
+        // The app did not listen at the join: it hears the old id later.
+        assert_eq!(moved(&inbox.moved_chats()), ana_moved());
     }
 
-    /// The chat that the user reads does not leave the window: it gets the
-    /// LID when the user leaves it.
+    /// An open phone chat stays open under its LID, with the messages of
+    /// both chats.
     #[test]
-    fn an_open_phone_chat_gets_its_lid_when_the_user_leaves_it() {
+    fn an_open_phone_chat_stays_open_under_its_lid() {
         let mut inbox = two_chats_of_ana();
         let _ = inbox.view(Some(ANA_PHONE));
         let events = inbox.apply_phones(vec![(ANA_LID.into(), ANA_PHONE.into())]);
-        assert_eq!(removed_chats(&events), vec![conversation_id(ANA_LID)]);
+        assert_eq!(moved(&events), ana_moved());
         let rows = rows_of(&events);
-        assert!(
-            rows.iter().any(|row| row.id == "l1"),
-            "it shows in the thread"
-        );
+        assert!(rows.iter().any(|row| row.id == "p1"));
         assert!(
             rows.iter()
-                .all(|row| row.conversation_id == conversation_id(ANA_PHONE))
+                .all(|row| row.conversation_id == conversation_id(ANA_LID))
         );
-        assert_eq!(inbox.target(ANA_PHONE, "l1").expect("l1").chat_jid, ANA_LID);
+        assert_eq!(inbox.open.as_deref(), Some(ANA_LID));
+        let _ = inbox.apply_messages(vec![message(ANA_PHONE, "p3", "four", 13)]);
+        assert_eq!(inbox.chats[ANA_LID].unread, 0, "the user reads it");
+    }
 
-        let events = inbox.apply_messages(vec![message(ANA_LID, "l2", "four", 13)]);
-        assert_eq!(
-            rows_of(&events)[0].conversation_id,
-            conversation_id(ANA_PHONE)
-        );
-
-        let events = inbox.view(None);
-        assert_eq!(removed_chats(&events), vec![conversation_id(ANA_PHONE)]);
-        assert_eq!(ids_of(&inbox, ANA_LID), ["p1", "l1", "p2", "l2"]);
-        assert_eq!(inbox.chats[ANA_LID].unread, 0);
-        assert_eq!(inbox.target(ANA_LID, "p1").expect("p1").chat_jid, ANA_PHONE);
-        assert_eq!(inbox.target(ANA_LID, "l2").expect("l2").chat_jid, ANA_LID);
+    /// A phone chat with no known LID asks for it one time.
+    #[test]
+    fn a_phone_chat_asks_for_its_lid() {
+        let mut inbox = Inbox::default();
+        let _ = inbox.apply_messages(vec![message(ANA_PHONE, "p1", "one", 10)]);
+        assert_eq!(inbox.take_phone_asks(10), vec![ANA_PHONE.to_string()]);
+        assert!(inbox.take_phone_asks(10).is_empty());
     }
 
     /// A LID chat with no name shows the phone number when the inbox knows
@@ -4565,7 +4504,7 @@ pub(super) mod tests {
         let mut inbox = Inbox::default();
         let chat = "111@s.whatsapp.net";
         inbox.apply_messages(vec![message(chat, "a", "one", 1)]);
-        let read = inbox.view(Some(chat)).remove(0);
+        let read = inbox.view(Some(chat)).expect("marks the chat read");
         assert!(matches!(
             read,
             AdapterEvent::ConversationUpsert { conversation } if conversation.unread == 0
@@ -4573,7 +4512,7 @@ pub(super) mod tests {
         let events = inbox.apply_messages(vec![message(chat, "b", "two", 2)]);
         assert_eq!(upserts(&events)[0].unread, 0, "the viewed chat stays read");
 
-        assert!(inbox.view(None).is_empty());
+        assert!(inbox.view(None).is_none());
         let events = inbox.apply_messages(vec![message(chat, "c", "three", 3)]);
         assert_eq!(upserts(&events)[0].unread, 1, "a left chat counts again");
 
@@ -4602,7 +4541,7 @@ pub(super) mod tests {
             vec![chunk(3, vec![message(chat, "a", "one", 10)])],
             Vec::new(),
         );
-        assert!(!inbox.view(Some(chat)).is_empty(), "viewing marks it read");
+        assert!(inbox.view(Some(chat)).is_some(), "viewing marks it read");
         inbox.view(None);
 
         // The phone still reports 3 unread: the chat stays read.
@@ -4774,10 +4713,10 @@ pub(super) mod tests {
         let phone = "111@s.whatsapp.net";
         let lid = "777@lid";
         inbox.apply_messages(vec![message(phone, "a", "one", 10)]);
-        assert!(inbox.learn_pair(lid, phone));
-        assert!(inbox.read_elsewhere(lid, 10).is_some());
-        assert_eq!(inbox.chats[phone].unread, 0);
-        assert!(!inbox.chats.contains_key(lid));
+        let _ = inbox.apply_phones(vec![(lid.into(), phone.into())]);
+        assert!(inbox.read_elsewhere(phone, 10).is_some());
+        assert_eq!(inbox.chats[lid].unread, 0);
+        assert!(!inbox.chats.contains_key(phone));
     }
 
     /// Codex r4131622220: after a local read, a live redelivery of an id

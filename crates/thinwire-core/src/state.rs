@@ -1065,6 +1065,14 @@ pub const fn can_forward(message: &ChatMessage) -> bool {
     !matches!(message.delivery, Delivery::Pending | Delivery::Failed)
 }
 
+/// Put `more` after `text`, on a line of its own.
+fn join_draft(text: &mut String, more: &str) {
+    if !text.is_empty() && !more.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(more);
+}
+
 /// The own message that the compose field of one thread edits.
 #[derive(Clone, PartialEq, Eq)]
 struct EditTarget {
@@ -1813,6 +1821,9 @@ impl Snapshot {
             }
             AdapterEvent::ConversationRemoved { protocol, id } => {
                 self.remove_conversation(protocol, &id);
+            }
+            AdapterEvent::ConversationMoved { protocol, from, to } => {
+                self.move_conversation(protocol, &from, &to);
             }
             AdapterEvent::MessageReceived { message } => {
                 if message.arrival == thinwire_protocol::Arrival::Live && !message.outbound {
@@ -8061,6 +8072,121 @@ impl Snapshot {
         }
     }
 
+    /// The chat `from` has the id `to` now. What the user has in it goes
+    /// along: the open thread of each pane, the draft, the attached files,
+    /// and a reply, an edit, or a selection. Its messages come again from
+    /// the adapter.
+    fn move_conversation(&mut self, protocol: ProtocolId, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let retarget = |id: &mut String| {
+            if id == from {
+                to.clone_into(id);
+            }
+        };
+        if let Some(reply) = &mut self.replying
+            && reply.protocol == protocol
+        {
+            retarget(&mut reply.conversation_id);
+        }
+        if let Some(selection) = &mut self.selection
+            && selection.protocol == protocol
+        {
+            retarget(&mut selection.conversation_id);
+        }
+        if let Some(draft) = &mut self.forwarding
+            && draft.protocol == protocol
+        {
+            retarget(&mut draft.conversation_id);
+        }
+        if let Some((owner, id)) = &mut self.open_on_link
+            && *owner == protocol
+        {
+            retarget(id);
+        }
+        let old_key = format!("{}{ROW_KEY_SEPARATOR}{from}", protocol.key());
+        let mut focus_moved = false;
+        for (focused, pane) in std::iter::once((true, &mut self.pane))
+            .chain(self.split.iter_mut().map(|split| (false, &mut split.other)))
+        {
+            if let Some(key) = &mut pane.focused_row {
+                if *key == old_key {
+                    *key = format!("{}{ROW_KEY_SEPARATOR}{to}", protocol.key());
+                } else if pane.protocol == protocol {
+                    retarget(key);
+                }
+            }
+            if let Some(edit) = &mut pane.editing
+                && edit.protocol == protocol
+            {
+                retarget(&mut edit.conversation_id);
+            }
+            if let Some(mark) = &mut pane.unseen
+                && mark.protocol == protocol
+            {
+                retarget(&mut mark.conversation_id);
+            }
+            if pane.protocol == protocol && pane.conversation.as_deref() == Some(from) {
+                pane.conversation = Some(to.to_owned());
+                focus_moved |= focused;
+            }
+        }
+        // A draft of the new id stays, and the old one goes after it.
+        let drafts: Vec<_> = self
+            .drafts
+            .keys()
+            .filter(|key| key.0 == protocol && key.1 == from)
+            .cloned()
+            .collect();
+        for key in drafts {
+            let Some(draft) = self.drafts.remove(&key) else {
+                continue;
+            };
+            let text = if self.is_selected_thread(protocol, to, key.2) {
+                &mut self.pane.compose
+            } else {
+                self.drafts
+                    .entry((protocol, to.to_owned(), key.2))
+                    .or_default()
+            };
+            join_draft(text, &draft);
+        }
+        if focus_moved
+            && let Some(draft) = self
+                .drafts
+                .remove(&(protocol, to.to_owned(), self.pane.topic))
+        {
+            join_draft(&mut self.pane.compose, &draft);
+        }
+        let attached: Vec<_> = self
+            .attachments
+            .keys()
+            .filter(|key| key.0 == protocol && key.1 == from)
+            .cloned()
+            .collect();
+        for key in attached {
+            if let Some(files) = self.attachments.remove(&key) {
+                self.attachments
+                    .entry((protocol, to.to_owned(), key.2))
+                    .or_default()
+                    .extend(files);
+            }
+        }
+        if let Some(tray) = self.attachments.get_mut(&(protocol, to.to_owned(), None)) {
+            tray.truncate(MAX_ATTACHMENTS);
+        }
+        if let Some(body) = self.rejected_bodies.remove(&(protocol, from.to_owned())) {
+            self.rejected_bodies
+                .entry((protocol, to.to_owned()))
+                .or_insert(body);
+        }
+        self.remove_conversation(protocol, from);
+        if focus_moved {
+            self.queue_open_chat();
+        }
+    }
+
     fn remove_conversation(&mut self, protocol: ProtocolId, id: &str) {
         if let Some(list) = self.conversations.get_mut(&protocol) {
             list.retain(|row| row.id != id);
@@ -14251,6 +14377,65 @@ mod tests {
         };
         assert!(ready("telegram:40"), "the chat photo shows");
         assert!(!ready("telegram:41"), "another person with that name");
+    }
+
+    fn chat_moved(from: &str, to: &str) -> AdapterEvent {
+        AdapterEvent::ConversationMoved {
+            protocol: ProtocolId::Telegram,
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    /// A chat with a new id keeps what the user has in it: the open thread
+    /// loads again under the new id, and the text stays.
+    #[test]
+    fn an_open_chat_that_moves_stays_open_with_its_text() {
+        let store = SecretStore::memory();
+        let mut snapshot = ready_with_chats(&store);
+        snapshot.select_conversation("telegram:1".into());
+        snapshot.pane.compose = "hello".into();
+        snapshot.pane.focused_row = Some("telegram:1".into());
+        snapshot.take_commands();
+        snapshot.apply(chat_moved("telegram:1", "telegram:2"));
+        assert_eq!(snapshot.pane.conversation.as_deref(), Some("telegram:2"));
+        assert_eq!(snapshot.pane.focused_row.as_deref(), Some("telegram:2"));
+        assert_eq!(snapshot.pane.compose, "hello");
+        assert!(
+            snapshot
+                .conversation(ProtocolId::Telegram, "telegram:1")
+                .is_none()
+        );
+        assert!(snapshot.take_commands().iter().any(|command| matches!(
+            command,
+            AdapterCommand::OpenChat { conversation_id, .. } if conversation_id == "telegram:2"
+        )));
+    }
+
+    /// The draft of a chat that is not open moves too. No text goes away
+    /// when both ids have one. A repeat of the event changes nothing.
+    #[test]
+    fn a_draft_moves_with_its_chat() {
+        let store = SecretStore::memory();
+        let mut snapshot = ready_with_chats(&store);
+        snapshot.select_conversation("telegram:1".into());
+        snapshot.pane.compose = "old".into();
+        snapshot.select_conversation("telegram:2".into());
+        snapshot.pane.compose = "new".into();
+        snapshot.apply(chat_moved("telegram:1", "telegram:2"));
+        assert_eq!(snapshot.pane.compose, "new\nold");
+        snapshot.apply(chat_moved("telegram:1", "telegram:2"));
+        assert_eq!(snapshot.pane.compose, "new\nold");
+        assert_eq!(snapshot.pane.conversation.as_deref(), Some("telegram:2"));
+
+        let mut snapshot = ready_with_chats(&store);
+        snapshot.select_conversation("telegram:1".into());
+        snapshot.pane.compose = "old".into();
+        snapshot.select_conversation("telegram:2".into());
+        snapshot.apply(chat_moved("telegram:1", "telegram:3"));
+        assert_eq!(snapshot.pane.compose, "");
+        let key = (ProtocolId::Telegram, "telegram:3".to_owned(), None);
+        assert_eq!(snapshot.drafts.get(&key).map(String::as_str), Some("old"));
     }
 
     /// A person belongs to one account, a new value replaces the old one,

@@ -214,9 +214,9 @@ pub(super) trait WhatsAppSender: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
-    /// The phone JID of a LID, from the device store. `None` when the store
-    /// has no mapping or the lookup fails.
-    fn phone_of<'a>(&'a self, _lid: &'a str) -> PhoneFuture<'a> {
+    /// The phone JID of a LID, or the LID of a phone JID, from the device
+    /// store. `None` when the store has no mapping or the lookup fails.
+    fn other_jid<'a>(&'a self, _jid: &'a str) -> PhoneFuture<'a> {
         Box::pin(async { None })
     }
 
@@ -1077,10 +1077,12 @@ impl Session {
     ) {
         let mut found = Vec::new();
         let mut missing = Vec::new();
-        for lid in pending {
-            match sender.phone_of(lid).await {
-                Some(phone) => found.push((lid.clone(), phone)),
-                None => missing.push(lid.clone()),
+        for jid in pending {
+            match sender.other_jid(jid).await {
+                Some(phone) if inbox::is_lid(jid) => found.push((jid.clone(), phone)),
+                Some(lid) => found.push((lid, jid.clone())),
+                None if inbox::is_lid(jid) => missing.push(jid.clone()),
+                None => {}
             }
         }
         // The store does not know a sender of the open group: the member
@@ -1535,6 +1537,7 @@ impl Session {
                 // ADR 0010 rule 1: Linked comes before the first inbox event.
                 let mut out = vec![account(AccountState::Linked)];
                 out.extend(state.inbox.chat_page());
+                out.extend(state.inbox.moved_chats());
                 out
             }
             LinkEvent::Disconnected => {
@@ -2047,7 +2050,7 @@ pub(super) mod fake {
             })
         }
 
-        fn phone_of<'a>(&'a self, lid: &'a str) -> PhoneFuture<'a> {
+        fn other_jid<'a>(&'a self, lid: &'a str) -> PhoneFuture<'a> {
             Box::pin(async move {
                 self.phone_asks
                     .lock()
@@ -2976,7 +2979,8 @@ mod tests {
         }
         assert!(named, "the open chat shows the contact name");
         let asks = sender.phone_asks.lock().expect("fake lock").clone();
-        assert_eq!(asks, vec![LID.to_string()]);
+        // The phone chat asks for its LID, then the mention for its phone.
+        assert_eq!(asks, vec![PHONE.to_string(), LID.to_string()]);
     }
 
     #[tokio::test]

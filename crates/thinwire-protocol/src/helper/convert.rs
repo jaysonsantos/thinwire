@@ -541,6 +541,11 @@ pub(crate) fn event_to_wire(protocol: ProtocolId, event: AdapterEvent) -> Option
         AdapterEvent::ConversationRemoved { protocol: seen, id } if own(seen) => {
             WireEvent::ConversationRemoved { id }
         }
+        AdapterEvent::ConversationMoved {
+            protocol: seen,
+            from,
+            to,
+        } if own(seen) => WireEvent::ConversationMoved { from, to },
         AdapterEvent::MessageReceived { message } if own(message.protocol) => {
             WireEvent::MessageReceived {
                 message: message_to_wire(message),
@@ -770,6 +775,9 @@ pub(crate) fn event_from_wire(protocol: ProtocolId, event: WireEvent) -> Option<
             conversation: conversation_from_wire(protocol, conversation),
         },
         WireEvent::ConversationRemoved { id } => AdapterEvent::ConversationRemoved { protocol, id },
+        WireEvent::ConversationMoved { from, to } => {
+            AdapterEvent::ConversationMoved { protocol, from, to }
+        }
         WireEvent::MessageReceived { message } => AdapterEvent::MessageReceived {
             message: message_from_wire(protocol, message),
         },
@@ -1949,6 +1957,11 @@ mod tests {
             AdapterEvent::ConversationRemoved {
                 protocol,
                 id: CHAT.into(),
+            },
+            AdapterEvent::ConversationMoved {
+                protocol,
+                from: CHAT.into(),
+                to: "chat:2".into(),
             },
             AdapterEvent::MessageReceived {
                 message: message(protocol),
