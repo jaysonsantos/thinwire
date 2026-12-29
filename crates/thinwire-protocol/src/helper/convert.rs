@@ -682,16 +682,14 @@ pub(crate) fn event_to_wire(protocol: ProtocolId, event: AdapterEvent) -> Option
             protocol: seen,
             conversation_id,
             bytes,
-        } if own(seen) && !bytes.is_empty() && bytes.as_slice().len() <= WirePhoto::MAX_BYTES => {
-            WireEvent::Avatar {
-                conversation_id,
-                photo: WirePhoto {
-                    width: 0,
-                    height: 0,
-                    bytes: bytes.as_slice().to_vec(),
-                },
-            }
-        }
+        } if own(seen) && bytes.as_slice().len() <= WirePhoto::MAX_BYTES => WireEvent::Avatar {
+            conversation_id,
+            photo: WirePhoto {
+                width: 0,
+                height: 0,
+                bytes: bytes.as_slice().to_vec(),
+            },
+        },
         AdapterEvent::MessageReactions {
             protocol: seen,
             conversation_id,
@@ -928,16 +926,11 @@ pub(crate) fn event_from_wire(protocol: ProtocolId, event: WireEvent) -> Option<
         WireEvent::Avatar {
             conversation_id,
             photo,
-        } => {
-            if photo.bytes.is_empty() {
-                return None;
-            }
-            AdapterEvent::ChatAvatar {
-                protocol,
-                conversation_id,
-                bytes: ImageBytes::new(photo.bytes),
-            }
-        }
+        } => AdapterEvent::ChatAvatar {
+            protocol,
+            conversation_id,
+            bytes: ImageBytes::new(photo.bytes),
+        },
         WireEvent::Person { person } => AdapterEvent::Person {
             protocol,
             person: crate::Person {
@@ -1875,7 +1868,8 @@ mod tests {
             conversation_id: "signal:1".into(),
             bytes: ImageBytes::new(Vec::new()),
         };
-        assert!(event_to_wire(ProtocolId::Signal, empty).is_none());
+        let wire = event_to_wire(ProtocolId::Signal, empty.clone()).expect("crosses");
+        assert_eq!(event_from_wire(ProtocolId::Signal, wire), Some(empty));
     }
 
     /// A person crosses with the phone number and with or without a picture,

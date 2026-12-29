@@ -16,6 +16,7 @@ use super::inbox::{
     self, HistoryChat, Inbox, MediaRef, MediaRequest, Mute, TargetRef, WaContact, WaMessage,
     WaReaction,
 };
+use super::pictures::SavedPicture;
 use thinwire_protocol::clip::Clip;
 use thinwire_protocol::{
     AccountState, AdapterEvent, AdapterStatus, EventTx, ProtocolId, RedactedPairingSecret,
@@ -170,9 +171,10 @@ pub(super) trait WhatsAppSender: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// The small profile picture of a contact or a group, as image bytes.
-    /// `Err` when there is none, or when the privacy of the contact hides it.
-    fn profile_picture<'a>(&'a self, _jid: &'a str) -> DownloadFuture<'a> {
+    /// The small profile picture of a contact or a group. `known` is the id
+    /// of the picture that the helper has. `Err`: WhatsApp did not answer,
+    /// so the helper keeps what it has.
+    fn profile_picture<'a>(&'a self, _jid: &'a str, _known: Option<&'a str>) -> PictureFuture<'a> {
         Box::pin(async { Err(()) })
     }
 
@@ -274,21 +276,65 @@ const PHONE_ASKS: usize = 200;
 /// Picture lookups that run at one time.
 const AVATAR_LOOKUPS: usize = 2;
 
-/// The small picture of a person or a group. A LID can have its picture on
-/// the phone JID only, so `other` is the second try.
-async fn small_picture(
-    sender: &dyn WhatsAppSender,
-    jid: &str,
-    other: Option<&str>,
-) -> Option<Vec<u8>> {
-    let bytes = match sender.profile_picture(jid).await {
-        Ok(bytes) => bytes,
-        Err(()) => sender.profile_picture(other?).await.ok()?,
-    };
-    tokio::task::spawn_blocking(move || thinwire_protocol::photo_resize::avatar_from_bytes(&bytes))
-        .await
-        .ok()
-        .flatten()
+/// The answer of WhatsApp to a picture lookup.
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(not(any(test, feature = "whatsapp-web")), allow(dead_code))]
+pub(super) enum PictureAnswer {
+    Found {
+        id: String,
+        bytes: Vec<u8>,
+    },
+    /// The picture is the one that the helper named.
+    Unchanged,
+    /// There is no picture, or the person hides it from this account.
+    Gone,
+}
+
+/// Boxed picture lookup. The error has no text.
+pub(super) type PictureFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<PictureAnswer, ()>> + Send + 'a>>;
+
+/// One picture lookup: the JID of the chat or the person, the other JID of
+/// that person, and the id of the picture that the helper has.
+struct PictureAsk {
+    jid: String,
+    other: Option<String>,
+    known: Option<String>,
+}
+
+impl PictureAsk {
+    fn new(inbox: &Inbox, jid: String) -> Self {
+        let other = inbox.other_jid(&jid);
+        let known = inbox.picture(&jid).map(|(_, picture)| picture.id.clone());
+        Self { jid, other, known }
+    }
+
+    /// Ask WhatsApp, and make a small JPEG of a new picture. A LID can have
+    /// its picture on the phone JID only, so the other JID is the second
+    /// try. `Gone` needs that answer for each JID.
+    async fn run(&self, sender: &dyn WhatsAppSender) -> Result<PictureAnswer, ()> {
+        let known = self.known.as_deref();
+        let mut answer = sender.profile_picture(&self.jid, known).await;
+        if let Some(other) = &self.other
+            && matches!(answer, Ok(PictureAnswer::Gone) | Err(()))
+        {
+            let second = sender.profile_picture(other, known).await;
+            if answer.is_ok() || !matches!(second, Ok(PictureAnswer::Gone)) {
+                answer = second;
+            }
+        }
+        let (id, bytes) = match answer? {
+            PictureAnswer::Found { id, bytes } => (id, bytes),
+            same => return Ok(same),
+        };
+        let small = tokio::task::spawn_blocking(move || {
+            thinwire_protocol::photo_resize::avatar_from_bytes(&bytes)
+        });
+        match small.await {
+            Ok(Some(bytes)) if !bytes.is_empty() => Ok(PictureAnswer::Found { id, bytes }),
+            _ => Err(()),
+        }
+    }
 }
 
 /// Boxed media download. Resolves to the plain bytes. The error has no text.
@@ -341,6 +387,11 @@ pub(super) enum LinkEvent {
     /// The phone saved, changed, or removed address-book contacts
     /// (app-state `ContactAction`).
     Contacts(Vec<WaContact>),
+    /// A person or a group has a new picture, or none any more.
+    Picture {
+        jid: String,
+        removed: bool,
+    },
     /// Somebody calls, or a call changed (ADR 0019).
     Call(CallNews),
 }
@@ -384,13 +435,13 @@ struct State {
     /// The chats whose picture this link asked for. A reconnect does not
     /// ask again. A chat that later becomes one of the newest asks then.
     avatars_asked: HashSet<String>,
-    /// The chats whose picture this link found.
-    avatars_found: HashSet<String>,
-    /// The picture of each group sender this link asked for, by JID.
+    /// The version of the picture that the app has for each chat.
+    avatars_sent: HashMap<String, u64>,
+    /// The picture lookup of each group sender this link asked for, by JID.
     faces: HashMap<String, Face>,
     /// What the app has about each group sender: unsaved, the phone number,
-    /// and if there is a picture. A connection sends it again.
-    people_sent: HashMap<String, (bool, Option<String>, bool)>,
+    /// and the version of the picture. A connection sends it again.
+    people_sent: HashMap<String, (bool, Option<String>, Option<u64>)>,
     /// Groups this link already asked for the phone numbers of the members.
     members_asked: HashSet<String>,
     subjects_listed: bool,
@@ -401,14 +452,14 @@ struct State {
     older_waits: HashMap<String, OlderWait>,
 }
 
-/// The picture of one group sender.
+/// The picture lookup of one group sender. The inbox has the picture.
 enum Face {
     /// The lookup runs.
     Asked,
-    /// WhatsApp has no picture, or the person hides it. `true`: the lookup
-    /// knew both JIDs, so it does not run again.
+    /// WhatsApp has no picture, the person hides it, or the lookup failed.
+    /// `true`: the lookup knew both JIDs, so it does not run again.
     Missing(bool),
-    Ready(Vec<u8>),
+    Ready,
 }
 
 struct OlderWait {
@@ -542,7 +593,7 @@ impl Session {
         state.stopped = None;
         state.generation = NO_LINK;
         state.avatars_asked.clear();
-        state.avatars_found.clear();
+        state.avatars_sent.clear();
         state.faces.clear();
         state.people_sent.clear();
         state.members_asked.clear();
@@ -573,6 +624,7 @@ impl Session {
         state.generation = generation;
         state.sender = None;
         state.announced = false;
+        state.avatars_sent.clear();
         state.subjects_listed = false;
         state.subjects_asked.clear();
         Self::clear_older_waits(&mut state);
@@ -877,16 +929,16 @@ impl Session {
             return;
         };
         let generation = state.generation;
-        let avatars: Vec<(String, Option<String>)> = if state.connected {
+        let now = inbox::now_ms();
+        let avatars: Vec<PictureAsk> = if state.connected {
             state
                 .inbox
                 .recent_chats(AVATAR_CHATS)
                 .into_iter()
-                .filter(|jid| state.avatars_asked.insert(jid.clone()))
-                .map(|jid| {
-                    let other = state.inbox.other_jid(&jid);
-                    (jid, other)
+                .filter(|jid| {
+                    state.inbox.picture_due(jid, now) && state.avatars_asked.insert(jid.clone())
                 })
+                .map(|jid| PictureAsk::new(&state.inbox, jid))
                 .collect()
         } else {
             Vec::new()
@@ -908,18 +960,18 @@ impl Session {
             }
             let gate = Arc::new(tokio::sync::Semaphore::new(AVATAR_LOOKUPS));
             let mut lookups = tokio::task::JoinSet::new();
-            for (jid, other) in avatars {
+            for ask in avatars {
                 let sender = sender.clone();
                 let gate = gate.clone();
                 lookups.spawn(async move {
                     let _permit = gate.acquire_owned().await.ok();
-                    let small = small_picture(sender.as_ref(), &jid, other.as_deref()).await?;
-                    Some((jid, small))
+                    let answer = ask.run(sender.as_ref()).await;
+                    (ask.jid, answer)
                 });
             }
             while let Some(result) = lookups.join_next().await {
-                if let Ok(Some((jid, bytes))) = result {
-                    session.finish_avatar(generation, &jid, bytes, &events);
+                if let Ok((jid, Ok(answer))) = result {
+                    session.finish_avatar(generation, &jid, answer, &events);
                 }
             }
         });
@@ -1052,7 +1104,7 @@ impl Session {
         }
         // A LID chat with no picture tries again with its phone JID.
         for lid in learned {
-            if !state.avatars_found.contains(&lid) {
+            if state.inbox.picture(&lid).is_none() {
                 state.avatars_asked.remove(&lid);
             }
         }
@@ -1077,8 +1129,8 @@ impl Session {
         self.show_faces(&mut state, events);
     }
 
-    /// Send the pictures that this link has for the senders of the open
-    /// group, and ask for the next ones.
+    /// Send the pictures that the inbox has for the senders of the open
+    /// group, and ask for the next ones and for the ones to check again.
     fn show_faces(&self, state: &mut State, events: &EventTx) {
         if state.closed || !state.connected || !state.announced {
             return;
@@ -1090,19 +1142,23 @@ impl Session {
         else {
             return;
         };
-        let mut asks: Vec<(String, Option<String>)> = Vec::new();
+        let now = inbox::now_ms();
+        let mut asks: Vec<PictureAsk> = Vec::new();
         for person in people {
+            if !state.inbox.picture_due(&person.id, now) {
+                continue;
+            }
             // A miss tries again when the phone JID came later.
             let again = match state.faces.get(&person.id) {
                 None => state.faces.len() < FACES,
                 Some(Face::Missing(both)) => !both && person.other.is_some(),
-                Some(Face::Asked | Face::Ready(_)) => false,
+                Some(Face::Asked | Face::Ready) => false,
             };
             if !again {
                 continue;
             }
             state.faces.insert(person.id.clone(), Face::Asked);
-            asks.push((person.id, person.other));
+            asks.push(PictureAsk::new(&state.inbox, person.id));
             if asks.len() >= FACE_ASKS {
                 break;
             }
@@ -1116,32 +1172,43 @@ impl Session {
         runtime.spawn(async move {
             let gate = Arc::new(tokio::sync::Semaphore::new(AVATAR_LOOKUPS));
             let mut lookups = tokio::task::JoinSet::new();
-            for (person, other) in asks {
+            for ask in asks {
                 let sender = sender.clone();
                 let gate = gate.clone();
                 lookups.spawn(async move {
                     let _permit = gate.acquire_owned().await.ok();
-                    let small = small_picture(sender.as_ref(), &person, other.as_deref()).await;
-                    let face = small
-                        .filter(|bytes| !bytes.is_empty())
-                        .map_or(Face::Missing(other.is_some()), Face::Ready);
-                    (person, face)
+                    let answer = ask.run(sender.as_ref()).await;
+                    (ask, answer)
                 });
             }
             while let Some(result) = lookups.join_next().await {
-                if let Ok((person, face)) = result {
-                    session.finish_face(generation, person, face, &events);
+                if let Ok((ask, answer)) = result {
+                    session.finish_face(generation, ask, answer, &events);
                 }
             }
         });
     }
 
-    fn finish_face(&self, generation: u64, person: String, face: Face, events: &EventTx) {
+    fn finish_face(
+        &self,
+        generation: u64,
+        ask: PictureAsk,
+        answer: Result<PictureAnswer, ()>,
+        events: &EventTx,
+    ) {
         let mut state = self.lock();
         if state.closed || state.generation != generation {
             return;
         }
-        state.faces.insert(person, face);
+        let face = match answer {
+            Ok(PictureAnswer::Found { .. } | PictureAnswer::Unchanged) => Face::Ready,
+            Ok(PictureAnswer::Gone) | Err(()) => Face::Missing(ask.other.is_some()),
+        };
+        if let Ok(answer) = answer {
+            Self::keep_answer(&mut state, &ask.jid, answer);
+            Self::show_avatars(&mut state, &ask.jid, events);
+        }
+        state.faces.insert(ask.jid, face);
         let people = state.inbox.open_group_people();
         Self::send_people(&mut state, &people, events);
     }
@@ -1149,11 +1216,9 @@ impl Session {
     /// Send each person whose mark, phone number, or picture changed.
     fn send_people(state: &mut State, people: &[inbox::GroupPerson], events: &EventTx) {
         for person in people {
-            let face = match state.faces.get(&person.id) {
-                Some(Face::Ready(bytes)) => Some(bytes),
-                _ => None,
-            };
-            let now = (person.unsaved, person.phone.clone(), face.is_some());
+            let face = state.inbox.picture(&person.id);
+            let version = face.map(|(version, _)| version);
+            let now = (person.unsaved, person.phone.clone(), version);
             if state.people_sent.get(&person.id) == Some(&now) {
                 continue;
             }
@@ -1164,7 +1229,9 @@ impl Session {
                     unsaved: person.unsaved,
                     phone: person.phone.clone(),
                     avatar: thinwire_protocol::ChatAvatar {
-                        bytes: face.cloned().map(thinwire_protocol::ImageBytes::new),
+                        bytes: face.map(|(_, picture)| {
+                            thinwire_protocol::ImageBytes::new(picture.bytes.clone())
+                        }),
                         ..Default::default()
                     },
                 },
@@ -1262,17 +1329,105 @@ impl Session {
         }
     }
 
-    fn finish_avatar(&self, generation: u64, jid: &str, bytes: Vec<u8>, events: &EventTx) {
+    fn finish_avatar(&self, generation: u64, jid: &str, answer: PictureAnswer, events: &EventTx) {
         let mut state = self.lock();
-        if state.closed || state.generation != generation || bytes.is_empty() {
+        if state.closed || state.generation != generation {
             return;
         }
-        state.avatars_found.insert(jid.to_owned());
+        Self::keep_answer(&mut state, jid, answer);
+        Self::show_avatar(&mut state, jid, events);
+        // The same person can be a sender of the open group.
+        let people = state.inbox.open_group_people();
+        Self::send_people(&mut state, &people, events);
+    }
+
+    /// Put an answer of WhatsApp into the inbox. The cache writer saves it.
+    fn keep_answer(state: &mut State, jid: &str, answer: PictureAnswer) {
+        let checked = inbox::now_ms();
+        match answer {
+            PictureAnswer::Found { id, bytes } => {
+                state
+                    .inbox
+                    .keep_picture(jid, SavedPicture { id, bytes, checked });
+            }
+            PictureAnswer::Unchanged => state.inbox.set_picture_checked(jid, checked),
+            PictureAnswer::Gone => state.inbox.drop_picture(jid),
+        }
+    }
+
+    /// Send the picture of a chat row, when the app has another version. No
+    /// bytes: the chat has no picture any more.
+    fn show_avatar(state: &mut State, jid: &str, events: &EventTx) {
+        let picture = state.inbox.picture(jid);
+        let version = picture.map(|(version, _)| version);
+        if !state.announced || state.avatars_sent.get(jid).copied() == version {
+            return;
+        }
+        let bytes = picture.map_or_else(Vec::new, |(_, picture)| picture.bytes.clone());
         let _ = events.send(AdapterEvent::ChatAvatar {
             protocol: ProtocolId::WhatsApp,
             conversation_id: inbox::conversation_id(jid),
             bytes: thinwire_protocol::ImageBytes::new(bytes),
         });
+        match version {
+            Some(version) => state.avatars_sent.insert(jid.to_owned(), version),
+            None => state.avatars_sent.remove(jid),
+        };
+    }
+
+    /// The picture of a person changed: send it for the rows that show it.
+    fn show_avatars(state: &mut State, jid: &str, events: &EventTx) {
+        let other = state.inbox.other_jid(jid);
+        for jid in [Some(jid), other.as_deref()].into_iter().flatten() {
+            if state.avatars_sent.contains_key(jid) {
+                Self::show_avatar(state, jid, events);
+            }
+        }
+    }
+
+    /// Send `rows`, and the kept picture after each chat row. The app drops
+    /// a picture of a chat that it does not have yet.
+    fn send_with_avatars(state: &mut State, rows: Vec<AdapterEvent>, events: &EventTx) {
+        for row in rows {
+            let jid = match &row {
+                AdapterEvent::ConversationUpsert { conversation } => {
+                    inbox::parse_conversation_id(&conversation.id).map(str::to_owned)
+                }
+                AdapterEvent::ConversationRemoved { id, .. } => {
+                    if let Some(jid) = inbox::parse_conversation_id(id) {
+                        state.avatars_sent.remove(jid);
+                    }
+                    None
+                }
+                _ => None,
+            };
+            let _ = events.send(row);
+            if let Some(jid) = jid {
+                Self::show_avatar(state, &jid, events);
+            }
+        }
+    }
+
+    /// Send a page of the chat list.
+    pub(super) fn send_rows(&self, rows: Vec<AdapterEvent>, events: &EventTx) {
+        Self::send_with_avatars(&mut self.lock(), rows, events);
+    }
+
+    /// WhatsApp says that a picture changed. The old one shows until the new
+    /// one is here. A chat or a person that is not in use asks at its next
+    /// use, also after a restart.
+    fn picture_changed(state: &mut State, jid: &str, removed: bool, events: &EventTx) {
+        let other = state.inbox.other_jid(jid);
+        if removed {
+            state.inbox.drop_picture(jid);
+            Self::show_avatars(state, jid, events);
+            return;
+        }
+        state.inbox.set_picture_checked(jid, 0);
+        for jid in [Some(jid), other.as_deref()].into_iter().flatten() {
+            state.avatars_asked.remove(jid);
+            state.faces.remove(jid);
+        }
     }
 
     /// One download ended. A result of an old or a closed link is dropped.
@@ -1314,6 +1469,7 @@ impl Session {
         let history_now = matches!(event, LinkEvent::History { .. });
         let messages_now = matches!(event, LinkEvent::Messages(_));
         let contacts_now = matches!(event, LinkEvent::Contacts(_));
+        let picture_now = matches!(event, LinkEvent::Picture { .. });
         let mute_may_change = matches!(event, LinkEvent::History { .. } | LinkEvent::Mute { .. });
         let mut older_media = Vec::new();
         let out = match event {
@@ -1479,6 +1635,10 @@ impl Session {
                 let rows = state.inbox.apply_contacts(contacts);
                 if state.announced { rows } else { Vec::new() }
             }
+            LinkEvent::Picture { jid, removed } => {
+                Self::picture_changed(&mut state, &jid, removed, events);
+                Vec::new()
+            }
         };
         let mut out = out;
         // A history sync does not download its photos: the chat asks when
@@ -1487,7 +1647,7 @@ impl Session {
         if !older_media.is_empty() {
             self.spawn_media(&mut state, &older_media, true, events);
         }
-        if connected_now || history_now || messages_now {
+        if connected_now || history_now || messages_now || picture_now {
             // A live message can make a chat one of the newest: it gets
             // its picture now, one time for each link.
             self.spawn_chat_details(&mut state, connected_now, events);
@@ -1502,7 +1662,7 @@ impl Session {
             // The app can have dropped the people of the account.
             state.people_sent.clear();
         }
-        if connected_now || history_now || messages_now || contacts_now {
+        if connected_now || history_now || messages_now || contacts_now || picture_now {
             self.show_faces(&mut state, events);
         }
         if let Some(detail) = stop {
@@ -1514,9 +1674,7 @@ impl Session {
             // Logout, ban, or a dead pairing ends the session.
             out.push(account(AccountState::Unlinked));
         }
-        for event in out {
-            let _ = events.send(event);
-        }
+        Self::send_with_avatars(&mut state, out, events);
         if mute_may_change {
             self.arm_mute_timer(&mut state, generation, events);
         }
@@ -1727,8 +1885,9 @@ pub(super) mod fake {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        ActionFuture, DownloadFuture, HistoryAsk, MediaRef, NamesFuture, PhoneFuture, SendFailure,
-        SendFuture, SubjectFuture, TargetRef, VideoFuture, WhatsAppSender,
+        ActionFuture, DownloadFuture, HistoryAsk, MediaRef, NamesFuture, PhoneFuture,
+        PictureAnswer, PictureFuture, SendFailure, SendFuture, SubjectFuture, TargetRef,
+        VideoFuture, WhatsAppSender,
     };
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1757,6 +1916,10 @@ pub(super) mod fake {
         pub history_asks: Mutex<Vec<RecordedHistory>>,
         /// The bytes of each `profile_picture`. `None` has no picture.
         pub picture: Option<Vec<u8>>,
+        /// The id of that picture.
+        pub picture_id: String,
+        /// WhatsApp does not answer a `profile_picture`.
+        pub picture_fails: bool,
         /// Each reply, reaction, and delete, as "kind id".
         pub actions: Mutex<Vec<String>>,
         /// The phone JID of each LID that the store knows.
@@ -1878,13 +2041,27 @@ pub(super) mod fake {
             Box::pin(async { Ok(()) })
         }
 
-        fn profile_picture<'a>(&'a self, jid: &'a str) -> DownloadFuture<'a> {
+        fn profile_picture<'a>(
+            &'a self,
+            jid: &'a str,
+            known: Option<&'a str>,
+        ) -> PictureFuture<'a> {
             Box::pin(async move {
                 self.picture_asks
                     .lock()
                     .expect("fake lock")
                     .push(jid.to_string());
-                self.picture.clone().ok_or(())
+                if self.picture_fails {
+                    return Err(());
+                }
+                Ok(match &self.picture {
+                    None => PictureAnswer::Gone,
+                    Some(_) if known == Some(&self.picture_id) => PictureAnswer::Unchanged,
+                    Some(bytes) => PictureAnswer::Found {
+                        id: self.picture_id.clone(),
+                        bytes: bytes.clone(),
+                    },
+                })
             })
         }
 
@@ -2465,6 +2642,182 @@ mod tests {
         while let Ok(event) = rx.try_recv() {
             assert!(!matches!(event, AdapterEvent::Person { .. }), "no repeat");
         }
+    }
+
+    const FRIEND: &str = "12125550142@s.whatsapp.net";
+
+    /// The size of each picture that the app got for the chat of FRIEND, in
+    /// order. It waits until the lookups end.
+    async fn friend_pictures(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AdapterEvent>,
+    ) -> Vec<usize> {
+        let mut seen = Vec::new();
+        while let Ok(event) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+            if let Some(AdapterEvent::ChatAvatar {
+                conversation_id,
+                bytes,
+                ..
+            }) = event
+            {
+                assert_eq!(conversation_id, inbox::conversation_id(FRIEND));
+                seen.push(bytes.as_slice().len());
+            }
+        }
+        seen
+    }
+
+    /// A new run with the picture "one" from the disk, checked `age`
+    /// milliseconds ago, connected with `sender`.
+    fn restarted(
+        age: i64,
+        sender: &Arc<fake::FakeSender>,
+    ) -> (
+        Session,
+        EventTx,
+        tokio::sync::mpsc::UnboundedReceiver<AdapterEvent>,
+    ) {
+        let mut before = Inbox::default();
+        let _ = before.apply_messages(vec![message(FRIEND, "m1", "hi", 5)]);
+        let changes = before.changes(&inbox::SavedHashes::default());
+        let session = Session::default();
+        session.begin(1);
+        let _ = session.with_inbox(|inbox| {
+            inbox.restore(inbox::SavedInbox {
+                chats: changes
+                    .chats
+                    .into_iter()
+                    .map(|(jid, _, chat)| (jid, chat))
+                    .collect(),
+                pictures: vec![(
+                    FRIEND.into(),
+                    SavedPicture {
+                        id: "one".into(),
+                        bytes: vec![1, 2, 3],
+                        checked: inbox::now_ms() - age,
+                    },
+                )],
+                ..Default::default()
+            })
+        });
+        let (tx, rx) = unbounded_channel();
+        assert!(session.attach_sender(1, sender.clone()));
+        session.apply(LinkEvent::Connected, 1, &tx);
+        (session, tx, rx)
+    }
+
+    fn picture_sender(id: &str) -> fake::FakeSender {
+        fake::FakeSender {
+            picture: Some(crate::whatsapp::inbox::tests::PIXEL_PNG.to_vec()),
+            picture_id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    fn asks(sender: &fake::FakeSender) -> usize {
+        sender.picture_asks.lock().expect("fake lock").len()
+    }
+
+    const TWO_DAYS: i64 = 2 * crate::whatsapp::pictures::CHECK_EVERY_MS;
+
+    /// A saved picture shows after a restart, right after its chat row, and
+    /// WhatsApp gets no question about it on the same day.
+    #[tokio::test]
+    async fn a_saved_picture_shows_after_a_restart_with_no_lookup() {
+        let sender = Arc::new(picture_sender("two"));
+        let (_session, _tx, mut rx) = restarted(1000, &sender);
+        let mut row = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AdapterEvent::ConversationUpsert { .. } => row = true,
+                AdapterEvent::ChatAvatar { bytes, .. } => {
+                    assert!(row, "the app has the row first");
+                    assert_eq!(bytes.as_slice(), [1, 2, 3]);
+                    row = false;
+                }
+                _ => {}
+            }
+        }
+        assert!(friend_pictures(&mut rx).await.is_empty());
+        assert_eq!(asks(&sender), 0);
+    }
+
+    /// After a day, the same picture is not sent again, a new one replaces
+    /// it, and a removed one goes. With no answer, the saved one stays.
+    #[tokio::test]
+    async fn an_old_picture_is_checked_one_time() {
+        let same = Arc::new(picture_sender("one"));
+        let (session, tx, mut rx) = restarted(TWO_DAYS, &same);
+        assert_eq!(friend_pictures(&mut rx).await, vec![3]);
+        assert_eq!(asks(&same), 1);
+        assert!(!session.with_inbox(|inbox| inbox.picture_due(FRIEND, inbox::now_ms())));
+        session.apply(LinkEvent::Disconnected, 1, &tx);
+        session.apply(LinkEvent::Connected, 1, &tx);
+        assert!(friend_pictures(&mut rx).await.is_empty());
+        assert_eq!(asks(&same), 1);
+
+        let new = Arc::new(picture_sender("two"));
+        let (session, _tx, mut rx) = restarted(TWO_DAYS, &new);
+        let seen = friend_pictures(&mut rx).await;
+        assert!(seen.len() == 2 && seen[1] > 3, "{seen:?}");
+        let id = session.with_inbox(|inbox| inbox.picture(FRIEND).map(|(_, p)| p.id.clone()));
+        assert_eq!(id.as_deref(), Some("two"));
+
+        let gone = Arc::new(fake::FakeSender::default());
+        let (session, _tx, mut rx) = restarted(TWO_DAYS, &gone);
+        assert_eq!(friend_pictures(&mut rx).await, vec![3, 0]);
+        assert!(session.with_inbox(|inbox| inbox.picture(FRIEND).is_none()));
+
+        let silent = Arc::new(fake::FakeSender {
+            picture_fails: true,
+            ..Default::default()
+        });
+        let (session, _tx, mut rx) = restarted(TWO_DAYS, &silent);
+        assert_eq!(friend_pictures(&mut rx).await, vec![3]);
+        assert_eq!(asks(&silent), 1);
+        assert!(session.with_inbox(|inbox| inbox.picture(FRIEND).is_some()));
+    }
+
+    /// WhatsApp tells about a change while the link runs: a new picture
+    /// downloads now, and a removed one goes with no lookup.
+    #[tokio::test]
+    async fn a_changed_picture_shows_at_once() {
+        let sender = Arc::new(picture_sender("two"));
+        let (session, tx, mut rx) = restarted(1000, &sender);
+        assert_eq!(friend_pictures(&mut rx).await, vec![3]);
+        let news = |removed| LinkEvent::Picture {
+            jid: FRIEND.into(),
+            removed,
+        };
+        session.apply(news(false), 1, &tx);
+        let seen = friend_pictures(&mut rx).await;
+        assert!(seen.len() == 1 && seen[0] > 3, "{seen:?}");
+        assert_eq!(asks(&sender), 1);
+        session.apply(news(true), 1, &tx);
+        assert_eq!(friend_pictures(&mut rx).await, vec![0]);
+        assert_eq!(asks(&sender), 1);
+    }
+
+    /// A sender of the open group has the saved picture with no lookup.
+    #[tokio::test]
+    async fn a_saved_picture_shows_for_a_group_sender() {
+        const GROUP: &str = "120363000000000010@g.us";
+        let sender = Arc::new(fake::FakeSender::default());
+        let (session, tx, mut rx) = restarted(1000, &sender);
+        let mut row = message(GROUP, "g1", "hola", 10);
+        row.sender_jid = Some(FRIEND.into());
+        session.apply(LinkEvent::Messages(vec![row]), 1, &tx);
+        let _ = session.with_inbox(|inbox| inbox.view(Some(GROUP)));
+        session.chat_opened(&tx);
+        let mut shown = false;
+        while let Ok(event) = rx.try_recv() {
+            if let AdapterEvent::Person { person, .. } = event {
+                shown |= person.avatar.bytes.is_some();
+            }
+        }
+        assert!(shown);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let asked = sender.picture_asks.lock().expect("fake lock").clone();
+        assert!(!asked.contains(&FRIEND.to_string()), "{asked:?}");
     }
 
     #[tokio::test]

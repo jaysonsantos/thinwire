@@ -812,7 +812,8 @@ pub enum WireEvent {
     FileFailed {
         file_id: i32,
     },
-    /// The small picture of the chat `conversation_id`.
+    /// The small picture of the chat `conversation_id`. A photo with no
+    /// bytes removes the picture (version 19).
     Avatar {
         conversation_id: String,
         photo: WirePhoto,

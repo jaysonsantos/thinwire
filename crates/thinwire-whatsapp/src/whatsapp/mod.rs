@@ -12,6 +12,7 @@ mod calls;
 mod inbox;
 mod link;
 mod path;
+mod pictures;
 mod session;
 
 #[cfg(feature = "whatsapp-web")]
@@ -445,9 +446,7 @@ impl WhatsAppAdapter {
                 page
             }
         });
-        for event in page {
-            let _ = events.send(event);
-        }
+        self.session.send_rows(page, events);
     }
 
     fn require_connected(&self) -> Result<(), AdapterError> {

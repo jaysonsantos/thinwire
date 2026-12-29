@@ -1285,7 +1285,8 @@ pub enum AdapterEvent {
         person: Person,
     },
     /// The small picture of a chat, as image bytes: a contact or a group
-    /// picture. It changes only the picture of that row.
+    /// picture. It changes only the picture of that row. No bytes: the chat
+    /// has no picture any more.
     ChatAvatar {
         protocol: ProtocolId,
         conversation_id: String,

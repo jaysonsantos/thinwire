@@ -34,7 +34,8 @@ use super::path::{
 };
 use super::session::{
     ActionFuture, DownloadFuture, HistoryAsk, LinkEvent, MediaSendFuture, NamesFuture, PhoneFuture,
-    SendFailure, SendFuture, SentMedia, SubjectFuture, VideoFuture, WhatsAppSender,
+    PictureAnswer, PictureFuture, SendFailure, SendFuture, SentMedia, SubjectFuture, VideoFuture,
+    WhatsAppSender,
 };
 use thinwire_protocol::RedactedPairingSecret;
 
@@ -225,6 +226,7 @@ const INBOX_EVENTS: &[EventKind] = &[
     EventKind::MarkChatAsReadUpdate,
     EventKind::ContactUpdate,
     EventKind::ContactRemoved,
+    EventKind::PictureUpdate,
     EventKind::IncomingCall,
     EventKind::MissedCall,
     EventKind::CallEndedElsewhere,
@@ -367,6 +369,10 @@ fn map_event(event: &Event) -> Option<LinkEvent> {
             lid: None,
             phone: None,
         }]),
+        Event::PictureUpdate(update) => LinkEvent::Picture {
+            jid: update.jid.to_non_ad().to_string(),
+            removed: update.removed,
+        },
         _ => return None,
     })
 }
@@ -1258,7 +1264,7 @@ impl WhatsAppSender for LiveSender {
         })
     }
 
-    fn profile_picture<'a>(&'a self, jid: &'a str) -> DownloadFuture<'a> {
+    fn profile_picture<'a>(&'a self, jid: &'a str, known: Option<&'a str>) -> PictureFuture<'a> {
         use whatsapp_rust::wacore::iq::contacts::ProfilePictureLookup;
         use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
         Box::pin(async move {
@@ -1271,14 +1277,21 @@ impl WhatsAppSender for LiveSender {
             let lookup = self
                 .client
                 .pictures()
-                .lookup(ProfilePictureRequest::new(
-                    target,
-                    ProfilePictureType::Preview,
-                ))
+                .lookup(
+                    ProfilePictureRequest::new(target, ProfilePictureType::Preview)
+                        .existing_id(known),
+                )
                 .await
                 .map_err(|_| ())?;
-            let ProfilePictureLookup::Found(picture) = lookup else {
-                return Err(());
+            let picture = match lookup {
+                ProfilePictureLookup::Found(picture) => picture,
+                ProfilePictureLookup::Unchanged if known.is_some() => {
+                    return Ok(PictureAnswer::Unchanged);
+                }
+                ProfilePictureLookup::NotFound | ProfilePictureLookup::NotAuthorized => {
+                    return Ok(PictureAnswer::Gone);
+                }
+                _ => return Err(()),
             };
             // The URL holds a signed token. It stays out of the log.
             let response = self
@@ -1293,7 +1306,10 @@ impl WhatsAppSender for LiveSender {
             {
                 return Err(());
             }
-            Ok(response.body)
+            Ok(PictureAnswer::Found {
+                id: picture.id,
+                bytes: response.body,
+            })
         })
     }
 

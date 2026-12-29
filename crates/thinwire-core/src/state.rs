@@ -2015,7 +2015,8 @@ impl Snapshot {
                     .get_mut(&protocol)
                     .and_then(|rows| rows.iter_mut().find(|row| row.id == conversation_id))
                 {
-                    row.avatar.bytes = Some(bytes);
+                    // No bytes: the chat has no picture any more.
+                    row.avatar.bytes = Some(bytes).filter(|bytes| !bytes.is_empty());
                     row.avatar.failed = false;
                 }
             }
@@ -12007,6 +12008,14 @@ mod tests {
                 .map(thinwire_protocol::ImageBytes::as_slice),
             Some([1, 2, 3].as_slice())
         );
+        snapshot.apply(AdapterEvent::ChatAvatar {
+            protocol: ProtocolId::Telegram,
+            conversation_id: "telegram:1".into(),
+            bytes: thinwire_protocol::ImageBytes::new(Vec::new()),
+        });
+        let rows = &snapshot.conversations[&ProtocolId::Telegram];
+        let row = rows.iter().find(|row| row.id == "telegram:1");
+        assert!(row.expect("row").avatar.bytes.is_none(), "removed");
     }
 
     /// ADR 0018: a send of the control endpoint goes to its chat, and the

@@ -13,6 +13,8 @@ use thinwire_protocol::{
     MessageFile, MessagePhoto, MessageVideo, PersonId, PhotoSize, ProtocolId, mention_links,
 };
 
+use super::pictures::{PictureChanges, PictureMark, Pictures, SavedPicture};
+
 /// Prefix on every WhatsApp conversation id. The rest is the chat JID.
 pub(super) const CONVERSATION_PREFIX: &str = "whatsapp:";
 
@@ -928,6 +930,8 @@ pub(super) struct SavedInbox {
     pub contacts: Vec<(String, String)>,
     /// The phone JID of each LID.
     pub phones: Vec<(String, String)>,
+    /// The small profile pictures by JID.
+    pub pictures: Vec<(String, SavedPicture)>,
 }
 
 /// A full table of JID pairs and the hash of its rows.
@@ -935,7 +939,7 @@ pub(super) type PairTable = Option<(u64, Vec<(String, String)>)>;
 
 /// What changed since the last save: chats to write, chats to remove, and
 /// the push names, the address-book names, and the phone JIDs when they
-/// changed.
+/// changed, and the pictures that changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct InboxChanges {
     pub chats: Vec<(String, u64, SavedChat)>,
@@ -943,6 +947,7 @@ pub(super) struct InboxChanges {
     pub names: PairTable,
     pub contacts: PairTable,
     pub phones: PairTable,
+    pub pictures: PictureChanges,
 }
 
 impl InboxChanges {
@@ -952,6 +957,7 @@ impl InboxChanges {
             && self.names.is_none()
             && self.contacts.is_none()
             && self.phones.is_none()
+            && self.pictures.is_empty()
     }
 }
 
@@ -962,6 +968,7 @@ pub(super) struct SavedHashes {
     names: u64,
     contacts: u64,
     phones: u64,
+    pictures: HashMap<String, PictureMark>,
 }
 
 impl SavedHashes {
@@ -982,6 +989,7 @@ impl SavedHashes {
         if let Some((hash, _)) = &changes.phones {
             self.phones = *hash;
         }
+        changes.pictures.apply(&mut self.pictures);
     }
 }
 
@@ -1081,6 +1089,8 @@ pub(super) struct Inbox {
     lids: HashMap<String, String>,
     /// The LIDs already asked for a phone JID.
     phone_asks: HashSet<String>,
+    /// The small pictures of chats and group senders. Saved.
+    pictures: Pictures,
 }
 
 impl Inbox {
@@ -1104,6 +1114,7 @@ impl Inbox {
         changes.names = changed_pairs(&self.names, saved.names);
         changes.contacts = changed_pairs(&self.contacts, saved.contacts);
         changes.phones = changed_pairs(&self.phones, saved.phones);
+        changes.pictures = self.pictures.changes(&saved.pictures);
         changes
     }
 
@@ -1125,6 +1136,7 @@ impl Inbox {
         hashes.names = sorted_pairs(&self.names).0;
         hashes.contacts = sorted_pairs(&self.contacts).0;
         hashes.phones = sorted_pairs(&self.phones).0;
+        hashes.pictures = self.pictures.restore(saved.pictures);
         for (jid, chat) in saved.chats {
             if !is_inbox_chat(&jid) || self.chats.contains_key(&jid) {
                 continue;
@@ -2133,6 +2145,45 @@ impl Inbox {
     /// first JID did not answer.
     pub(super) fn other_jid(&self, jid: &str) -> Option<String> {
         self.alt_jid(jid).map(str::to_owned)
+    }
+
+    /// The key of the kept picture of a chat or a person. One person has
+    /// one picture, under the LID or the phone JID.
+    fn picture_key<'a>(&'a self, jid: &'a str) -> Option<&'a str> {
+        [Some(jid), self.alt_jid(jid)]
+            .into_iter()
+            .flatten()
+            .find(|key| self.pictures.get(key).is_some())
+    }
+
+    /// The kept picture of a chat or a person, and the version of its bytes.
+    pub(super) fn picture(&self, jid: &str) -> Option<(u64, &SavedPicture)> {
+        self.pictures.get(self.picture_key(jid)?)
+    }
+
+    /// WhatsApp must answer for this picture: there is none, or its last
+    /// check is a day old.
+    pub(super) fn picture_due(&self, jid: &str, now: i64) -> bool {
+        self.picture(jid)
+            .is_none_or(|(_, picture)| super::pictures::is_due(picture.checked, now))
+    }
+
+    pub(super) fn keep_picture(&mut self, jid: &str, picture: SavedPicture) {
+        let key = self.picture_key(jid).unwrap_or(jid).to_owned();
+        self.pictures.put(&key, picture);
+    }
+
+    /// Set the time of the last check. 0 asks for a check at the next use.
+    pub(super) fn set_picture_checked(&mut self, jid: &str, now: i64) {
+        if let Some(key) = self.picture_key(jid).map(str::to_owned) {
+            self.pictures.set_checked(&key, now);
+        }
+    }
+
+    pub(super) fn drop_picture(&mut self, jid: &str) {
+        while let Some(key) = self.picture_key(jid).map(str::to_owned) {
+            self.pictures.remove(&key);
+        }
     }
 
     /// The other JID of a person: the phone JID of a LID, or the LID of a
@@ -3946,6 +3997,7 @@ pub(super) mod tests {
             names: changes.names.clone().expect("names").1,
             contacts: changes.contacts.clone().expect("contacts").1,
             phones: changes.phones.clone().expect("phones").1,
+            pictures: Vec::new(),
         };
         let mut restored = Inbox::default();
         let hashes = restored.restore(saved);
