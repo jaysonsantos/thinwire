@@ -3146,7 +3146,7 @@ fn thread(
             outbound: message.outbound,
             person_colors,
             sender: &message.sender,
-            unsaved: message.unsaved_sender.as_ref(),
+            person: snapshot.person(message),
             body: shown_body(message),
             links: &message.links,
             photo: message.photo.as_ref(),
@@ -3176,7 +3176,7 @@ fn thread(
             delivery: message.delivery,
             group: is_group,
             picture: if is_group && !message.outbound {
-                snapshot.sender_avatar(message.protocol, &message.conversation_id, &message.sender)
+                sender_picture(snapshot, message)
             } else {
                 None
             },
@@ -3738,8 +3738,8 @@ struct Bubble<'a> {
     /// Each other person has a bubble color (#581).
     person_colors: bool,
     sender: &'a str,
-    /// The sender is not in the address book: the name is their own choice.
-    unsaved: Option<&'a thinwire_protocol::UnsavedSender>,
+    /// What the protocol knows about the sender of a group message.
+    person: Option<&'a thinwire_protocol::Person>,
     body: &'a str,
     links: &'a [MessageLink],
     photo: Option<&'a MessagePhoto>,
@@ -4549,10 +4549,34 @@ fn bubble(
             message.protocol,
             message.conversation_id,
             message.sender,
+            message.person.map(|person| &person.id),
             message.picture,
             out,
         );
     }
+}
+
+/// The picture beside the messages of a group sender. A person with an id has
+/// their own picture. The chat with the same name can give one only for a
+/// person who is not unsaved: anyone can take the name of a contact.
+fn sender_picture<'a>(
+    snapshot: &'a View<'_>,
+    message: &thinwire_protocol::ChatMessage,
+) -> Option<&'a thinwire_protocol::ChatAvatar> {
+    if let Some(person) = snapshot.person(message)
+        && (person.unsaved || person.avatar.ready())
+    {
+        return person.avatar.ready().then_some(&person.avatar);
+    }
+    snapshot.sender_avatar(message.protocol, &message.conversation_id, &message.sender)
+}
+
+/// The phone number of a sender who is not in the address book.
+fn unsaved_phone<'a>(message: &Bubble<'a>) -> Option<&'a str> {
+    message
+        .person
+        .filter(|person| person.unsaved)
+        .and_then(|person| person.phone.as_deref())
 }
 
 /// The name over the first bubble of a run. A person who is not in the
@@ -4560,12 +4584,12 @@ fn bubble(
 /// at the right end of the bubble (`right`).
 fn sender_line(ui: &mut egui::Ui, message: &Bubble<'_>, meta: egui::Color32, right: f32) {
     let ink = theme::sender_ink(message.sender, ui.visuals().dark_mode);
-    let name = if message.unsaved.is_some() {
+    let name = if message.person.is_some_and(|person| person.unsaved) {
         format!("~ {}", message.sender)
     } else {
         message.sender.to_owned()
     };
-    let phone = message.unsaved.and_then(|sender| sender.phone.as_deref());
+    let phone = unsaved_phone(message);
     ui.scope(|ui| {
         // The line is as high as its text, not as a button.
         ui.spacing_mut().interact_size.y = 0.0;
@@ -5074,7 +5098,7 @@ fn bubble_access_label(message: &Bubble<'_>) -> String {
         message.body
     };
     let mut label = if message.group {
-        let phone = message.unsaved.and_then(|sender| sender.phone.as_deref());
+        let phone = unsaved_phone(message);
         let sender = phone.map_or_else(
             || message.sender.to_owned(),
             |phone| format!("{}, {phone},", message.sender),

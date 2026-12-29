@@ -616,7 +616,7 @@ mod bot_buttons {
                 reply_to: None,
                 edited: false,
                 link_preview: None,
-                unsaved_sender: None,
+                sender_id: None,
                 keyboard: Some(MessageKeyboard {
                     rows: vec![
                         vec![callback("German"), callback("English")],
@@ -1366,7 +1366,7 @@ mod signal_removed {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                unsaved_sender: None,
+                sender_id: None,
             },
         });
         core.dispatch(Intent::SelectConversation {

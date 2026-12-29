@@ -1702,7 +1702,7 @@ impl Owner {
                         edited: false,
                         keyboard: None,
                         link_preview: None,
-                        unsaved_sender: None,
+                        sender_id: None,
                     },
                 );
                 (body, message_id, SendRow::Pending)
@@ -1750,7 +1750,7 @@ impl Owner {
                         edited: false,
                         keyboard: None,
                         link_preview: None,
-                        unsaved_sender: None,
+                        sender_id: None,
                     },
                 );
                 (body, message_id, SendRow::Pending)

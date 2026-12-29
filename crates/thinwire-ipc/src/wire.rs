@@ -37,8 +37,7 @@ use crate::SecretText;
 /// Version 18 adds calls: [`WireCommand::StartCall`] and the call commands
 /// after it, [`WireEvent::Call`], [`AppLine::CallMedia`], and
 /// [`HelperLine::CallMedia`]. An older peer cannot read those lines.
-/// Version 19 adds [`WireMessage::unsaved_sender`] and
-/// [`WireEvent::SenderAvatar`].
+/// Version 19 adds [`WireMessage::sender_id`] and [`WireEvent::Person`].
 pub const PROTOCOL_VERSION: u32 = 19;
 
 /// One unreadable stretch on a history page.
@@ -461,24 +460,33 @@ pub struct WireMessage {
     /// it (version 15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_preview: Option<WireLinkPreview>,
-    /// The sender is not in the address book of the user (version 19).
+    /// The id of the sender. [`WireEvent::Person`] has more about that person
+    /// (version 19).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unsaved_sender: Option<WireUnsavedSender>,
+    pub sender_id: Option<String>,
 }
 
-/// A sender that is not in the address book: [`WireMessage::sender`] is the
-/// name that this person chose. `Debug` shows no phone number.
+/// What the helper knows about a person who sends in a group chat. `Debug`
+/// shows no id and no phone number.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WireUnsavedSender {
+pub struct WirePerson {
+    /// The same id as [`WireMessage::sender_id`].
+    pub id: String,
+    /// The person is not in the address book: the name is their own choice.
+    #[serde(default)]
+    pub unsaved: bool,
     /// The phone number, ready to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
+    /// The small picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo: Option<WirePhoto>,
 }
 
-impl fmt::Debug for WireUnsavedSender {
+impl fmt::Debug for WirePerson {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("WireUnsavedSender(<redacted>)")
+        f.write_str("WirePerson(<redacted>)")
     }
 }
 
@@ -809,13 +817,9 @@ pub enum WireEvent {
         conversation_id: String,
         photo: WirePhoto,
     },
-    /// The small picture of a person who sends in a group chat. `sender` is
-    /// the name on the messages of that person. No photo removes it.
-    SenderAvatar {
-        conversation_id: String,
-        sender: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        photo: Option<WirePhoto>,
+    /// A person who sends in a group chat, or a change of that person.
+    Person {
+        person: WirePerson,
     },
     /// The reactions of one message now. An empty list has none.
     Reactions {
@@ -944,7 +948,7 @@ impl WireEvent {
             Self::FileReady { .. } => "file_ready",
             Self::FileFailed { .. } => "file_failed",
             Self::Avatar { .. } => "avatar",
-            Self::SenderAvatar { .. } => "sender_avatar",
+            Self::Person { .. } => "person",
             Self::Reactions { .. } => "reactions",
             Self::Call { .. } => "call",
         }
@@ -986,7 +990,7 @@ mod tests {
             reply_to: None,
             mentions: Vec::new(),
             link_preview: None,
-            unsaved_sender: None,
+            sender_id: None,
         }
     }
 

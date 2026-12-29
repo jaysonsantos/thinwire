@@ -297,7 +297,7 @@ pub(crate) fn chat_message(
         edited: message.edited,
         keyboard: None,
         link_preview: None,
-        unsaved_sender: None,
+        sender_id: None,
     }
 }
 

@@ -24,6 +24,6 @@ pub use wire::{
     AppLine, HelperLine, HelperRefusal, PROTOCOL_VERSION, WireAccountState, WireArrival, WireAudio,
     WireCall, WireCallMedia, WireCallPhase, WireCommand, WireConversation, WireDelivery,
     WireDocument, WireEvent, WireFile, WireHistoryCursor, WireHistorySkip, WireLinkPreview,
-    WireMediaKind, WireMention, WireMessage, WirePhoto, WireProtocol, WireQuote, WireReaction,
-    WireStatus, WireStoreAccess, WireUnsavedSender, WireVideo,
+    WireMediaKind, WireMention, WireMessage, WirePerson, WirePhoto, WireProtocol, WireQuote,
+    WireReaction, WireStatus, WireStoreAccess, WireVideo,
 };

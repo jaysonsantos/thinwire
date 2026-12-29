@@ -388,8 +388,9 @@ struct State {
     avatars_found: HashSet<String>,
     /// The picture of each group sender this link asked for, by JID.
     faces: HashMap<String, Face>,
-    /// The person whose picture the app has for a chat and a sender name.
-    faces_sent: HashMap<(String, String), String>,
+    /// What the app has about each group sender: unsaved, the phone number,
+    /// and if there is a picture. A connection sends it again.
+    people_sent: HashMap<String, (bool, Option<String>, bool)>,
     /// Groups this link already asked for the phone numbers of the members.
     members_asked: HashSet<String>,
     subjects_listed: bool,
@@ -404,8 +405,9 @@ struct State {
 enum Face {
     /// The lookup runs.
     Asked,
-    /// WhatsApp has no picture for this JID, or the person hides it.
-    Missing,
+    /// WhatsApp has no picture, or the person hides it. `true`: the lookup
+    /// knew both JIDs, so it does not run again.
+    Missing(bool),
     Ready(Vec<u8>),
 }
 
@@ -542,7 +544,7 @@ impl Session {
         state.avatars_asked.clear();
         state.avatars_found.clear();
         state.faces.clear();
-        state.faces_sent.clear();
+        state.people_sent.clear();
         state.members_asked.clear();
         state.subjects_listed = false;
         state.subjects_asked.clear();
@@ -1081,32 +1083,29 @@ impl Session {
         if state.closed || !state.connected || !state.announced {
             return;
         }
-        let Some((group, people)) = state.inbox.open_group_people() else {
-            return;
-        };
-        Self::send_faces(state, &group, &people, events);
+        let people = state.inbox.open_group_people();
+        Self::send_people(state, &people, events);
         let (Some(sender), Ok(runtime)) =
             (state.sender.clone(), tokio::runtime::Handle::try_current())
         else {
             return;
         };
         let mut asks: Vec<(String, Option<String>)> = Vec::new();
-        for person in &people {
-            if asks.len() >= FACE_ASKS || state.faces.len() >= FACES {
-                break;
-            }
-            // A lookup from before the phone JID was known counts too. Only a
-            // miss tries again with that JID.
-            let known = matches!(
-                state.faces.get(&person.jid),
-                Some(Face::Asked | Face::Ready(_))
-            );
-            if known || state.faces.contains_key(&person.person) {
+        for person in people {
+            // A miss tries again when the phone JID came later.
+            let again = match state.faces.get(&person.id) {
+                None => state.faces.len() < FACES,
+                Some(Face::Missing(both)) => !both && person.other.is_some(),
+                Some(Face::Asked | Face::Ready(_)) => false,
+            };
+            if !again {
                 continue;
             }
-            state.faces.insert(person.person.clone(), Face::Asked);
-            let other = (person.jid != person.person).then(|| person.jid.clone());
-            asks.push((person.person.clone(), other));
+            state.faces.insert(person.id.clone(), Face::Asked);
+            asks.push((person.id, person.other));
+            if asks.len() >= FACE_ASKS {
+                break;
+            }
         }
         if asks.is_empty() {
             return;
@@ -1123,77 +1122,54 @@ impl Session {
                 lookups.spawn(async move {
                     let _permit = gate.acquire_owned().await.ok();
                     let small = small_picture(sender.as_ref(), &person, other.as_deref()).await;
-                    (person, small)
+                    let face = small
+                        .filter(|bytes| !bytes.is_empty())
+                        .map_or(Face::Missing(other.is_some()), Face::Ready);
+                    (person, face)
                 });
             }
             while let Some(result) = lookups.join_next().await {
-                if let Ok((person, bytes)) = result {
-                    session.finish_face(generation, person, bytes, &events);
+                if let Ok((person, face)) = result {
+                    session.finish_face(generation, person, face, &events);
                 }
             }
         });
     }
 
-    fn finish_face(
-        &self,
-        generation: u64,
-        person: String,
-        bytes: Option<Vec<u8>>,
-        events: &EventTx,
-    ) {
+    fn finish_face(&self, generation: u64, person: String, face: Face, events: &EventTx) {
         let mut state = self.lock();
         if state.closed || state.generation != generation {
             return;
         }
-        let face = bytes
-            .filter(|bytes| !bytes.is_empty())
-            .map_or(Face::Missing, Face::Ready);
         state.faces.insert(person, face);
-        if let Some((group, people)) = state.inbox.open_group_people() {
-            Self::send_faces(&mut state, &group, &people, events);
-        }
+        let people = state.inbox.open_group_people();
+        Self::send_people(&mut state, &people, events);
     }
 
-    /// The app finds a sender picture by the sender name. So a name that two
-    /// people of the group have gets no picture: it would show the wrong
-    /// person.
-    fn send_faces(state: &mut State, group: &str, people: &[inbox::GroupPerson], events: &EventTx) {
+    /// Send each person whose mark, phone number, or picture changed.
+    fn send_people(state: &mut State, people: &[inbox::GroupPerson], events: &EventTx) {
         for person in people {
-            let shared = people
-                .iter()
-                .any(|other| other.name == person.name && other.person != person.person);
-            let key = (group.to_owned(), person.name.clone());
-            let sent = state.faces_sent.get(&key);
-            let bytes = if shared {
-                if sent.is_none() {
-                    continue;
-                }
-                state.faces_sent.remove(&key);
-                None
-            } else {
-                let face = [&person.person, &person.jid].into_iter().find_map(|jid| {
-                    match state.faces.get(jid) {
-                        Some(Face::Ready(bytes)) => Some(bytes.clone()),
-                        _ => None,
-                    }
-                });
-                let Some(face) = face.filter(|_| sent != Some(&person.person)) else {
-                    continue;
-                };
-                state.faces_sent.insert(key, person.person.clone());
-                Some(thinwire_protocol::ImageBytes::new(face))
+            let face = match state.faces.get(&person.id) {
+                Some(Face::Ready(bytes)) => Some(bytes),
+                _ => None,
             };
-            let _ = events.send(AdapterEvent::SenderAvatar {
+            let now = (person.unsaved, person.phone.clone(), face.is_some());
+            if state.people_sent.get(&person.id) == Some(&now) {
+                continue;
+            }
+            let _ = events.send(AdapterEvent::Person {
                 protocol: ProtocolId::WhatsApp,
-                conversation_id: inbox::conversation_id(group),
-                picture: thinwire_protocol::SenderPicture {
-                    sender: person.name.clone(),
+                person: thinwire_protocol::Person {
+                    id: thinwire_protocol::PersonId::new(person.id.clone()),
+                    unsaved: person.unsaved,
+                    phone: person.phone.clone(),
                     avatar: thinwire_protocol::ChatAvatar {
-                        bytes,
+                        bytes: face.cloned().map(thinwire_protocol::ImageBytes::new),
                         ..Default::default()
                     },
                 },
             });
+            state.people_sent.insert(person.id.clone(), now);
         }
     }
 
@@ -1337,6 +1313,7 @@ impl Session {
         let connected_now = matches!(event, LinkEvent::Connected);
         let history_now = matches!(event, LinkEvent::History { .. });
         let messages_now = matches!(event, LinkEvent::Messages(_));
+        let contacts_now = matches!(event, LinkEvent::Contacts(_));
         let mute_may_change = matches!(event, LinkEvent::History { .. } | LinkEvent::Mute { .. });
         let mut older_media = Vec::new();
         let out = match event {
@@ -1520,6 +1497,12 @@ impl Session {
         }
         if connected_now || history_now || messages_now {
             self.spawn_phone_lookups(&mut state, events);
+        }
+        if connected_now {
+            // The app can have dropped the people of the account.
+            state.people_sent.clear();
+        }
+        if connected_now || history_now || messages_now || contacts_now {
             self.show_faces(&mut state, events);
         }
         if let Some(detail) = stop {
@@ -2419,25 +2402,33 @@ mod tests {
     /// A mentioned LID asks the device store for its phone JID. The open
     /// chat then shows the contact name of the mention.
     /// The senders of the open group get their phone number from the member
-    /// list when the store has none, and their picture, each one time. A
-    /// name that two people have loses its picture.
+    /// list when the store has none, and their picture, each one time. Two
+    /// people with one name are two people.
     #[tokio::test]
     async fn the_senders_of_the_open_group_get_a_phone_and_a_picture() {
         const GROUP: &str = "120363000000000010@g.us";
         const LID: &str = "223853863252019@lid";
+        const OTHER: &str = "190838382571528@lid";
         const PHONE: &str = "12125550142@s.whatsapp.net";
-        async fn next_picture(
+        async fn full_person(
             rx: &mut tokio::sync::mpsc::UnboundedReceiver<AdapterEvent>,
-        ) -> (String, bool) {
+            id: &str,
+            phone: Option<&str>,
+        ) {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if let Some(AdapterEvent::SenderAvatar { picture, .. }) = rx.recv().await {
-                        return (picture.sender, picture.avatar.ready());
+                    if let Some(AdapterEvent::Person { person, .. }) = rx.recv().await
+                        && person.id.as_str() == id
+                        && person.phone.as_deref() == phone
+                        && person.avatar.ready()
+                    {
+                        assert!(person.unsaved);
+                        return;
                     }
                 }
             })
             .await
-            .expect("a sender picture")
+            .expect("the person with the phone and the picture");
         }
         let from = |jid: &str, id: &str| {
             let mut row = message(GROUP, id, "hola", 10);
@@ -2461,25 +2452,19 @@ mod tests {
 
         let _ = session.with_inbox(|inbox| inbox.view(Some(GROUP)));
         session.chat_opened(&tx);
-        assert_eq!(next_picture(&mut rx).await, ("Lena".to_string(), true));
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while session.with_inbox(|inbox| {
-            inbox
-                .open_group_people()
-                .is_none_or(|(_, people)| people[0].person != PHONE)
-        }) {
-            assert!(tokio::time::Instant::now() < deadline, "the phone is known");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        full_person(&mut rx, LID, Some("+1 212-555-0142")).await;
+        session.apply(LinkEvent::Messages(vec![from(OTHER, "m2")]), 1, &tx);
+        full_person(&mut rx, OTHER, None).await;
+
         session.chat_opened(&tx);
+        tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(*sender.member_asks.lock().expect("fake lock"), 1);
         let asked = sender.picture_asks.lock().expect("fake lock").clone();
         let faces = asked.iter().filter(|jid| *jid != GROUP).count();
-        assert_eq!(faces, 1, "one lookup for each person: {asked:?}");
-
-        let other = from("12125550177@s.whatsapp.net", "m2");
-        session.apply(LinkEvent::Messages(vec![other]), 1, &tx);
-        assert_eq!(next_picture(&mut rx).await, ("Lena".to_string(), false));
+        assert_eq!(faces, 2, "one lookup for each person: {asked:?}");
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, AdapterEvent::Person { .. }), "no repeat");
+        }
     }
 
     #[tokio::test]

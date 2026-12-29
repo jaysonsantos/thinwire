@@ -10,7 +10,7 @@ use std::fmt;
 
 use thinwire_protocol::{
     AdapterEvent, Arrival, ChatMessage, Conversation, Delivery, ImageBytes, MessageAudio,
-    MessageFile, MessagePhoto, MessageVideo, PhotoSize, ProtocolId, UnsavedSender, mention_links,
+    MessageFile, MessagePhoto, MessageVideo, PersonId, PhotoSize, ProtocolId, mention_links,
 };
 
 /// Prefix on every WhatsApp conversation id. The rest is the chat JID.
@@ -407,12 +407,14 @@ enum MediaState {
 /// A person who sends in the open group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GroupPerson {
-    /// One JID for each person: the phone JID when the inbox knows it.
-    pub person: String,
-    /// The JID on the messages of that person.
-    pub jid: String,
-    /// The sender name on these messages.
-    pub name: String,
+    /// The id on the messages of that person: the LID when it is known.
+    pub id: String,
+    /// The other JID of that person: a picture can be there only.
+    pub other: Option<String>,
+    /// Not in the address book, with a name of their own choice.
+    pub unsaved: bool,
+    /// The phone number, ready to show.
+    pub phone: Option<String>,
 }
 
 /// One text-like message from history sync or live traffic.
@@ -2393,12 +2395,7 @@ impl Inbox {
     /// LID comes one time. At most `limit` in one call.
     pub(super) fn take_phone_asks(&mut self, limit: usize) -> Vec<String> {
         // The open group first: the user looks at these rows.
-        let senders = self
-            .open_group_people()
-            .map(|(_, people)| people)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|person| person.jid);
+        let senders = self.open_group_people().into_iter().map(|person| person.id);
         let mentioned: Vec<String> = senders
             .chain(
                 self.chats
@@ -2463,69 +2460,63 @@ impl Inbox {
             .unwrap_or_else(|| self.fallback_label(jid))
     }
 
-    /// The mark of a group sender who is not in the address book and has a
-    /// name of their own choice. A sender with no name shows the number
-    /// already.
-    fn unsaved_sender(&self, message: &WaMessage) -> Option<UnsavedSender> {
-        if message.from_me || !is_group(&message.chat_jid) {
-            return None;
-        }
-        let jid = message.sender();
-        let named = |name: Option<&String>| name.is_some_and(|name| !name.trim().is_empty());
+    /// The person is not in the address book and has a name of their own
+    /// choice. A person with no name shows the number already.
+    fn is_unsaved(&self, jid: &str) -> bool {
         let saved = self.contact_name(jid).is_some()
             || [Some(jid), self.alt_jid(jid)]
                 .into_iter()
                 .flatten()
-                .any(|jid| named(self.chats.get(jid).and_then(|chat| chat.name.as_ref())));
-        let has_name = named(message.sender_name.as_ref()) || self.person_name(jid).is_some();
-        if saved || !has_name {
-            return None;
-        }
-        Some(UnsavedSender {
-            phone: phone_label(self.canonical(jid)),
-        })
+                .filter_map(|jid| self.chats.get(jid)?.name.as_ref())
+                .any(|name| !name.trim().is_empty());
+        !saved && self.person_name(jid).is_some()
     }
 
-    /// One JID for each person: the phone JID when the inbox knows it.
-    fn canonical<'a>(&'a self, jid: &'a str) -> &'a str {
-        self.phones.get(jid).map_or(jid, String::as_str)
+    /// One id for each person: the LID when the inbox knows it. It stays the
+    /// same when the phone number comes later.
+    fn person_id<'a>(&'a self, jid: &'a str) -> &'a str {
+        self.lids.get(jid).map_or(jid, String::as_str)
     }
 
-    /// The people who send in the open group, each one time for each name,
-    /// newest first. Empty for a one-to-one chat.
-    pub(super) fn open_group_people(&self) -> Option<(String, Vec<GroupPerson>)> {
-        let open = self.open.as_deref().filter(|jid| is_group(jid))?;
-        let record = self.chats.get(open)?;
-        let mut people: Vec<GroupPerson> = Vec::new();
-        for message in record.messages.iter().rev().filter(|row| !row.from_me) {
-            let jid = message.sender();
-            if is_group(jid) {
-                continue;
-            }
-            let person = self.canonical(jid);
-            let name = self.sender_label(message);
-            if people
-                .iter()
-                .any(|seen| seen.person == person && seen.name == name)
-            {
-                continue;
-            }
-            people.push(GroupPerson {
-                person: person.to_owned(),
-                jid: jid.to_owned(),
-                name,
-            });
-        }
-        Some((open.to_owned(), people))
+    /// The people who send in the open group, each one time, newest first.
+    /// Empty for a one-to-one chat.
+    pub(super) fn open_group_people(&self) -> Vec<GroupPerson> {
+        let Some(record) = self
+            .open
+            .as_deref()
+            .filter(|jid| is_group(jid))
+            .and_then(|open| self.chats.get(open))
+        else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        record
+            .messages
+            .iter()
+            .rev()
+            .filter(|row| !row.from_me)
+            .map(WaMessage::sender)
+            .filter(|jid| !is_group(jid) && seen.insert(self.person_id(jid)))
+            .map(|jid| {
+                let id = self.person_id(jid);
+                let other = self.alt_jid(id).map(str::to_owned);
+                let phone = phone_label(id).or_else(|| other.as_deref().and_then(phone_label));
+                GroupPerson {
+                    id: id.to_owned(),
+                    other,
+                    unsaved: self.is_unsaved(jid),
+                    phone,
+                }
+            })
+            .collect()
     }
 
     /// The open group, when one of `lids` sends in it.
     pub(super) fn open_group_with(&self, lids: &[String]) -> Option<String> {
-        let (group, people) = self.open_group_people()?;
-        people
+        self.open_group_people()
             .iter()
-            .any(|person| lids.contains(&person.jid))
-            .then_some(group)
+            .any(|person| lids.contains(&person.id))
+            .then(|| self.open.clone())?
     }
 
     /// The rows of the open chat that name one of these people: as the
@@ -2661,7 +2652,8 @@ impl Inbox {
                 .as_ref()
                 .map(Link::preview)
                 .filter(|card| !card.is_empty()),
-            unsaved_sender: self.unsaved_sender(message),
+            sender_id: (!message.from_me && is_group(&message.chat_jid))
+                .then(|| PersonId::new(self.person_id(message.sender()))),
         }
     }
 }
@@ -2893,7 +2885,8 @@ pub(super) mod tests {
         let events = inbox.apply_messages(vec![row.clone()]);
         let shown = received_id(&events, "m1").expect("a row");
         assert_eq!(shown.sender, "WhatsApp user 2019");
-        assert_eq!(shown.unsaved_sender, None);
+        assert_eq!(shown.sender_id, Some(PersonId::new(ANA_LID)));
+        assert!(!inbox.open_group_people()[0].unsaved, "no name to mark");
 
         // The push name comes with a later message. The old row has it too.
         row.id = "m2".into();
@@ -2902,17 +2895,24 @@ pub(super) mod tests {
         for id in ["m1", "m2"] {
             let shown = received_id(&events, id).expect("a row");
             assert_eq!(shown.sender, "Lena");
-            assert_eq!(shown.unsaved_sender, Some(UnsavedSender { phone: None }));
         }
+
+        let person = inbox.open_group_people().remove(0);
+        assert!(person.unsaved && person.phone.is_none());
 
         // The senders of the open group ask for their phone JID.
         assert_eq!(inbox.take_phone_asks(10), vec![ANA_LID.to_string()]);
-        let events = inbox.apply_phones(vec![(ANA_LID.into(), PHONE.into())]);
-        let shown = received_id(&events, "m1").expect("the row comes again");
-        assert_eq!(
-            shown.unsaved_sender.and_then(|sender| sender.phone),
-            Some("+1 212-555-0142".into())
-        );
+        let _ = inbox.apply_phones(vec![(ANA_LID.into(), PHONE.into())]);
+        // The id stays the LID, also for a message with the phone JID.
+        let mut late = message(GROUP, "m3", "hola", 6);
+        late.sender_jid = Some(PHONE.into());
+        let events = inbox.apply_messages(vec![late]);
+        let shown = received_id(&events, "m3").expect("a row");
+        assert_eq!(shown.sender_id, Some(PersonId::new(ANA_LID)));
+        let people = inbox.open_group_people();
+        assert_eq!(people.len(), 1, "one person: {people:?}");
+        assert_eq!(people[0].phone.as_deref(), Some("+1 212-555-0142"));
+        assert!(people[0].unsaved);
 
         // A saved contact has no mark.
         let events = inbox.apply_contacts(vec![WaContact {
@@ -2923,7 +2923,7 @@ pub(super) mod tests {
         }]);
         let shown = received_id(&events, "m1").expect("the row comes again");
         assert_eq!(shown.sender, "Lena Example");
-        assert_eq!(shown.unsaved_sender, None);
+        assert!(!inbox.open_group_people()[0].unsaved);
     }
 
     #[test]

@@ -4054,7 +4054,7 @@ fn row_and_message(
         edited: false,
         keyboard: None,
         link_preview: None,
-        unsaved_sender: None,
+        sender_id: None,
     };
     if let Some(media) = media
         && !view_once
@@ -4177,7 +4177,7 @@ async fn send_text(
             edited: false,
             keyboard: None,
             link_preview: None,
-            unsaved_sender: None,
+            sender_id: None,
         },
     );
     // A media row keeps no files, so it cannot be sent again.

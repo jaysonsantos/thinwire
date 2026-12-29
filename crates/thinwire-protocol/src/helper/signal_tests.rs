@@ -267,7 +267,7 @@ impl ProtocolAdapter for FakeClient {
                         edited: false,
                         keyboard: None,
                         link_preview: None,
-                        unsaved_sender: None,
+                        sender_id: None,
                     },
                 );
                 emit_send_accepted(events, protocol, conversation_id, request);

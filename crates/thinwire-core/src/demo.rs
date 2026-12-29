@@ -405,6 +405,7 @@ impl Scenario {
                 telegram
                     .history
                     .insert(BOOK_CLUB.into(), unsaved_senders_chat());
+                telegram.start.extend(unsaved_senders());
                 setup.intents.push(select(BOOK_CLUB));
             }
             Self::LinkPreview => {
@@ -866,7 +867,7 @@ fn message(chat: &str, index: usize, sender: &str, body: &str, sent_at: i64) -> 
         edited: false,
         keyboard: None,
         link_preview: None,
-        unsaved_sender: None,
+        sender_id: None,
     }
 }
 
@@ -1100,38 +1101,61 @@ fn two_person_chat(chat: &str, count: usize) -> Vec<ChatMessage> {
         .collect()
 }
 
-/// A group chat with a saved person, two people who are not saved (one with
-/// a long name), and one with no name. The people and the numbers are
-/// invented.
+const LONG_NAME: &str =
+    "Bartholomew Montgomery from the book shop at the corner of the old town square";
+
+/// A group chat with a saved person, a person who is not saved and has the
+/// same name, one with a long name, and one with no name. The people and the
+/// numbers are invented.
 fn unsaved_senders_chat() -> Vec<ChatMessage> {
     let lines = [
-        ("Nora", None, "Welcome, everyone!", -3 * HOUR),
-        ("Lena", Some("+1 212-555-0142"), "Thanks!", -2 * HOUR),
+        ("nora", "Nora", "Welcome, everyone!", -3 * HOUR),
+        ("nora-2", "Nora", "Thanks!", -2 * HOUR),
         (
-            "Lena",
-            Some("+1 212-555-0142"),
+            "nora-2",
+            "Nora",
             "I bring the second book on Thursday.",
             -2 * HOUR + MINUTE,
         ),
         (
-            "Bartholomew Montgomery from the book shop at the corner of the old town square",
-            Some("+44 1632 960983"),
+            "long",
+            LONG_NAME,
             "Which edition do you read? I have two copies left in the shop.",
             -HOUR,
         ),
-        ("+1 212-555-0177", None, "The blue one.", -30 * MINUTE),
+        ("number", "+1 212-555-0177", "The blue one.", -30 * MINUTE),
     ];
     lines
         .iter()
         .enumerate()
-        .map(|(index, (sender, phone, body, offset))| {
+        .map(|(index, (id, sender, body, offset))| {
             let mut row = message(BOOK_CLUB, index, sender, body, NOW + offset);
-            row.unsaved_sender = phone.map(|phone| thinwire_protocol::UnsavedSender {
-                phone: Some(phone.to_owned()),
-            });
+            row.sender_id = Some(thinwire_protocol::PersonId::new(*id));
             row
         })
         .collect()
+}
+
+/// The people of [`unsaved_senders_chat`] who are not in the address book.
+fn unsaved_senders() -> Vec<AdapterEvent> {
+    [
+        ("nora-2", "+1 212-555-0142", Some(AVATAR_PNG)),
+        ("long", "+44 1632 960983", None),
+    ]
+    .into_iter()
+    .map(|(id, phone, picture)| AdapterEvent::Person {
+        protocol: ProtocolId::Telegram,
+        person: thinwire_protocol::Person {
+            id: thinwire_protocol::PersonId::new(id),
+            unsaved: true,
+            phone: Some(phone.to_owned()),
+            avatar: thinwire_protocol::ChatAvatar {
+                bytes: picture.map(|png| thinwire_protocol::ImageBytes::new(png.to_vec())),
+                ..Default::default()
+            },
+        },
+    })
+    .collect()
 }
 
 /// A group chat over two days, so a day break shows.
@@ -1657,7 +1681,9 @@ mod tests {
                 Scenario::UnsavedSenders => {
                     let messages = view.selected_messages();
                     assert_eq!(messages.len(), 5, "{name}");
-                    let unsaved = messages.iter().filter(|row| row.unsaved_sender.is_some());
+                    let unsaved = messages
+                        .iter()
+                        .filter(|row| view.person(row).is_some_and(|person| person.unsaved));
                     assert_eq!(unsaved.count(), 3, "{name}");
                 }
                 Scenario::LinkPreview => {

@@ -26,10 +26,10 @@ pub(crate) struct RowLayout {
     pub run_end: bool,
 }
 
-/// The two messages are of one person. Two people who are not in the
-/// address book can choose the same name: their phone numbers differ.
+/// The two messages are of one person. Two people can have the same name:
+/// their ids differ.
 fn same_sender(left: &ChatMessage, right: &ChatMessage) -> bool {
-    left.sender == right.sender && left.unsaved_sender == right.unsaved_sender
+    left.sender == right.sender && left.sender_id == right.sender_id
 }
 
 /// Day breaks, sender runs, and times for `messages` (oldest first).
@@ -227,7 +227,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            unsaved_sender: None,
+            sender_id: None,
         }
     }
 
@@ -335,15 +335,13 @@ mod tests {
     }
 
     #[test]
-    fn two_unsaved_people_with_one_name_are_two_runs() {
+    fn two_people_with_one_name_are_two_runs() {
         let mut messages = [
             message("Ada", false, NOON),
             message("Ada", false, NOON + 60),
         ];
-        for (row, phone) in messages.iter_mut().zip(["+1 555 0100", "+1 555 0101"]) {
-            row.unsaved_sender = Some(thinwire_protocol::UnsavedSender {
-                phone: Some(phone.into()),
-            });
+        for (row, id) in messages.iter_mut().zip(["1@lid", "2@lid"]) {
+            row.sender_id = Some(thinwire_protocol::PersonId::new(id));
         }
         let rows = thread_rows(&messages, true, &now(0));
         assert!(rows.iter().all(|row| row.show_sender && row.run_end));
