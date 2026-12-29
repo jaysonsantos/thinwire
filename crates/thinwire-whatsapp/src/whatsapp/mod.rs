@@ -534,7 +534,8 @@ impl WhatsAppAdapter {
             command_failed(events, Some(conversation_id), &unavailable(UNKNOWN_MESSAGE));
             return None;
         };
-        Some((jid, target, sender))
+        // An old message can have the other JID of this chat.
+        Some((target.chat_jid.clone(), target, sender))
     }
 
     /// Delete one message: a revoke for every member, or a delete on the
@@ -823,7 +824,7 @@ impl WhatsAppAdapter {
             conversation_id,
             events,
         );
-        let chat_jid = jid.to_string();
+        let chat_jid = anchor.chat_jid.clone();
         let oldest_id = anchor.id.clone();
         let from_me = anchor.from_me;
         let timestamp_ms = anchor.timestamp.saturating_mul(1_000);
@@ -1063,9 +1064,8 @@ impl ProtocolAdapter for WhatsAppAdapter {
     /// ADR 0010 rule 7. The viewed chat drives unread counts in the inbox.
     fn view_chat(&mut self, conversation_id: Option<&str>, events: &EventTx) {
         let jid = conversation_id.and_then(inbox::parse_conversation_id);
-        if let Some(upsert) = self.session.with_inbox(|inbox| inbox.view(jid)) {
-            let _ = events.send(upsert);
-        }
+        let rows = self.session.with_inbox(|inbox| inbox.view(jid));
+        self.session.send_rows(rows, events);
         self.session.chat_opened(events);
     }
 
@@ -3294,6 +3294,93 @@ mod tests {
             ),
             "Start of chat only when the phone has no older page: {events:?}"
         );
+    }
+
+    /// The chat has the LID, and its oldest message came under the phone
+    /// JID: the phone gets that JID, and its answer goes to the LID chat.
+    #[tokio::test]
+    async fn an_older_page_of_a_joined_chat_uses_the_phone_jid() {
+        const LID: &str = "223853863252019@lid";
+        let (tx, mut rx) = unbounded_channel();
+        let sender = Arc::new(FakeSender::default());
+        let mut adapter = with_sender(sender.clone());
+        adapter.session.apply(LinkEvent::Connected, 1, &tx);
+        adapter.session.apply(
+            LinkEvent::Messages(vec![
+                message(CHAT, "p1", "old", 5),
+                message(LID, "l1", "new", 6),
+            ]),
+            1,
+            &tx,
+        );
+        adapter.session.apply(
+            LinkEvent::Contacts(vec![inbox::WaContact {
+                jid: CHAT.into(),
+                name: Some("Ada".into()),
+                lid: Some(LID.into()),
+                phone: None,
+            }]),
+            1,
+            &tx,
+        );
+        drain(&mut rx);
+        adapter
+            .handle(
+                AdapterCommand::LoadOlderMessages {
+                    protocol: ProtocolId::WhatsApp,
+                    conversation_id: inbox::conversation_id(LID),
+                    before_message_id: "p1".into(),
+                    store_cursor: None,
+                },
+                &tx,
+            )
+            .expect("never an adapter error");
+        let ask = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let ask = sender
+                    .history_asks
+                    .lock()
+                    .expect("fake lock")
+                    .first()
+                    .cloned();
+                if let Some(ask) = ask {
+                    return ask;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the phone is asked");
+        assert_eq!(ask.chat_jid, CHAT);
+        adapter.session.apply(
+            LinkEvent::History {
+                chats: vec![inbox::HistoryChat {
+                    mute: Default::default(),
+                    jid: CHAT.into(),
+                    name: None,
+                    unread: 0,
+                    timestamp: 0,
+                    messages: vec![message(CHAT, "p0", "older", 4)],
+                }],
+                push_names: Vec::new(),
+                request_id: Some(ask.request_id.clone()),
+                ended: Vec::new(),
+            },
+            1,
+            &tx,
+        );
+        let events = drain(&mut rx);
+        let lid_chat = inbox::conversation_id(LID);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::MessageReceived { message }
+                if message.id == "p0" && message.conversation_id == lid_chat
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(AdapterEvent::OlderHistoryLoaded { conversation_id, more: true, .. })
+                if *conversation_id == lid_chat
+        ));
     }
 
     #[tokio::test]

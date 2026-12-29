@@ -1568,9 +1568,16 @@ impl Session {
                 request_id,
                 ended,
             } => {
+                // The phone answers under the LID or the phone JID.
+                for chat in &mut chats {
+                    chat.jid = state.inbox.chat_key(&chat.jid);
+                }
+                let ended: Vec<String> =
+                    ended.iter().map(|jid| state.inbox.chat_key(jid)).collect();
                 let fetched_jid = request_id
                     .as_ref()
-                    .and_then(|id| state.older_waits.get(id).map(|wait| wait.jid.clone()));
+                    .and_then(|id| state.older_waits.get(id))
+                    .map(|wait| state.inbox.chat_key(&wait.jid));
                 let mut fetched_messages = Vec::new();
                 if let Some(jid) = &fetched_jid {
                     for chat in &mut chats {
@@ -1605,7 +1612,7 @@ impl Session {
                         timer.abort();
                     }
                     let messages = phone_page.unwrap_or_default();
-                    let chat_ended = ended.iter().any(|jid| jid == &wait.jid);
+                    let chat_ended = fetched_jid.as_ref().is_some_and(|jid| ended.contains(jid));
                     if messages.is_empty() || chat_ended {
                         state.inbox.mark_history_ended(&wait.jid);
                     }
@@ -2959,7 +2966,7 @@ mod tests {
                 {
                     assert_eq!(
                         message.links[0].chat(),
-                        Some(inbox::conversation_id(PHONE).as_str())
+                        Some(inbox::conversation_id(LID).as_str())
                     );
                     named = true;
                 }
