@@ -118,6 +118,7 @@ impl ProtocolAdapter for FakeAdapter {
                         edited: false,
                         keyboard: None,
                         link_preview: None,
+                        sender_id: None,
                     },
                 );
                 Ok(())

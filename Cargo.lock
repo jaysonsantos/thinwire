@@ -8879,6 +8879,7 @@ dependencies = [
  "dirs 7.0.0",
  "libsqlite3-sys",
  "log",
+ "phonenumber",
  "rusqlite",
  "rustls",
  "serde",
