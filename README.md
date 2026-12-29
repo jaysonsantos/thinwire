@@ -110,7 +110,7 @@ cargo run -p thinwire
 
 ### Nix package
 
-Run `nix build` on Apple silicon or Linux (x86-64 or ARM64). It builds the release profile with all five protocols, video, and the WhatsApp and Signal helpers. Run `result/bin/thinwire` on Linux. On macOS, run `open result/Applications/Thinwire.app`.
+Run `nix build` on Apple silicon or Linux (x86-64 or ARM64). It builds the release profile with every protocol, video, and the WhatsApp and Signal helpers. Run `result/bin/thinwire` on Linux. On macOS, run `open result/Applications/Thinwire.app`.
 
 The macOS bundle has an ad-hoc signature and uses the native Keychain. Keep the Nix result available: the bundle loads GStreamer from the Nix store. The build includes no publisher credentials. For Telegram, enter your API ID and hash in Advanced.
 
