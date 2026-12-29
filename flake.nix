@@ -41,6 +41,8 @@
             pkgs.gst_all_1.gstreamer
             pkgs.gst_all_1.gst-plugins-base
             pkgs.gst_all_1.gst-plugins-good
+            # Calls: the H.264 parser, OpenH264, and echo removal (ADR 0019).
+            pkgs.gst_all_1.gst-plugins-bad
             pkgs.gst_all_1.gst-libav
           ];
           # Nix libglvnd does not see host GL drivers on non-NixOS Linux.

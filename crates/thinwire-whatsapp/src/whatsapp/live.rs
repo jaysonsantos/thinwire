@@ -20,6 +20,7 @@ use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{Client, ClientError, Jid, RunCompletionReason};
 
+use super::calls::{CallFuture, CallWires, Offer};
 use super::inbox::TargetRef;
 use super::inbox::{
     Document, GIF_LABEL, HistoryChat, LINK_THUMBNAIL_BYTES, Link, ME, MEDIA_MAX_BYTES, MediaClass,
@@ -224,6 +225,9 @@ const INBOX_EVENTS: &[EventKind] = &[
     EventKind::MarkChatAsReadUpdate,
     EventKind::ContactUpdate,
     EventKind::ContactRemoved,
+    EventKind::IncomingCall,
+    EventKind::MissedCall,
+    EventKind::CallEndedElsewhere,
 ];
 
 async fn build_bot(
@@ -239,6 +243,9 @@ async fn build_bot(
             async move {
                 if let Some(link_event) = map_event(&event) {
                     callbacks.send(link_event);
+                }
+                if let Some(news) = super::live_call::news_of(&event) {
+                    callbacks.send(LinkEvent::Call(news));
                 }
                 if let Some(reactions) = map_reactions(&event) {
                     callbacks.send(LinkEvent::Reactions(reactions));
@@ -1049,6 +1056,23 @@ impl LiveSender {
 }
 
 impl WhatsAppSender for LiveSender {
+    fn start_call<'a>(&'a self, jid: &'a str, video: bool, wires: CallWires) -> CallFuture<'a> {
+        Box::pin(super::live_call::start(&self.client, jid, video, wires))
+    }
+
+    fn answer_call<'a>(
+        &'a self,
+        offer: &'a Offer,
+        camera: bool,
+        wires: CallWires,
+    ) -> CallFuture<'a> {
+        Box::pin(super::live_call::answer(&self.client, offer, camera, wires))
+    }
+
+    fn reject_call<'a>(&'a self, offer: &'a Offer) -> ActionFuture<'a> {
+        Box::pin(super::live_call::reject(&self.client, offer))
+    }
+
     fn send_reply<'a>(
         &'a self,
         chat_jid: &'a str,

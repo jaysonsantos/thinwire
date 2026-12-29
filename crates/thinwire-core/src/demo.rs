@@ -20,10 +20,10 @@ use thinwire_protocol::demo::{
     DemoAdapter, DemoCounters, DemoLogin, DemoOlder, DemoScript, DemoSend,
 };
 use thinwire_protocol::{
-    AdapterEvent, AdapterHost, AdapterStatus, ChatMessage, ChatTopic, Conversation, Delivery,
-    ImageBytes, MessageAudio, MessageLink, MessagePhoto, MessageTopic, PhotoSize, ProtocolAdapter,
-    ProtocolCapabilities, ProtocolId, Reaction, TelegramApiSource, TelegramAuthError,
-    TelegramAuthPhase, TelegramAuthStep, WhatsAppPhoneVault, topic_mute_id,
+    AdapterEvent, AdapterHost, AdapterStatus, CallPhase, CallUpdate, ChatMessage, ChatTopic,
+    Conversation, Delivery, ImageBytes, MessageAudio, MessageLink, MessagePhoto, MessageTopic,
+    PhotoSize, ProtocolAdapter, ProtocolCapabilities, ProtocolId, Reaction, TelegramApiSource,
+    TelegramAuthError, TelegramAuthPhase, TelegramAuthStep, WhatsAppPhoneVault, topic_mute_id,
 };
 use tokio::runtime::Handle;
 
@@ -146,11 +146,15 @@ pub enum Scenario {
     /// Link cards under the text: a video with a play mark, an article
     /// with a wide picture, and a page with a small picture.
     LinkPreview,
+    /// A video call rings over an open chat (ADR 0019).
+    IncomingCall,
+    /// A video call runs, and the other person shows a camera.
+    VideoCall,
 }
 
 impl Scenario {
     /// Every scenario, in a fixed order.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 34] = [
         Self::FirstRun,
         Self::EmptyInbox,
         Self::LongChat,
@@ -183,6 +187,8 @@ impl Scenario {
         Self::Showcase,
         Self::AllChats,
         Self::LinkPreview,
+        Self::IncomingCall,
+        Self::VideoCall,
     ];
 
     /// A stable snake_case name, for example for a snapshot file.
@@ -221,6 +227,8 @@ impl Scenario {
             Self::Showcase => "showcase",
             Self::AllChats => "all_chats",
             Self::LinkPreview => "link_preview",
+            Self::IncomingCall => "incoming_call",
+            Self::VideoCall => "video_call",
         }
     }
 
@@ -268,6 +276,9 @@ impl Scenario {
         {
             let state = core.state_mut();
             state.extra_visible.extend(setup.visible);
+            for row in &mut state.accounts {
+                row.caps.calls |= setup.calls && row.caps.id == ProtocolId::WhatsApp;
+            }
             state.set_api_source(TelegramApiSource::with_publisher("12345", "demo-api-hash"));
         }
         settle(&mut core, runtime, &counters, adapters_count);
@@ -394,6 +405,12 @@ impl Scenario {
                 telegram.history.insert(ADA.into(), thread);
                 setup.intents.push(select(ADA));
             }
+            Self::IncomingCall | Self::VideoCall => {
+                setup.scripts.push(calls_demo(self == Self::VideoCall));
+                setup.visible.push(ProtocolId::WhatsApp);
+                setup.calls = true;
+                setup.intents.push(select(ADA));
+            }
             Self::Showcase | Self::AllChats => {
                 telegram = showcase_telegram();
                 setup.scripts.extend(showcase_others());
@@ -433,6 +450,8 @@ struct Setup {
     /// Protocols that the shell shows even with their feature off.
     visible: Vec<ProtocolId>,
     intents: Vec<Intent>,
+    /// The WhatsApp account has the devices of a call.
+    calls: bool,
     /// Use a store whose keychain read failed: the Try again screen.
     keychain_failed: bool,
 }
@@ -896,6 +915,46 @@ fn card_photo(bytes: &[u8], width: u32, height: u32) -> MessagePhoto {
         is_secret: false,
         failed: false,
     }
+}
+
+/// A WhatsApp account with one chat and its call: it rings, or it runs.
+fn calls_demo(running: bool) -> DemoScript {
+    const CHAT: &str = "whatsapp:demo-noor";
+    let chat = row(
+        ProtocolId::WhatsApp,
+        CHAT,
+        "Noor Haddad",
+        "Can I call you?",
+        2,
+        false,
+    );
+    let mut script = DemoScript::linked(caps(ProtocolId::WhatsApp), vec![chat], NOW);
+    let phases: &[CallPhase] = if running {
+        &[CallPhase::Calling, CallPhase::Connecting, CallPhase::Active]
+    } else {
+        &[CallPhase::Ringing]
+    };
+    script.start.extend(phases.iter().map(|&phase| {
+        let active = phase == CallPhase::Active;
+        AdapterEvent::Call {
+            protocol: ProtocolId::WhatsApp,
+            update: CallUpdate {
+                call: 1,
+                conversation_id: CHAT.into(),
+                title: "Noor Haddad".into(),
+                outbound: running,
+                video: true,
+                phase,
+                muted: false,
+                camera: active,
+                peer_muted: false,
+                peer_camera: active,
+                video_asked: false,
+                rings: false,
+            },
+        }
+    }));
+    script
 }
 
 /// The thread of [`Scenario::LinkPreview`]. The names and the pages are
@@ -1543,6 +1602,13 @@ mod tests {
                     assert_eq!(view.selected_messages().len(), 8, "{name}");
                     assert!(view.person_colors(), "{name}");
                 }
+                Scenario::IncomingCall | Scenario::VideoCall => {
+                    let call = view.call().expect("a call");
+                    let running = scenario == Scenario::VideoCall;
+                    assert_eq!(call.has_media(), running, "{name}");
+                    assert_eq!(call.since.is_some(), running, "{name}");
+                    assert!(!view.can_call(call.protocol, &call.update.conversation_id));
+                }
                 Scenario::LinkPreview => {
                     let messages = view.selected_messages();
                     assert_eq!(messages.len(), 3, "{name}");
@@ -1729,5 +1795,36 @@ mod tests {
                 assert!(view.shows_in_switcher(ProtocolId::Slack), "{name}");
             }
         }
+    }
+
+    /// A call that rings shows a desktop notification while the window has
+    /// no focus. The end of the ringing takes it away.
+    #[test]
+    fn a_ringing_call_has_a_notification_until_it_ends() {
+        use crate::notify::NotifyCommand;
+        let runtime = runtime();
+        let mut core = Scenario::IncomingCall.build(runtime.handle());
+        assert!(core.take_notify().is_empty(), "the window has the focus");
+        let mut update = core.view().call().expect("a call").update.clone();
+        core.dispatch(Intent::EndCall);
+        core.dispatch(Intent::WindowFocus(false));
+        update.call += 1;
+        core.state_mut().apply(AdapterEvent::Call {
+            protocol: ProtocolId::WhatsApp,
+            update,
+        });
+        core.pump();
+        let shown = core.take_notify();
+        assert!(
+            matches!(&shown[..], [NotifyCommand::Show(note)] if note.preview == "Incoming video call"),
+            "{shown:?}"
+        );
+        core.dispatch(Intent::EndCall);
+        assert!(core.view().call().is_none());
+        core.pump();
+        assert!(matches!(
+            &core.take_notify()[..],
+            [NotifyCommand::Dismiss(key)] if key.protocol == ProtocolId::WhatsApp
+        ));
     }
 }

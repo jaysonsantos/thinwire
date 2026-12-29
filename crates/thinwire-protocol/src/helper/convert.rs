@@ -5,10 +5,10 @@
 //! protocol.
 
 use thinwire_ipc::{
-    SecretText, WireAccountState, WireArrival, WireAudio, WireCommand, WireConversation,
-    WireDelivery, WireDocument, WireEvent, WireFile, WireHistoryCursor, WireHistorySkip,
-    WireLinkPreview, WireMediaKind, WireMention, WireMessage, WirePhoto, WireProtocol, WireQuote,
-    WireStatus, WireStoreAccess, WireVideo,
+    SecretText, WireAccountState, WireArrival, WireAudio, WireCall, WireCallMedia, WireCallPhase,
+    WireCommand, WireConversation, WireDelivery, WireDocument, WireEvent, WireFile,
+    WireHistoryCursor, WireHistorySkip, WireLinkPreview, WireMediaKind, WireMention, WireMessage,
+    WirePhoto, WireProtocol, WireQuote, WireStatus, WireStoreAccess, WireVideo,
 };
 
 use crate::media::{
@@ -22,6 +22,7 @@ use crate::adapter::{
     Delivery, HistorySkipRun, HistoryStoreCursor, MAX_HISTORY_CURSOR_RUNS, ProtocolId,
     RedactedPairingSecret, StoreAccessReason,
 };
+use crate::call::{CallEnd, CallMedia, CallPhase, CallUpdate};
 
 /// The wire name of a protocol that runs in a helper. `None` for a protocol
 /// that runs in the app.
@@ -177,6 +178,27 @@ pub(crate) fn command_to_wire(
         AdapterCommand::DownloadDocument { file_id, .. } => WireCommand::DownloadDocument {
             file_id: *file_id,
         },
+        AdapterCommand::StartCall {
+            conversation_id,
+            video,
+            ..
+        } => WireCommand::StartCall {
+            conversation_id: conversation_id.clone(),
+            video: *video,
+        },
+        AdapterCommand::AnswerCall { call, video, .. } => WireCommand::AnswerCall {
+            call: *call,
+            video: *video,
+        },
+        AdapterCommand::EndCall { call, .. } => WireCommand::EndCall { call: *call },
+        AdapterCommand::SetCallMuted { call, muted, .. } => WireCommand::SetCallMuted {
+            call: *call,
+            muted: *muted,
+        },
+        AdapterCommand::SetCallCamera { call, on, .. } => WireCommand::SetCallCamera {
+            call: *call,
+            on: *on,
+        },
         // The app answers these itself. They never cross the pipe.
         // Topic commands are Telegram-only. A helper never sees them.
         AdapterCommand::Shutdown { .. }
@@ -316,6 +338,28 @@ pub(crate) fn command_from_wire(
             to_topic: crate::ForwardTopic::Chat,
         },
         WireCommand::SetAutoDownload { on } => AdapterCommand::SetAutoDownload { protocol, on },
+        WireCommand::StartCall {
+            conversation_id,
+            video,
+        } => AdapterCommand::StartCall {
+            protocol,
+            conversation_id,
+            video,
+        },
+        WireCommand::AnswerCall { call, video } => AdapterCommand::AnswerCall {
+            protocol,
+            call,
+            video,
+        },
+        WireCommand::EndCall { call } => AdapterCommand::EndCall { protocol, call },
+        WireCommand::SetCallMuted { call, muted } => AdapterCommand::SetCallMuted {
+            protocol,
+            call,
+            muted,
+        },
+        WireCommand::SetCallCamera { call, on } => {
+            AdapterCommand::SetCallCamera { protocol, call, on }
+        }
         WireCommand::AcknowledgeGate => match protocol {
             ProtocolId::WhatsApp => AdapterCommand::WhatsAppAcknowledgeRisk,
             ProtocolId::Signal => AdapterCommand::SignalAcknowledgeNotice,
@@ -355,6 +399,109 @@ pub(crate) fn command_from_wire(
 /// The wire copy of an event of `protocol`. `None` for an event that does
 /// not cross the pipe (a Telegram login event, `Stopped`, a helper state),
 /// and for an event of another protocol.
+fn call_to_wire(update: CallUpdate) -> WireCall {
+    WireCall {
+        call: update.call,
+        conversation_id: update.conversation_id,
+        title: update.title,
+        outbound: update.outbound,
+        video: update.video,
+        phase: match update.phase {
+            CallPhase::Ringing => WireCallPhase::Ringing,
+            CallPhase::Calling => WireCallPhase::Calling,
+            CallPhase::Connecting => WireCallPhase::Connecting,
+            CallPhase::Active => WireCallPhase::Active,
+            CallPhase::Ended(CallEnd::HungUp) => WireCallPhase::HungUp,
+            CallPhase::Ended(CallEnd::Declined) => WireCallPhase::Declined,
+            CallPhase::Ended(CallEnd::Missed) => WireCallPhase::Missed,
+            CallPhase::Ended(CallEnd::NoAnswer) => WireCallPhase::NoAnswer,
+            CallPhase::Ended(CallEnd::Elsewhere) => WireCallPhase::Elsewhere,
+            CallPhase::Ended(CallEnd::Failed) => WireCallPhase::Failed,
+        },
+        muted: update.muted,
+        camera: update.camera,
+        peer_muted: update.peer_muted,
+        peer_camera: update.peer_camera,
+        video_asked: update.video_asked,
+        rings: update.rings,
+    }
+}
+
+fn call_from_wire(call: WireCall) -> CallUpdate {
+    CallUpdate {
+        call: call.call,
+        conversation_id: call.conversation_id,
+        title: call.title,
+        outbound: call.outbound,
+        video: call.video,
+        phase: match call.phase {
+            WireCallPhase::Ringing => CallPhase::Ringing,
+            WireCallPhase::Calling => CallPhase::Calling,
+            WireCallPhase::Connecting => CallPhase::Connecting,
+            WireCallPhase::Active => CallPhase::Active,
+            WireCallPhase::HungUp => CallPhase::Ended(CallEnd::HungUp),
+            WireCallPhase::Declined => CallPhase::Ended(CallEnd::Declined),
+            WireCallPhase::Missed => CallPhase::Ended(CallEnd::Missed),
+            WireCallPhase::NoAnswer => CallPhase::Ended(CallEnd::NoAnswer),
+            WireCallPhase::Elsewhere => CallPhase::Ended(CallEnd::Elsewhere),
+            WireCallPhase::Failed => CallPhase::Ended(CallEnd::Failed),
+        },
+        muted: call.muted,
+        camera: call.camera,
+        peer_muted: call.peer_muted,
+        peer_camera: call.peer_camera,
+        video_asked: call.video_asked,
+        rings: call.rings,
+    }
+}
+
+pub(crate) fn media_to_wire(media: CallMedia) -> WireCallMedia {
+    match media {
+        CallMedia::Audio(samples) => WireCallMedia::Audio {
+            pcm: samples
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect(),
+        },
+        CallMedia::Video {
+            data,
+            timestamp,
+            keyframe,
+            orientation,
+        } => WireCallMedia::Video {
+            data,
+            timestamp,
+            keyframe,
+            orientation,
+        },
+        CallMedia::KeyframeNeeded => WireCallMedia::KeyframeNeeded,
+    }
+}
+
+pub(crate) fn media_from_wire(media: WireCallMedia) -> CallMedia {
+    match media {
+        WireCallMedia::Audio { pcm } => CallMedia::Audio(
+            pcm.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
+                .collect(),
+        ),
+        WireCallMedia::Video {
+            data,
+            timestamp,
+            keyframe,
+            orientation,
+        } => CallMedia::Video {
+            data,
+            timestamp,
+            keyframe,
+            orientation,
+        },
+        WireCallMedia::KeyframeNeeded => CallMedia::KeyframeNeeded,
+    }
+}
+
 pub(crate) fn event_to_wire(protocol: ProtocolId, event: AdapterEvent) -> Option<WireEvent> {
     let own = |seen: ProtocolId| seen == protocol;
     Some(match event {
@@ -465,6 +612,12 @@ pub(crate) fn event_to_wire(protocol: ProtocolId, event: AdapterEvent) -> Option
             protocol: seen,
             text,
         } if own(seen) => WireEvent::Notice { text },
+        AdapterEvent::Call {
+            protocol: seen,
+            update,
+        } if own(seen) => WireEvent::Call {
+            call: call_to_wire(update),
+        },
         AdapterEvent::VoiceReady {
             protocol: seen,
             file_id,
@@ -662,6 +815,10 @@ pub(crate) fn event_from_wire(protocol: ProtocolId, event: WireEvent) -> Option<
             detail,
         },
         WireEvent::Notice { text } => AdapterEvent::Notice { protocol, text },
+        WireEvent::Call { call } => AdapterEvent::Call {
+            protocol,
+            update: call_from_wire(call),
+        },
         WireEvent::ChatListLoaded => AdapterEvent::ChatListLoaded { protocol },
         WireEvent::HistoryLoaded {
             conversation_id,
@@ -1774,6 +1931,10 @@ mod tests {
                 protocol,
                 text: "note".into(),
             },
+            AdapterEvent::Call {
+                protocol,
+                update: call_update(CallPhase::Ended(CallEnd::NoAnswer)),
+            },
             AdapterEvent::ChatListLoaded { protocol },
             AdapterEvent::HistoryLoaded {
                 protocol,
@@ -1870,6 +2031,63 @@ mod tests {
         );
     }
 
+    fn call_update(phase: CallPhase) -> CallUpdate {
+        CallUpdate {
+            call: 4,
+            conversation_id: CHAT.into(),
+            title: "Ada".into(),
+            outbound: true,
+            video: true,
+            phase,
+            muted: true,
+            camera: false,
+            peer_muted: false,
+            peer_camera: true,
+            video_asked: false,
+            rings: true,
+        }
+    }
+
+    #[test]
+    fn every_call_phase_survives_the_wire() {
+        let ends = [
+            CallEnd::HungUp,
+            CallEnd::Declined,
+            CallEnd::Missed,
+            CallEnd::NoAnswer,
+            CallEnd::Elsewhere,
+            CallEnd::Failed,
+        ];
+        for phase in [
+            CallPhase::Ringing,
+            CallPhase::Calling,
+            CallPhase::Connecting,
+            CallPhase::Active,
+        ]
+        .into_iter()
+        .chain(ends.map(CallPhase::Ended))
+        {
+            let update = call_update(phase);
+            assert_eq!(call_from_wire(call_to_wire(update.clone())), update);
+        }
+    }
+
+    #[test]
+    fn call_media_survives_the_wire() {
+        for media in [
+            CallMedia::Audio(vec![i16::MIN, -1, 0, 1, i16::MAX]),
+            CallMedia::Video {
+                data: vec![0, 0, 0, 1, 0x65],
+                timestamp: 9,
+                keyframe: true,
+                orientation: 2,
+            },
+            CallMedia::KeyframeNeeded,
+        ] {
+            assert_eq!(media_from_wire(media_to_wire(media.clone())), media);
+        }
+    }
+
     /// Every command of the shell for WhatsApp comes back unchanged. The
     /// phone crosses only with a pairing start.
     #[test]
@@ -1919,6 +2137,27 @@ mod tests {
                 to_topic: crate::ForwardTopic::Chat,
             },
             AdapterCommand::SetAutoDownload { protocol, on: true },
+            AdapterCommand::StartCall {
+                protocol,
+                conversation_id: CHAT.into(),
+                video: true,
+            },
+            AdapterCommand::AnswerCall {
+                protocol,
+                call: 4,
+                video: false,
+            },
+            AdapterCommand::EndCall { protocol, call: 4 },
+            AdapterCommand::SetCallMuted {
+                protocol,
+                call: 4,
+                muted: true,
+            },
+            AdapterCommand::SetCallCamera {
+                protocol,
+                call: 4,
+                on: true,
+            },
             AdapterCommand::WhatsAppAcknowledgeRisk,
             AdapterCommand::WhatsAppBeginLink { generation: 6 },
             AdapterCommand::WhatsAppCancelLink,

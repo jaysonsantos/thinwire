@@ -22,7 +22,8 @@ pub use frame::{FrameError, FrameReader, MAX_LINE_BYTES, decode, encode, write_l
 pub use secret::SecretText;
 pub use wire::{
     AppLine, HelperLine, HelperRefusal, PROTOCOL_VERSION, WireAccountState, WireArrival, WireAudio,
-    WireCommand, WireConversation, WireDelivery, WireDocument, WireEvent, WireFile,
-    WireHistoryCursor, WireHistorySkip, WireLinkPreview, WireMediaKind, WireMention, WireMessage,
-    WirePhoto, WireProtocol, WireQuote, WireReaction, WireStatus, WireStoreAccess, WireVideo,
+    WireCall, WireCallMedia, WireCallPhase, WireCommand, WireConversation, WireDelivery,
+    WireDocument, WireEvent, WireFile, WireHistoryCursor, WireHistorySkip, WireLinkPreview,
+    WireMediaKind, WireMention, WireMessage, WirePhoto, WireProtocol, WireQuote, WireReaction,
+    WireStatus, WireStoreAccess, WireVideo,
 };

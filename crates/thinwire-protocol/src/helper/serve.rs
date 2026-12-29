@@ -14,11 +14,14 @@ use thinwire_ipc::{
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use super::convert::{command_from_wire, event_to_wire, wire_protocol};
+use super::convert::{
+    command_from_wire, event_to_wire, media_from_wire, media_to_wire, wire_protocol,
+};
 use super::supervisor::ADAPTER_STOP_WAIT;
 use crate::adapter::{
     AdapterCommand, AdapterError, AdapterEvent, AdapterStatus, EventTx, ProtocolAdapter, ProtocolId,
 };
+use crate::call::{CallBus, CallPacket};
 use crate::whatsapp::WhatsAppPhoneVault;
 
 /// Start-up input of [`serve`].
@@ -29,6 +32,8 @@ pub struct ServeConfig {
     /// The vault that the adapter reads the pair-code phone from. The phone
     /// of a pairing start goes there, never on an adapter command.
     pub phone: Option<Arc<WhatsAppPhoneVault>>,
+    /// The media of the calls of this helper. `None`: it has no calls.
+    pub calls: Option<Arc<CallBus>>,
 }
 
 /// Why [`serve`] returned. In each case the adapter shut down first.
@@ -90,6 +95,15 @@ where
                         break ServeEnd::AppGone;
                     }
                 }
+                Ok(Some(AppLine::CallMedia { call, media })) => {
+                    if let Some(calls) = &config.calls {
+                        // The adapter asks for a keyframe when it sees a gap.
+                        let _ = calls.to_service.push(CallPacket {
+                            call,
+                            media: media_from_wire(media),
+                        });
+                    }
+                }
                 Ok(Some(AppLine::Shutdown)) => break ServeEnd::Shutdown,
                 Ok(None) => break ServeEnd::AppGone,
                 Err(error) => break ServeEnd::BadLine(error),
@@ -98,6 +112,22 @@ where
                 if !forward(&mut writer, protocol, wire, event).await {
                     pipe_open = false;
                     break ServeEnd::AppGone;
+                }
+            }
+            packet = next_media(config.calls.as_deref()) => {
+                let line = HelperLine::CallMedia {
+                    call: packet.call,
+                    media: media_to_wire(packet.media),
+                };
+                match write_line(&mut writer, &line).await {
+                    Ok(()) => {}
+                    Err(FrameError::TooLong) => {
+                        tracing::warn!("a picture of a call is too large for one line");
+                    }
+                    Err(_) => {
+                        pipe_open = false;
+                        break ServeEnd::AppGone;
+                    }
                 }
             }
         }
@@ -112,6 +142,14 @@ where
     )
     .await;
     end
+}
+
+/// The next media of a call for the app. It never ends with no calls.
+async fn next_media(calls: Option<&CallBus>) -> CallPacket {
+    match calls {
+        Some(calls) => calls.from_service.next().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Route one request like the app's host: the viewed chat goes to

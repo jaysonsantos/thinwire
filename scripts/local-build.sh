@@ -137,6 +137,10 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   <string>11.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSCameraUsageDescription</key>
+  <string>Thinwire uses the camera in a video call and in its camera settings.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Thinwire uses the microphone in a call and in its microphone settings.</string>
 </dict>
 </plist>
 EOF

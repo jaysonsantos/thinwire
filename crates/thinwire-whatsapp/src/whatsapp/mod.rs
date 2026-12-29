@@ -8,6 +8,7 @@
 
 #[cfg(feature = "whatsapp-web")]
 mod cache;
+mod calls;
 mod inbox;
 mod link;
 mod path;
@@ -17,6 +18,8 @@ mod session;
 mod cipher;
 #[cfg(feature = "whatsapp-web")]
 mod live;
+#[cfg(feature = "whatsapp-web")]
+mod live_call;
 
 pub use path::{
     SessionLock, SessionLockError, clear_voice_files, lock_session, set_account, set_session_dir,
@@ -54,6 +57,7 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     mentions: false,
     message_search: false,
     mark_read: true,
+    calls: false,
 };
 
 /// Longest wait at shutdown for the sends in flight, before the client
@@ -87,6 +91,7 @@ const NOT_OWN_MESSAGE: &str = "Only your own WhatsApp messages can be deleted fo
 const DELETE_FAILED: &str = "WhatsApp did not delete the message.";
 const REACT_FAILED: &str = "WhatsApp did not take the reaction.";
 const FORWARD_FAILED: &str = "WhatsApp did not forward the message.";
+const NO_GROUP_CALLS: &str = "Call one person: group calls work on your phone only.";
 const EMPTY_BODY: &str = "the message is empty";
 
 const RISK_GATE_REQUIRED: &str =
@@ -202,6 +207,32 @@ impl WhatsAppAdapter {
             session: session::Session::default(),
             link: None,
             sends: SendsInFlight::default(),
+        }
+    }
+
+    /// The media of the calls goes through `bus` (ADR 0019). With no bus, a
+    /// call rings on the phone only.
+    #[must_use]
+    pub fn with_calls(self, bus: Arc<thinwire_protocol::CallBus>) -> Self {
+        self.session.calls().set_bus(bus);
+        self
+    }
+
+    /// Call the person of a one-to-one chat.
+    fn start_call(&self, conversation_id: &str, video: bool, events: &EventTx) {
+        let started = (|| {
+            let jid = inbox::parse_conversation_id(conversation_id).ok_or(BAD_CHAT_ID)?;
+            if inbox::is_group(jid) {
+                return Err(NO_GROUP_CALLS);
+            }
+            let (_, sender) = self.session.sender().ok_or(NOT_CONNECTED)?;
+            let peer = self.session.call_peer(jid);
+            self.session
+                .calls()
+                .start(sender, jid.to_string(), peer, video, events)
+        })();
+        if let Err(reason) = started {
+            command_failed(events, Some(conversation_id), &unavailable(reason));
         }
     }
 
@@ -1002,7 +1033,8 @@ impl ProtocolAdapter for WhatsAppAdapter {
     fn shutdown(&mut self, events: &EventTx) {
         self.risk_acknowledged = false;
         let link = self.link.take();
-        if link.is_none() && self.sends.is_idle() {
+        let call = self.session.calls().close(events);
+        if link.is_none() && self.sends.is_idle() && call.is_none() {
             // No row comes after `Stopped` (Codex r4139029620).
             self.session.close();
             thinwire_protocol::emit_stopped(events, ProtocolId::WhatsApp);
@@ -1014,7 +1046,14 @@ impl ProtocolAdapter for WhatsAppAdapter {
         tokio::spawn(async move {
             // A message sent just before the close still goes out, and its
             // answer comes before `Stopped`.
-            if !sends.wait_idle(SEND_DRAIN).await {
+            // The other side of a call hears the end in the same time.
+            let hang_up = async {
+                if let Some(call) = &call {
+                    let _ = tokio::time::timeout(SEND_DRAIN, call.end()).await;
+                }
+            };
+            let (idle, ()) = tokio::join!(sends.wait_idle(SEND_DRAIN), hang_up);
+            if !idle {
                 // The client stops now. Each send that still runs is named
                 // (redacted chat id, no text). A result that comes before
                 // `Stopped` still answers it; a later one is dropped.
@@ -1190,6 +1229,51 @@ impl ProtocolAdapter for WhatsAppAdapter {
                 {
                     let _ = events.send(upsert);
                 }
+                Ok(())
+            }
+            AdapterCommand::StartCall {
+                protocol: ProtocolId::WhatsApp,
+                conversation_id,
+                video,
+            } => {
+                self.start_call(&conversation_id, video, events);
+                Ok(())
+            }
+            AdapterCommand::AnswerCall {
+                protocol: ProtocolId::WhatsApp,
+                call,
+                video,
+            } => {
+                match self.session.sender() {
+                    Some((_, sender)) => {
+                        self.session.calls().answer(sender, call, video, events);
+                    }
+                    None => command_failed(events, None, &unavailable(NOT_CONNECTED)),
+                }
+                Ok(())
+            }
+            AdapterCommand::EndCall {
+                protocol: ProtocolId::WhatsApp,
+                call,
+            } => {
+                let sender = self.session.sender().map(|(_, sender)| sender);
+                self.session.calls().end(sender, call, events);
+                Ok(())
+            }
+            AdapterCommand::SetCallMuted {
+                protocol: ProtocolId::WhatsApp,
+                call,
+                muted,
+            } => {
+                self.session.calls().set_muted(call, muted, events);
+                Ok(())
+            }
+            AdapterCommand::SetCallCamera {
+                protocol: ProtocolId::WhatsApp,
+                call,
+                on,
+            } => {
+                self.session.calls().set_camera(call, on, events);
                 Ok(())
             }
             AdapterCommand::Disconnect {

@@ -13,6 +13,7 @@ compile_error!(
     "feature `keychain-security-cli` is for macOS local builds: it runs /usr/bin/security"
 );
 
+mod calls;
 mod clock;
 pub mod control;
 mod core;
@@ -41,6 +42,7 @@ mod theme;
 mod typing;
 mod view;
 
+pub use crate::calls::{ActiveCall, CallDeviceKind, CallDevices, duration as call_duration};
 pub use crate::clock::{Clock, ViewNow};
 pub use crate::core::{Core, CoreConfig, HelperBuilder, HelperPaths};
 pub use intent::{

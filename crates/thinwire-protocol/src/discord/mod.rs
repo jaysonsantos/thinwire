@@ -117,6 +117,7 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     mentions: false,
     message_search: false,
     mark_read: true,
+    calls: false,
 };
 
 /// Builds the bot HTTP backend from an accepted token. Runs on the tokio worker.
