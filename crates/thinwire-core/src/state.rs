@@ -866,9 +866,6 @@ pub struct Snapshot {
     /// The people of each group chat whose protocol sent them, for the name
     /// completion after "@" in the compose field.
     chat_members: HashMap<(ProtocolId, String), Vec<thinwire_protocol::ChatMember>>,
-    /// The people who send in group chats, by their id in the protocol
-    /// (`AdapterEvent::Person`).
-    people: HashMap<(ProtocolId, thinwire_protocol::PersonId), thinwire_protocol::Person>,
     /// The chats whose people this session already asked for.
     members_asked: HashSet<(ProtocolId, String)>,
     /// Photos and videos attached to a thread and not sent yet, in order.
@@ -1390,7 +1387,6 @@ impl Snapshot {
             typing: crate::typing::Typing::default(),
             chat_status: HashMap::new(),
             chat_members: HashMap::new(),
-            people: HashMap::new(),
             members_asked: HashSet::new(),
             attachments: HashMap::new(),
             attachment_note: None,
@@ -2015,8 +2011,7 @@ impl Snapshot {
                     .get_mut(&protocol)
                     .and_then(|rows| rows.iter_mut().find(|row| row.id == conversation_id))
                 {
-                    // No bytes: the chat has no picture any more.
-                    row.avatar.bytes = Some(bytes).filter(|bytes| !bytes.is_empty());
+                    row.avatar.bytes = Some(bytes);
                     row.avatar.failed = false;
                 }
             }
@@ -2035,9 +2030,6 @@ impl Snapshot {
                 conversation_id,
                 picture,
             } => self.note_sender_avatar(protocol, conversation_id, picture),
-            AdapterEvent::Person { protocol, person } => {
-                self.people.insert((protocol, person.id.clone()), person);
-            }
             AdapterEvent::AccountEnded { protocol } => {
                 self.ended_accounts.push(protocol);
                 if protocol == ProtocolId::Signal {
@@ -3405,14 +3397,6 @@ impl Snapshot {
         self.chat_status
             .get(&(protocol, conversation_id.to_owned()))
             .copied()
-    }
-
-    /// The person who sent `message`, when the protocol gave an id and told
-    /// more about that person.
-    #[must_use]
-    pub fn person(&self, message: &ChatMessage) -> Option<&thinwire_protocol::Person> {
-        let id = message.sender_id.clone()?;
-        self.people.get(&(message.protocol, id))
     }
 
     /// The people of a group chat, for the name completion after "@" in the
@@ -7840,7 +7824,6 @@ impl Snapshot {
         }
         // A new session asks for the people of a chat again.
         self.chat_members.retain(|(owner, _), _| *owner != protocol);
-        self.people.retain(|(owner, _), _| *owner != protocol);
         self.chat_keyboards
             .retain(|(owner, _), _| *owner != protocol);
         if self
@@ -8677,7 +8660,6 @@ impl Snapshot {
     /// one-to-one chat of the same account with the sender name as its
     /// title, when only one such chat has that title. WhatsApp and Signal
     /// send no sender picture, but they send the picture of each chat.
-    /// [`Self::person`] goes first for a message with a sender id.
     #[must_use]
     pub fn sender_avatar(
         &self,
@@ -11471,7 +11453,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         }
     }
 
@@ -12008,14 +11989,6 @@ mod tests {
                 .map(thinwire_protocol::ImageBytes::as_slice),
             Some([1, 2, 3].as_slice())
         );
-        snapshot.apply(AdapterEvent::ChatAvatar {
-            protocol: ProtocolId::Telegram,
-            conversation_id: "telegram:1".into(),
-            bytes: thinwire_protocol::ImageBytes::new(Vec::new()),
-        });
-        let rows = &snapshot.conversations[&ProtocolId::Telegram];
-        let row = rows.iter().find(|row| row.id == "telegram:1");
-        assert!(row.expect("row").avatar.bytes.is_none(), "removed");
     }
 
     /// ADR 0018: a send of the control endpoint goes to its chat, and the
@@ -14225,36 +14198,6 @@ mod tests {
         );
     }
 
-    /// A person belongs to one account, a new value replaces the old one,
-    /// and the end of the session drops it.
-    #[test]
-    fn a_person_is_found_by_the_sender_id() {
-        let store = SecretStore::memory();
-        let mut snapshot = ready_with_chats(&store);
-        let id = thinwire_protocol::PersonId::new("1@lid");
-        let person = |phone: &str| AdapterEvent::Person {
-            protocol: ProtocolId::Telegram,
-            person: thinwire_protocol::Person {
-                id: id.clone(),
-                unsaved: true,
-                phone: Some(phone.into()),
-                avatar: Default::default(),
-            },
-        };
-        let mut row = telegram_text(-5, 1, "hi");
-        assert!(snapshot.person(&row).is_none(), "a message with no id");
-        row.sender_id = Some(id.clone());
-        snapshot.apply(person("1"));
-        snapshot.apply(person("2"));
-        let found = snapshot.person(&row).expect("the person");
-        assert_eq!(found.phone.as_deref(), Some("2"));
-        row.protocol = ProtocolId::Signal;
-        assert!(snapshot.person(&row).is_none(), "another account");
-        row.protocol = ProtocolId::Telegram;
-        snapshot.end_session(ProtocolId::Telegram);
-        assert!(snapshot.person(&row).is_none());
-    }
-
     #[test]
     fn a_sender_picture_downloads_once_and_fills_from_the_file() {
         use thinwire_protocol::ChatAvatar;
@@ -14806,7 +14749,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         }
     }
 
@@ -15588,7 +15530,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.apply(AdapterEvent::OlderHistoryLoaded {
@@ -15633,7 +15574,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         assert_eq!(snapshot.older_state(), OlderState::Idle);
@@ -16996,7 +16936,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.select_conversation("ada".into());
@@ -17120,7 +17059,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.select_conversation("ada".into());
@@ -17225,7 +17163,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         snapshot.apply(AdapterEvent::ConversationUpsert {
             conversation: conversation.clone(),
@@ -17334,7 +17271,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         snapshot.apply(AdapterEvent::ConversationUpsert {
             conversation: previous,
@@ -17402,7 +17338,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
 
@@ -17603,7 +17538,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.pane.protocol = ProtocolId::Signal;
@@ -17662,7 +17596,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         let pages = [
             [(base + 4, "e"), (base + 5, "f")],
@@ -17785,7 +17718,6 @@ mod tests {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
-                    sender_id: None,
                 },
             });
         }
@@ -17837,7 +17769,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.pane.protocol = ProtocolId::Signal;
@@ -17926,7 +17857,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.select_retained_signal(1);
@@ -18073,7 +18003,6 @@ mod tests {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
-                    sender_id: None,
                 },
             });
             snapshot.apply(AdapterEvent::Status {
@@ -18196,7 +18125,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.select_retained_signal(1);
@@ -18383,7 +18311,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.select_retained_signal(1);
@@ -19306,7 +19233,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         assert_eq!(
@@ -19631,7 +19557,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.apply(AdapterEvent::MessageReceived {
@@ -19657,7 +19582,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.apply(AdapterEvent::MessageReceived {
@@ -19683,7 +19607,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         let bodies: Vec<_> = snapshot
@@ -19718,7 +19641,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.apply(AdapterEvent::MessageBody {
@@ -19768,7 +19690,6 @@ mod tests {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
-                    sender_id: None,
                 },
             });
         }
@@ -19836,7 +19757,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         let _ = snapshot.take_commands();
@@ -20033,7 +19953,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.apply(AdapterEvent::ChatListLoaded {
@@ -20322,7 +20241,6 @@ mod tests {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
-                    sender_id: None,
                 },
             });
             snapshot.apply(AdapterEvent::HistoryLoaded {
@@ -20411,7 +20329,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.apply(AdapterEvent::MessageDelivery {
@@ -21359,7 +21276,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.take_commands();
@@ -21415,7 +21331,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.take_commands();
@@ -21977,7 +21892,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.retry_send("discord:pending:2:1");
@@ -22056,7 +21970,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.retry_send("discord:row-b");
@@ -23227,7 +23140,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         });
         snapshot.retry_send("slack:C1:m1");
@@ -23320,7 +23232,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         }
     }
 

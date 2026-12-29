@@ -3540,7 +3540,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         });
         assert!(
             matches!(&core.take_notify()[..], [NotifyCommand::Show(note)] if note.title == "Bob"),
@@ -3586,7 +3585,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         core.notify_message(&live);
         assert!(
@@ -3647,7 +3645,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         // Chat 1 is open and the window has focus: nothing.
         core.notify_message(&live(1, "seen"));
@@ -3743,7 +3740,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         core.notify_message(&live(1, 3, "secret"));
         assert!(
@@ -3834,7 +3830,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         let pump = |core: &mut Core, events: Vec<AdapterEvent>| {
             for event in events {
@@ -3956,7 +3951,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         let pump = |core: &mut Core, events: Vec<AdapterEvent>| {
             for event in events {
@@ -4112,7 +4106,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         let general = |muted: bool| ChatTopic {
             protocol: ProtocolId::Telegram,
@@ -4406,7 +4399,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         let key = NotifyKey {
             protocol: ProtocolId::Telegram,
@@ -4739,7 +4731,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         core.notify_message(&live(2));
         assert_eq!(core.take_notify().len(), 1);
@@ -4814,7 +4805,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         });
         assert_eq!(
             core.take_notify().len(),
@@ -4867,7 +4857,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         for id in [90, 91] {
             core.apply_event(AdapterEvent::MessageReceived { message: live(id) });
@@ -5751,7 +5740,6 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
             },
         };
         events_tx.send(row(Delivery::Pending)).expect("queue");

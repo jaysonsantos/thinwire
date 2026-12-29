@@ -1264,7 +1264,6 @@ fn chat_message(id: &str, body: &str, sent_at: i64) -> ChatMessage {
         edited: false,
         keyboard: None,
         link_preview: None,
-        sender_id: None,
     }
 }
 

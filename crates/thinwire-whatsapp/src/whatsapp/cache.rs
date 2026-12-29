@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, params};
 
 use super::inbox::{InboxChanges, InboxStore, SavedChat, SavedInbox};
-use super::pictures::SavedPicture;
 
 /// File name of the chat cache in the session folder.
 pub(super) const CACHE_FILE: &str = "inbox.sqlite";
@@ -29,15 +28,10 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS names (jid TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS contacts (jid TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS phones (lid TEXT PRIMARY KEY NOT NULL, phone TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS pictures (jid TEXT PRIMARY KEY NOT NULL, id TEXT NOT NULL, checked INTEGER NOT NULL, data BLOB NOT NULL);
 ";
 
 /// Write one chat row, or replace it.
 const UPSERT_CHAT: &str = "INSERT INTO chats (jid, data) VALUES (?1, ?2) ON CONFLICT(jid) DO UPDATE SET data = excluded.data";
-
-/// Write one picture row, or replace it.
-const UPSERT_PICTURE: &str =
-    "INSERT OR REPLACE INTO pictures (jid, id, checked, data) VALUES (?1, ?2, ?3, ?4)";
 
 /// The chat cache of one session folder.
 pub(super) struct DiskCache {
@@ -111,20 +105,6 @@ impl DiskCache {
                 rows.extend(read.flatten());
             }
         }
-        if let Ok(mut rows) = conn.prepare("SELECT jid, id, checked, data FROM pictures")
-            && let Ok(read) = rows.query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    SavedPicture {
-                        id: row.get(1)?,
-                        checked: row.get(2)?,
-                        bytes: row.get(3)?,
-                    },
-                ))
-            })
-        {
-            saved.pictures.extend(read.flatten());
-        }
         saved
     }
 
@@ -171,17 +151,6 @@ impl InboxStore for DiskCache {
             for (key, value) in rows {
                 tx.execute(insert, params![key, value]).map_err(|_| ())?;
             }
-        }
-        for (jid, _, picture) in &changes.pictures.changed {
-            tx.execute(
-                UPSERT_PICTURE,
-                params![jid, picture.id, picture.checked, picture.bytes],
-            )
-            .map_err(|_| ())?;
-        }
-        for jid in &changes.pictures.removed {
-            tx.execute("DELETE FROM pictures WHERE jid = ?1", params![jid])
-                .map_err(|_| ())?;
         }
         tx.commit().map_err(|_| ())
     }
@@ -293,38 +262,6 @@ mod tests {
         let loaded = cache.load();
         assert_eq!(loaded.phones, vec![(lid.to_string(), phone.to_string())]);
         assert_eq!(loaded.contacts.len(), 2, "the LID and the phone JID");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A picture goes to the file and comes back, and a dropped one leaves
-    /// the file. The LID and the phone JID have one picture.
-    #[test]
-    fn the_cache_keeps_the_pictures() {
-        let dir = folder("pictures");
-        let cache = DiskCache::beside(&dir.join("device.sqlite"), [4; 32]);
-        let lid = "223853863252019@lid";
-        let phone = "12125550142@s.whatsapp.net";
-        let mut inbox = Inbox::default();
-        let _ = inbox.apply_phones(vec![(lid.into(), phone.into())]);
-        let picture = SavedPicture {
-            id: "77".into(),
-            bytes: vec![0xFF, 0xD8, 0, 1],
-            checked: 1_800_000_000_000,
-        };
-        inbox.keep_picture(phone, picture.clone());
-        let mut hashes = SavedHashes::default();
-        let changes = inbox.changes(&hashes);
-        cache.save(&changes).expect("save");
-        hashes.apply(&changes);
-
-        let mut restored = Inbox::default();
-        let loaded = restored.restore(cache.load());
-        assert!(restored.changes(&loaded).is_empty(), "restored = saved");
-        assert_eq!(restored.picture(lid).expect("picture").1, &picture);
-
-        inbox.drop_picture(lid);
-        cache.save(&inbox.changes(&hashes)).expect("save");
-        assert!(cache.load().pictures.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

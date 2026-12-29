@@ -26,16 +26,6 @@ pub(crate) struct RowLayout {
     pub run_end: bool,
 }
 
-/// The two messages are of one person. The id alone decides when there is
-/// one: two people can have the same name, and one person can change it. A
-/// protocol that sends no id has only the name.
-fn same_sender(left: &ChatMessage, right: &ChatMessage) -> bool {
-    match (&left.sender_id, &right.sender_id) {
-        (None, None) => left.sender == right.sender,
-        (left, right) => left == right,
-    }
-}
-
 /// Day breaks, sender runs, and times for `messages` (oldest first).
 ///
 /// A group chat names the sender at the start of each run of incoming
@@ -65,7 +55,7 @@ where
             _ => None,
         };
         let new_run = previous.is_none_or(|previous| {
-            previous.outbound || !same_sender(previous, message) || day_break.is_some()
+            previous.outbound || previous.sender != message.sender || day_break.is_some()
         });
         let time = local
             .map(|local| local.format("%H:%M").to_string())
@@ -88,7 +78,7 @@ where
             Some(next) => {
                 rows[index + 1].day_break.is_some()
                     || next.outbound != messages[index].outbound
-                    || !same_sender(next, &messages[index])
+                    || next.sender != messages[index].sender
             }
         };
     }
@@ -231,7 +221,6 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         }
     }
 
@@ -336,25 +325,6 @@ mod tests {
         assert_eq!(group, vec![true, false, true, false, true, true]);
         let private = thread_rows(&messages, false, &now(0));
         assert!(private.iter().all(|row| !row.show_sender));
-    }
-
-    #[test]
-    fn two_people_with_one_name_are_two_runs() {
-        let mut messages = [
-            message("Ada", false, NOON),
-            message("Ada", false, NOON + 60),
-        ];
-        for (row, id) in messages.iter_mut().zip(["1@lid", "2@lid"]) {
-            row.sender_id = Some(thinwire_protocol::PersonId::new(id));
-        }
-        let rows = thread_rows(&messages, true, &now(0));
-        assert!(rows.iter().all(|row| row.show_sender && row.run_end));
-
-        // One person with a new name is still one run.
-        messages[1].sender = "Ada P.".into();
-        messages[1].sender_id = messages[0].sender_id.clone();
-        let rows = thread_rows(&messages, true, &now(0));
-        assert!(!rows[1].show_sender && !rows[0].run_end);
     }
 
     #[test]

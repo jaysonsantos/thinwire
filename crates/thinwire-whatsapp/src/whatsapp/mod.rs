@@ -12,7 +12,6 @@ mod calls;
 mod inbox;
 mod link;
 mod path;
-mod pictures;
 mod session;
 
 #[cfg(feature = "whatsapp-web")]
@@ -446,7 +445,9 @@ impl WhatsAppAdapter {
                 page
             }
         });
-        self.session.send_rows(page, events);
+        for event in page {
+            let _ = events.send(event);
+        }
     }
 
     fn require_connected(&self) -> Result<(), AdapterError> {
@@ -470,7 +471,6 @@ impl WhatsAppAdapter {
         }
         // The rows go first. A sticker image comes later with its row.
         self.session.fetch_media(&opened, events);
-        self.session.chat_opened(events);
         Ok(())
     }
 
@@ -1079,7 +1079,6 @@ impl ProtocolAdapter for WhatsAppAdapter {
         if let Some(upsert) = self.session.with_inbox(|inbox| inbox.view(jid)) {
             let _ = events.send(upsert);
         }
-        self.session.chat_opened(events);
     }
 
     fn handle(&mut self, command: AdapterCommand, events: &EventTx) -> Result<(), AdapterError> {
