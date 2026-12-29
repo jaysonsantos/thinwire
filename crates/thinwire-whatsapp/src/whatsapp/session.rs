@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use super::calls::{CallFuture, CallNews, CallWires, Calls, Offer, Peer};
 use super::inbox::{
     self, HistoryChat, Inbox, MediaRef, MediaRequest, Mute, TargetRef, WaContact, WaMessage,
     WaReaction,
@@ -108,6 +109,26 @@ pub(super) trait WhatsAppSender: Send + Sync {
         _message: &'a super::inbox::WaMessage,
     ) -> SendFuture<'a> {
         Box::pin(async { Err(SendFailure::Rejected) })
+    }
+
+    /// Call the person `jid`. A sender with no client refuses.
+    fn start_call<'a>(&'a self, _jid: &'a str, _video: bool, _wires: CallWires) -> CallFuture<'a> {
+        Box::pin(async { Err(()) })
+    }
+
+    /// Answer the call `offer`. `camera`: with the camera on.
+    fn answer_call<'a>(
+        &'a self,
+        _offer: &'a Offer,
+        _camera: bool,
+        _wires: CallWires,
+    ) -> CallFuture<'a> {
+        Box::pin(async { Err(()) })
+    }
+
+    /// Decline the call `offer` on every device of this account.
+    fn reject_call<'a>(&'a self, _offer: &'a Offer) -> ActionFuture<'a> {
+        Box::pin(async { Err(()) })
     }
 
     /// Download and decrypt one media file. A sender with no client has
@@ -292,6 +313,8 @@ pub(super) enum LinkEvent {
     /// The phone saved, changed, or removed address-book contacts
     /// (app-state `ContactAction`).
     Contacts(Vec<WaContact>),
+    /// Somebody calls, or a call changed (ADR 0019).
+    Call(CallNews),
 }
 
 /// A connected sender and the link generation it belongs to.
@@ -399,6 +422,9 @@ impl LinkEvent {
 #[derive(Clone, Default)]
 pub(super) struct Session {
     state: Arc<Mutex<State>>,
+    /// The call of this account. Its lock is taken after the lock of the
+    /// state, never before it.
+    calls: Calls,
 }
 
 impl std::fmt::Debug for Session {
@@ -412,6 +438,15 @@ impl Session {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn calls(&self) -> &Calls {
+        &self.calls
+    }
+
+    /// The chat and the name of the person `jid`, for a call.
+    pub(super) fn call_peer(&self, jid: &str) -> Peer {
+        self.lock().inbox.call_peer(jid, None)
     }
 
     #[cfg_attr(not(any(test, feature = "whatsapp-web")), allow(dead_code))]
@@ -451,10 +486,11 @@ impl Session {
     ///
     /// Events and send results of the old link are stale from here on.
     pub(super) fn reset(&self) -> Vec<AdapterEvent> {
-        Self::reset_state(&mut self.lock())
+        self.reset_state(&mut self.lock())
     }
 
-    fn reset_state(state: &mut State) -> Vec<AdapterEvent> {
+    fn reset_state(&self, state: &mut State) -> Vec<AdapterEvent> {
+        let call = self.calls.forget();
         Self::abort_mute_timer(state);
         state.connected = false;
         state.sender = None;
@@ -465,7 +501,8 @@ impl Session {
         state.subjects_listed = false;
         state.subjects_asked.clear();
         Self::clear_older_waits(state);
-        let removed = state.inbox.clear();
+        let mut removed: Vec<AdapterEvent> = call.into_iter().collect();
+        removed.extend(state.inbox.clear());
         // Rows the shell never saw need no removal.
         if std::mem::take(&mut state.announced) {
             removed
@@ -1163,7 +1200,7 @@ impl Session {
                 vec![account(AccountState::Linking)]
             }
             LinkEvent::LoggedOut => {
-                let mut removed = Self::reset_state(&mut state);
+                let mut removed = self.reset_state(&mut state);
                 status(events, AdapterStatus::Error, LOGGED_OUT);
                 // The phone removed this device: the account ended for good,
                 // and the shell drops its mutes (#153). Only a logout.
@@ -1175,7 +1212,7 @@ impl Session {
             LinkEvent::TemporaryBan => {
                 state.connected = false;
                 status(events, AdapterStatus::Error, TEMPORARY_BAN);
-                Vec::new()
+                self.calls.forget().into_iter().collect()
             }
             // Before Linked the rows stay in the inbox only (rule 1).
             LinkEvent::History {
@@ -1269,6 +1306,14 @@ impl Session {
                 } else {
                     Vec::new()
                 }
+            }
+            LinkEvent::Call(news) => {
+                if state.announced {
+                    let inbox = &state.inbox;
+                    self.calls
+                        .news(news, |jid, phone| inbox.call_peer(jid, phone), events);
+                }
+                Vec::new()
             }
             LinkEvent::Contacts(contacts) => {
                 let rows = state.inbox.apply_contacts(contacts);
@@ -1454,7 +1499,7 @@ impl Session {
                 };
                 out.push(answer.rejected());
                 if failure == SendFailure::Unlinked {
-                    out.extend(Self::reset_state(&mut state));
+                    out.extend(self.reset_state(&mut state));
                     out.push(account(AccountState::Unlinked));
                 }
                 out

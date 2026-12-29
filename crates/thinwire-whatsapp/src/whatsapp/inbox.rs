@@ -2076,6 +2076,32 @@ impl Inbox {
             .unwrap_or_else(|| self.fallback_label(jid))
     }
 
+    /// The chat and the name of a person or a group that calls. `phone` is
+    /// the phone JID of a caller with a LID. A caller with no chat gets the
+    /// id of the chat that a first message makes.
+    pub(super) fn call_peer(&self, jid: &str, phone: Option<&str>) -> super::calls::Peer {
+        let chat = [Some(jid), phone, self.alt_jid(jid)]
+            .into_iter()
+            .flatten()
+            .find(|candidate| self.chats.contains_key(*candidate))
+            .unwrap_or(jid);
+        let title = match phone {
+            Some(phone) if self.person_name(chat).is_none() => self
+                .person_name(phone)
+                .unwrap_or_else(|| fallback_label(phone)),
+            _ => match self.chats.get(chat) {
+                Some(record) => self.title(chat, record),
+                None => self
+                    .person_name(chat)
+                    .unwrap_or_else(|| self.fallback_label(chat)),
+            },
+        };
+        super::calls::Peer {
+            conversation_id: conversation_id(chat),
+            title,
+        }
+    }
+
     /// The other JID of a one-to-one chat, for a picture lookup that the
     /// first JID did not answer.
     pub(super) fn other_jid(&self, jid: &str) -> Option<String> {
@@ -2557,7 +2583,7 @@ fn is_inbox_chat(jid: &str) -> bool {
         && !jid.ends_with(NEWSLETTER_SERVER)
 }
 
-fn is_group(jid: &str) -> bool {
+pub(super) fn is_group(jid: &str) -> bool {
     jid.ends_with(GROUP_SERVER)
 }
 

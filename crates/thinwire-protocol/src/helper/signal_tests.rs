@@ -65,6 +65,7 @@ const fn caps(protocol: ProtocolId) -> ProtocolCapabilities {
         mentions: false,
         message_search: false,
         mark_read: false,
+        calls: false,
     }
 }
 
@@ -121,6 +122,7 @@ impl HelperLauncher for SiteLauncher {
                 helper_version: "fake",
                 // As the real Signal helper: no phone vault.
                 phone: None,
+                calls: None,
             };
             tokio::select! {
                 _ = serve(Box::new(client), config, helper_in, helper_out) => {}

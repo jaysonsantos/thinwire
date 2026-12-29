@@ -79,6 +79,12 @@ impl View<'_> {
         self.settings.media_download()
     }
 
+    /// The camera, the microphone, and the speaker of calls.
+    #[must_use]
+    pub fn call_devices(&self) -> &crate::CallDevices {
+        self.settings.call_devices()
+    }
+
     /// Settings switch: the app makes a card for a link with no card from
     /// its protocol.
     #[must_use]

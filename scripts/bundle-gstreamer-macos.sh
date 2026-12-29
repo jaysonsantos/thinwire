@@ -28,7 +28,9 @@ plugin_dir="$app/Contents/PlugIns"
 rpath="@executable_path/../Frameworks"
 
 # playbin with an appsink, MP4 and WebM, H.264, H.265 and AAC through
-# VideoToolbox and AudioToolbox (applemedia), Opus, VP8 and VP9.
+# VideoToolbox and AudioToolbox (applemedia), Opus, VP8 and VP9. videorate
+# and audiotestsrc are for calls (ADR 0019): applemedia has the camera and
+# the H.264 encoder.
 plugins=(
   coreelements
   playback
@@ -39,6 +41,8 @@ plugins=(
   audioconvert
   audioresample
   volume
+  videorate
+  audiotestsrc
   autodetect
   osxaudio
   isomp4

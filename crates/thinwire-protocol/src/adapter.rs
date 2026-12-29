@@ -272,6 +272,9 @@ pub struct ProtocolCapabilities {
     /// the chat read. The menu of a chat row offers "Mark as read" only for
     /// such a protocol.
     pub mark_read: bool,
+    /// The adapter answers `StartCall` and sends `Call` events (ADR 0019).
+    /// Only a build with the media devices of a call turns it on.
+    pub calls: bool,
 }
 
 /// What a user can do with one message, by protocol. The message menu shows
@@ -901,6 +904,35 @@ pub enum AdapterCommand {
         query: SearchQuery,
         request: u64,
     },
+    /// Call the person of a one-to-one chat (ADR 0019). The adapter answers
+    /// with a `Call` event, or with `CommandFailed`.
+    StartCall {
+        protocol: ProtocolId,
+        conversation_id: String,
+        video: bool,
+    },
+    /// Answer the call that rings. `video`: with the camera on.
+    AnswerCall {
+        protocol: ProtocolId,
+        call: u64,
+        video: bool,
+    },
+    /// Decline, cancel, or hang up.
+    EndCall {
+        protocol: ProtocolId,
+        call: u64,
+    },
+    SetCallMuted {
+        protocol: ProtocolId,
+        call: u64,
+        muted: bool,
+    },
+    /// Send the camera of this computer, or stop.
+    SetCallCamera {
+        protocol: ProtocolId,
+        call: u64,
+        on: bool,
+    },
 }
 
 impl AdapterCommand {
@@ -939,6 +971,11 @@ impl AdapterCommand {
             | Self::PressButton { protocol, .. }
             | Self::SetAutoDownload { protocol, .. }
             | Self::SearchMessages { protocol, .. }
+            | Self::StartCall { protocol, .. }
+            | Self::AnswerCall { protocol, .. }
+            | Self::EndCall { protocol, .. }
+            | Self::SetCallMuted { protocol, .. }
+            | Self::SetCallCamera { protocol, .. }
             | Self::React { protocol, .. } => protocol,
             Self::ToAccount { account, .. } => account,
             Self::ConnectDiscord { .. } => ProtocolId::Discord,
@@ -1015,6 +1052,11 @@ impl AdapterCommand {
             | Self::PressButton { protocol, .. }
             | Self::SetAutoDownload { protocol, .. }
             | Self::SearchMessages { protocol, .. }
+            | Self::StartCall { protocol, .. }
+            | Self::AnswerCall { protocol, .. }
+            | Self::EndCall { protocol, .. }
+            | Self::SetCallMuted { protocol, .. }
+            | Self::SetCallCamera { protocol, .. }
             | Self::React { protocol, .. } => {
                 *protocol = account;
                 true
@@ -1339,6 +1381,11 @@ pub enum AdapterEvent {
         sender: String,
         typing: bool,
     },
+    /// The state of a call now (ADR 0019).
+    Call {
+        protocol: ProtocolId,
+        update: crate::call::CallUpdate,
+    },
     /// The status line of a chat changed: the presence of the other person
     /// of a one-to-one chat, or the size of a group. `None` removes the line.
     ChatStatus {
@@ -1487,6 +1534,7 @@ impl AdapterEvent {
             | Self::ChatListLoaded { protocol }
             | Self::Typing { protocol, .. }
             | Self::ChatStatus { protocol, .. }
+            | Self::Call { protocol, .. }
             | Self::ChatMembers { protocol, .. }
             | Self::SenderAvatar { protocol, .. }
             | Self::MessagesFound { protocol, .. }
@@ -1572,6 +1620,7 @@ impl AdapterEvent {
             | Self::ChatListLoaded { protocol }
             | Self::Typing { protocol, .. }
             | Self::ChatStatus { protocol, .. }
+            | Self::Call { protocol, .. }
             | Self::ChatMembers { protocol, .. }
             | Self::SenderAvatar { protocol, .. }
             | Self::MessagesFound { protocol, .. }

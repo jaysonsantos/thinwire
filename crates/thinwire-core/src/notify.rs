@@ -212,6 +212,9 @@ struct Pending {
 /// Pending notifications and the queue for the frontend.
 pub(crate) struct Notifications {
     pending: HashMap<NotifyKey, Pending>,
+    /// The chat whose call has a notification. It is not in `pending`: a
+    /// caller can have no chat, and a call has no unread count.
+    call: Option<NotifyKey>,
     queue: VecDeque<NotifyCommand>,
     window_focused: bool,
     closing: bool,
@@ -221,6 +224,7 @@ impl Notifications {
     pub(crate) fn new() -> Self {
         Self {
             pending: HashMap::new(),
+            call: None,
             queue: VecDeque::new(),
             // A new window has focus until the frontend says otherwise.
             window_focused: true,
@@ -314,6 +318,9 @@ impl Notifications {
     /// The switch "Show notifications" went off: remove every queued and
     /// shown notification (#87 review).
     pub(crate) fn clear_all(&mut self) {
+        if let Some(key) = self.call.clone() {
+            self.dismiss_call(&key);
+        }
         for key in self.pending_keys() {
             self.dismiss(&key);
         }
@@ -346,6 +353,24 @@ impl Notifications {
             self.queue
                 .retain(|command| !matches!(command, NotifyCommand::Update(old) if old.key == key));
             self.push(NotifyCommand::Update(hidden));
+        }
+    }
+
+    /// Show the notification of a call.
+    pub(crate) fn show_call(&mut self, notification: Notification) {
+        if self.closing {
+            return;
+        }
+        self.call = Some(notification.key.clone());
+        self.show(notification);
+    }
+
+    /// Remove the notification of a call, if one shows.
+    pub(crate) fn dismiss_call(&mut self, key: &NotifyKey) {
+        if self.call.take_if(|shown| shown == key).is_some() {
+            self.queue
+                .retain(|command| !(command.is_content() && command.key() == key));
+            self.push(NotifyCommand::Dismiss(key.clone()));
         }
     }
 

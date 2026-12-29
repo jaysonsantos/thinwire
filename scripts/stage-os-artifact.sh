@@ -679,6 +679,10 @@ write_build_id() {
 
 sign_macos_app() {
   local app="$1"
+  # The camera and the microphone of a call (ADR 0019). The steps below keep
+  # the entitlements that a target already has.
+  codesign --force --sign - --entitlements crates/thinwire/assets/entitlements.plist \
+    "$app/Contents/MacOS/thinwire"
   if [[ -n "${MACOS_SIGNING_P12:-}" ]]; then
     echo "macOS signing: stable identity"
     import_macos_signing_identity
@@ -689,6 +693,7 @@ sign_macos_app() {
     sign_with_identity "$app" "$app/Contents/MacOS/thinwire"
   else
     echo "macOS signing: ad-hoc signature (MACOS_SIGNING_P12 is empty)"
+    # No hardened runtime here, so the entitlements are not necessary.
     sign_nested_machos "$app" adhoc
     # Ad-hoc signature for the whole bundle. The notification center needs it (#161).
     codesign --force --sign - "$app"
@@ -745,6 +750,10 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   <string>11.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSCameraUsageDescription</key>
+  <string>Thinwire uses the camera in a video call and in its camera settings.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Thinwire uses the microphone in a call and in its microphone settings.</string>
 </dict>
 </plist>
 EOF
