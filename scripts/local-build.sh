@@ -108,42 +108,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
       || cp "${out}/${program}" "$app/Contents/MacOS/${program}"
   done
   version="$(sed -nE '/^\[workspace.package\]/,/^\[/s/^version = "([^"]+)"/\1/p' Cargo.toml)"
-  cat >"$app/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleExecutable</key>
-  <string>thinwire</string>
-  <key>CFBundleIdentifier</key>
-  <string>dev.jaysonsantos.thinwire</string>
-  <key>CFBundleName</key>
-  <string>Thinwire</string>
-  <key>CFBundleDisplayName</key>
-  <string>Thinwire</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleIconFile</key>
-  <string>AppIcon</string>
-  <key>CFBundleIconName</key>
-  <string>AppIcon</string>
-  <key>CFBundleShortVersionString</key>
-  <string>${version:-0.0.0}</string>
-  <key>CFBundleVersion</key>
-  <string>${version:-0.0.0}</string>
-  <key>CFBundleInfoDictionaryVersion</key>
-  <string>6.0</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>11.0</string>
-  <key>NSHighResolutionCapable</key>
-  <true/>
-  <key>NSCameraUsageDescription</key>
-  <string>Thinwire uses the camera in a video call and in its camera settings.</string>
-  <key>NSMicrophoneUsageDescription</key>
-  <string>Thinwire uses the microphone in a call and in its microphone settings.</string>
-</dict>
-</plist>
-EOF
+  sed "s/@version@/${version:-0.0.0}/g" crates/thinwire/assets/Info.plist.in >"$app/Contents/Info.plist"
   # Ad-hoc signatures: the helpers first, then the app around them.
   codesign --force --sign - "$app/Contents/MacOS/thinwire-whatsapp-helper"
   codesign --force --sign - "$app/Contents/MacOS/thinwire-signal-helper"
