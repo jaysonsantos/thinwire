@@ -9,7 +9,7 @@ use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{By, Queryable};
 use thinwire_core::demo::Scenario;
-use thinwire_core::{Core, Intent, ThemeMode, ViewNow};
+use thinwire_core::{Core, Intent, ThemeMode};
 use tokio::runtime::{Builder, Runtime};
 
 use super::theme;
@@ -1142,9 +1142,7 @@ fn inbox_row_text_stays_inside_the_click_rect() {
         .build_ui_state(draw, built);
     harness.run();
     let view = harness.state().core.view();
-    let ViewNow::Fixed(now) = view.now() else {
-        panic!("demo clock");
-    };
+    let now = view.now();
     let rows: Vec<(String, String, String, u32)> = view
         .visible_conversations()
         .iter()
@@ -1188,17 +1186,15 @@ fn a_demo_screen_formats_times_from_the_fixed_utc_clock() {
     let runtime = runtime();
     let core = Scenario::LongChat.build(runtime.handle());
     let view = core.view();
-    let ViewNow::Fixed(now) = view.now() else {
-        panic!("demo clock");
-    };
-    assert_eq!(now.offset().local_minus_utc(), 0);
+    let now = view.now();
+    assert_eq!(now.offset().seconds(), 0);
     let ada = view
         .visible_conversations()
         .into_iter()
         .find(|row| row.title == "Ada Park")
         .expect("ada");
     assert_eq!(super::thread_layout::list_time(ada.last_at, &now), "10:00");
-    let yesterday = now.timestamp() - 24 * 60 * 60 - 3 * 60 * 60;
+    let yesterday = now.timestamp().as_second() - 24 * 60 * 60 - 3 * 60 * 60;
     assert_eq!(
         super::thread_layout::list_time(yesterday, &now),
         "Yesterday"

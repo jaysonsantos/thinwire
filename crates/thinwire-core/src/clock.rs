@@ -5,13 +5,8 @@
 //! and tests use [`Clock::Fixed`], so a rendered screen is the same on each
 //! run, on each date, and in each time zone.
 
-use chrono::{DateTime, FixedOffset, Local};
-
-/// UTC as a fixed offset: the fallback for an offset out of range.
-const UTC: FixedOffset = match FixedOffset::east_opt(0) {
-    Some(zone) => zone,
-    None => unreachable!(),
-};
+use jiff::tz::{Offset, TimeZone};
+use jiff::{Timestamp, ZonedDateTime};
 
 /// Where "now" and the time zone come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,33 +28,26 @@ impl Clock {
         }
     }
 
-    /// Now, in the zone of this clock.
+    /// Now, with the time zone of this clock and not one UTC offset. A
+    /// frontend turns each message time into a local time with this zone, so
+    /// each time gets the offset of its own date: the zone of the system keeps
+    /// the daylight saving rules (Codex on #121).
     #[must_use]
-    pub fn now(self) -> ViewNow {
+    pub fn now(self) -> ZonedDateTime {
         match self {
-            Self::System => ViewNow::Local(Local::now()),
+            Self::System => ZonedDateTime::now(),
             Self::Fixed {
                 now,
                 utc_offset_secs,
             } => {
-                let zone = FixedOffset::east_opt(utc_offset_secs).unwrap_or(UTC);
-                let now = DateTime::from_timestamp(now, 0)
+                // An offset out of range is UTC.
+                let offset = Offset::from_seconds(utc_offset_secs).unwrap_or(Offset::UTC);
+                Timestamp::from_second(now)
                     .unwrap_or_default()
-                    .with_timezone(&zone);
-                ViewNow::Fixed(now)
+                    .to_zoned_datetime(TimeZone::fixed(offset))
             }
         }
     }
-}
-
-/// "Now" with its time zone, not one UTC offset. A frontend turns each
-/// message time into a local time with this zone, so each time gets the
-/// offset of its own date: `Local` keeps the daylight saving rules (Codex on
-/// #121). `Fixed` is for the demo and tests, which use UTC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewNow {
-    Local(DateTime<Local>),
-    Fixed(DateTime<FixedOffset>),
 }
 
 #[cfg(test)]
@@ -73,10 +61,8 @@ mod tests {
             utc_offset_secs: 3_600,
         };
         assert_eq!(clock.now(), clock.now());
-        let ViewNow::Fixed(now) = clock.now() else {
-            panic!("fixed");
-        };
-        assert_eq!(now.timestamp(), 1_772_445_600);
-        assert_eq!(now.format("%H:%M").to_string(), "11:00");
+        let now = clock.now();
+        assert_eq!(now.timestamp().as_second(), 1_772_445_600);
+        assert_eq!(now.strftime("%H:%M").to_string(), "11:00");
     }
 }

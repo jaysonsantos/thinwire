@@ -34,10 +34,10 @@ test-support = []
 keychain-security-cli = []
 
 [dependencies]
-chrono.workspace = true
 dirs.workspace = true
 # Random bytes for a Signal or WhatsApp session key. The key stays in the OS keychain.
 getrandom = "0.4"
+jiff.workspace = true
 keyring-core.workspace = true
 # The lines of the control endpoint (ADR 0016). thinwire-ipc already links
 # both crates, so the core gets no new crate.

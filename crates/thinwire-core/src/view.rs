@@ -5,7 +5,7 @@ use std::ops::Deref;
 use thinwire_protocol::{ChatTopic, Conversation, ProtocolId, topic_mute_id};
 
 use crate::ThemeMode;
-use crate::clock::{Clock, ViewNow};
+use crate::clock::Clock;
 use crate::mutes::ChatMute;
 use crate::secrets::{Persistence, SecretStore};
 use crate::settings::Settings;
@@ -38,7 +38,7 @@ impl View<'_> {
     /// Now, in the zone of the core's clock (#120). Format every time from
     /// this value, never from the system clock directly.
     #[must_use]
-    pub fn now(&self) -> ViewNow {
+    pub fn now(&self) -> jiff::ZonedDateTime {
         self.clock.now()
     }
 

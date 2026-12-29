@@ -116,7 +116,7 @@ pub(crate) fn dialog(ctx: &egui::Context, snapshot: &View<'_>, out: &mut Vec<Int
             );
             if let Some(status) = snapshot.chat_status(conversation.protocol, &conversation.id) {
                 ui.label(
-                    RichText::new(super::ui::view_status_line(status, snapshot.now()))
+                    RichText::new(super::thread_layout::status_line(status, &snapshot.now()))
                         .text_style(theme::secondary())
                         .color(palette.text2),
                 );

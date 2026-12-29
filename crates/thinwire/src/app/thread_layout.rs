@@ -1,12 +1,14 @@
 //! Pure layout rules for the thread and the chat list: day breaks, sender
 //! runs, and local times. No egui here, so tests use fixed time zones.
 
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use thinwire_protocol::ChatMessage;
 use thinwire_protocol::ChatStatus;
 
 /// Days back that the chat list shows as a weekday name.
-const WEEKDAY_WINDOW_DAYS: i64 = 6;
+const WEEKDAY_WINDOW_DAYS: i32 = 6;
 
 /// The mark before the time of an edited message.
 const EDITED: &str = "edited";
@@ -31,22 +33,19 @@ pub(crate) struct RowLayout {
 /// A group chat names the sender at the start of each run of incoming
 /// messages from one sender. A private chat never names the sender.
 #[must_use]
-pub(crate) fn thread_rows<Tz: TimeZone>(
+pub(crate) fn thread_rows(
     messages: &[ChatMessage],
     is_group: bool,
-    now: &DateTime<Tz>,
-) -> Vec<RowLayout>
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let zone = now.timezone();
-    let today = now.date_naive();
-    let mut last_day: Option<NaiveDate> = None;
+    now: &ZonedDateTime,
+) -> Vec<RowLayout> {
+    let zone = now.time_zone();
+    let today = now.date();
+    let mut last_day: Option<Date> = None;
     let mut previous: Option<&ChatMessage> = None;
     let mut rows = Vec::with_capacity(messages.len());
     for message in messages {
-        let local = local_time(&zone, message.sent_at);
-        let day = local.as_ref().map(DateTime::date_naive);
+        let local = local_time(zone, message.sent_at);
+        let day = local.as_ref().map(ZonedDateTime::date);
         let day_break = match day {
             Some(day) if last_day != Some(day) => {
                 last_day = Some(day);
@@ -58,7 +57,7 @@ where
             previous.outbound || previous.sender != message.sender || day_break.is_some()
         });
         let time = local
-            .map(|local| local.format("%H:%M").to_string())
+            .map(|local| local.strftime("%H:%M").to_string())
             .unwrap_or_default();
         rows.push(RowLayout {
             show_sender: is_group && !message.outbound && new_run,
@@ -88,32 +87,26 @@ where
 /// Short time for a chat-list row: "HH:MM" today, then "Yesterday", a
 /// weekday, or a date. Empty when the time is unknown.
 #[must_use]
-pub(crate) fn list_time<Tz: TimeZone>(at: i64, now: &DateTime<Tz>) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let Some(local) = local_time(&now.timezone(), at) else {
+pub(crate) fn list_time(at: i64, now: &ZonedDateTime) -> String {
+    let Some(local) = local_time(now.time_zone(), at) else {
         return String::new();
     };
-    let day = local.date_naive();
-    let today = now.date_naive();
-    let age = (today - day).num_days();
+    let day = local.date();
+    let today = now.date();
+    let age = days_between(day, today);
     match age {
-        0 => local.format("%H:%M").to_string(),
+        0 => local.strftime("%H:%M").to_string(),
         1 => "Yesterday".into(),
-        2..=WEEKDAY_WINDOW_DAYS => local.format("%a").to_string(),
-        _ if day.year() == today.year() => local.format("%-d %b").to_string(),
-        _ => local.format("%-d %b %Y").to_string(),
+        2..=WEEKDAY_WINDOW_DAYS => local.strftime("%a").to_string(),
+        _ if day.year() == today.year() => local.strftime("%-d %b").to_string(),
+        _ => local.strftime("%-d %b %Y").to_string(),
     }
 }
 
 /// The status line under the name of a chat: "online", "last seen at
 /// 13:38", "bot", "4 members".
 #[must_use]
-pub(crate) fn status_line<Tz: TimeZone>(status: ChatStatus, now: &DateTime<Tz>) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
+pub(crate) fn status_line(status: ChatStatus, now: &ZonedDateTime) -> String {
     match status {
         ChatStatus::Online => "online".into(),
         ChatStatus::LastSeen(at) => last_seen(at, now),
@@ -127,19 +120,16 @@ where
     }
 }
 
-fn last_seen<Tz: TimeZone>(at: i64, now: &DateTime<Tz>) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let Some(local) = local_time(&now.timezone(), at) else {
+fn last_seen(at: i64, now: &ZonedDateTime) -> String {
+    let Some(local) = local_time(now.time_zone(), at) else {
         return "last seen recently".into();
     };
-    let day = local.date_naive();
-    let today = now.date_naive();
-    let time = local.format("%H:%M");
-    match (today - day).num_days() {
+    let day = local.date();
+    let today = now.date();
+    let time = local.strftime("%H:%M");
+    match days_between(day, today) {
         0 => {
-            let minutes = (now.timestamp() - at).max(0) / 60;
+            let minutes = (now.timestamp().as_second() - at).max(0) / 60;
             match minutes {
                 0 => "last seen just now".into(),
                 1 => "last seen 1 minute ago".into(),
@@ -148,9 +138,9 @@ where
             }
         }
         1 => format!("last seen yesterday at {time}"),
-        2..=WEEKDAY_WINDOW_DAYS => format!("last seen {} at {time}", local.format("%A")),
-        _ if day.year() == today.year() => format!("last seen {}", local.format("%-d %b")),
-        _ => format!("last seen {}", local.format("%-d %b %Y")),
+        2..=WEEKDAY_WINDOW_DAYS => format!("last seen {} at {time}", local.strftime("%A")),
+        _ if day.year() == today.year() => format!("last seen {}", local.strftime("%-d %b")),
+        _ => format!("last seen {}", local.strftime("%-d %b %Y")),
     }
 }
 
@@ -170,25 +160,30 @@ fn counted(count: u32, one: &str, many: &str) -> String {
     format!("{grouped} {many}")
 }
 
-fn local_time<Tz: TimeZone>(zone: &Tz, at: i64) -> Option<DateTime<Tz>> {
+fn local_time(zone: &TimeZone, at: i64) -> Option<ZonedDateTime> {
     if at <= 0 {
         return None;
     }
-    zone.timestamp_opt(at, 0).single()
+    let at = Timestamp::from_second(at).ok()?;
+    Some(at.to_zoned_datetime(zone.clone()))
 }
 
-fn day_label(day: NaiveDate, today: NaiveDate) -> String {
-    match (today - day).num_days() {
+/// Calendar days from `day` to `today`. Negative for a later day.
+fn days_between(day: Date, today: Date) -> i32 {
+    (today - day).get_days()
+}
+
+fn day_label(day: Date, today: Date) -> String {
+    match days_between(day, today) {
         0 => "Today".into(),
         1 => "Yesterday".into(),
-        _ if day.year() == today.year() => day.format("%A, %-d %B").to_string(),
-        _ => day.format("%-d %B %Y").to_string(),
+        _ if day.year() == today.year() => day.strftime("%A, %-d %B").to_string(),
+        _ => day.strftime("%-d %B %Y").to_string(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::FixedOffset;
     use thinwire_protocol::{Delivery, ProtocolId};
 
     use super::*;
@@ -224,12 +219,13 @@ mod tests {
         }
     }
 
-    fn zone(hours: i32) -> FixedOffset {
-        FixedOffset::east_opt(hours * 3_600).expect("offset")
+    fn at(seconds: i64, zone: TimeZone) -> ZonedDateTime {
+        let time = Timestamp::from_second(seconds).expect("time");
+        time.to_zoned_datetime(zone)
     }
 
-    fn now(hours: i32) -> DateTime<FixedOffset> {
-        zone(hours).timestamp_opt(NOON, 0).single().expect("now")
+    fn now(hours: i8) -> ZonedDateTime {
+        at(NOON, TimeZone::fixed(jiff::tz::offset(hours)))
     }
 
     #[test]
@@ -272,11 +268,9 @@ mod tests {
 
     /// Codex on #121 (DST): a zone with daylight saving time converts each
     /// message with the offset of its own date, not the offset of now. The
-    /// app's view zone (`ViewNow::Local`, `chrono::Local`) works this way.
+    /// app's view zone (`Clock::System`) works this way.
     #[test]
     fn each_message_uses_the_offset_of_its_own_date() {
-        use chrono_tz::Europe::Berlin;
-
         /// 2026-01-15 12:00 UTC: winter, UTC+1 in Berlin.
         const WINTER_NOW: i64 = 1_768_478_400;
         /// 2025-07-15 10:00 UTC: summer, UTC+2 in Berlin.
@@ -284,7 +278,9 @@ mod tests {
         /// 2026-01-14 10:00 UTC: winter, UTC+1 in Berlin.
         const JANUARY: i64 = 1_768_384_800;
 
-        let now = Berlin.timestamp_opt(WINTER_NOW, 0).single().expect("now");
+        // The rules of Berlin as text, so no time zone data is needed.
+        let berlin = TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").expect("zone");
+        let now = at(WINTER_NOW, berlin);
         let rows = thread_rows(
             &[message("Ada", false, JULY), message("Ada", false, JANUARY)],
             false,
@@ -357,10 +353,7 @@ mod tests {
     #[test]
     fn a_status_line_says_the_presence_in_words() {
         const MINUTE: i64 = 60;
-        let now = FixedOffset::east_opt(0)
-            .unwrap()
-            .timestamp_opt(NOON, 0)
-            .unwrap();
+        let now = now(0);
         let line = |status| status_line(status, &now);
         assert_eq!(line(ChatStatus::Online), "online");
         assert_eq!(line(ChatStatus::LastSeen(NOON - 20)), "last seen just now");

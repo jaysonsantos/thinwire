@@ -470,11 +470,11 @@ fn one_line(text: &str) -> String {
 
 /// Local date and time of a Unix time in seconds.
 fn time(seconds: i64) -> String {
-    chrono::DateTime::from_timestamp(seconds, 0).map_or_else(
-        || seconds.to_string(),
-        |utc| {
-            utc.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
+    jiff::Timestamp::from_second(seconds).map_or_else(
+        |_| seconds.to_string(),
+        |at| {
+            at.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
                 .to_string()
         },
     )

@@ -60,10 +60,13 @@ fontique = { version = "0.14.0", default-features = false, features = [
   "fontconfig-dlopen",
   "system",
 ] }
-# Local time for message timestamps. `clock` reads the OS time zone.
-chrono = { version = "0.4", default-features = false, features = [
-  "clock",
+# Local time for message timestamps. It reads the time zone of the OS. The time
+# zone data comes from the OS, and Windows has none, so there it is in the app.
+jiff = { version = "1.1", default-features = false, features = [
   "std",
+  "tz-system",
+  "tzdb-bundle-platform",
+  "tzdb-zoneinfo",
 ] }
 winit = "0.30"
 thinwire-core = { path = "crates/thinwire-core" }

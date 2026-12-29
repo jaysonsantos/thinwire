@@ -5892,6 +5892,12 @@ mod tests {
         assert!(!asks_storage_sync(&envelope_at(Uuid::nil(), "hello", 1)));
     }
 
+    /// A time in the type of the Signal library that takes it.
+    fn at_millis<T: From<std::time::SystemTime>>(millis: i64) -> T {
+        let since = std::time::Duration::from_millis(millis.try_into().expect("time"));
+        (std::time::UNIX_EPOCH + since).into()
+    }
+
     fn envelope_at(sender: Uuid, body: &str, millis: i64) -> Content {
         Content::from_body(
             DataMessage {
@@ -5903,8 +5909,8 @@ mod tests {
                 destination: ServiceId::Aci(Uuid::nil().into()),
                 sender_device: DeviceId::new(1).expect("device"),
                 pni_verified: None,
-                client_timestamp: chrono::DateTime::from_timestamp_millis(millis).expect("time"),
-                server_timestamp: chrono::DateTime::from_timestamp_millis(millis).expect("time"),
+                client_timestamp: at_millis(millis),
+                server_timestamp: at_millis(millis),
                 needs_receipt: false,
                 unidentified_sender: false,
                 was_plaintext: false,
@@ -5921,10 +5927,8 @@ mod tests {
                 destination: ServiceId::Aci(Uuid::nil().into()),
                 sender_device: DeviceId::new(1).expect("device"),
                 pni_verified: None,
-                client_timestamp: chrono::DateTime::from_timestamp_millis(1_700_000_000_000)
-                    .expect("time"),
-                server_timestamp: chrono::DateTime::from_timestamp_millis(1_700_000_000_000)
-                    .expect("time"),
+                client_timestamp: at_millis(1_700_000_000_000),
+                server_timestamp: at_millis(1_700_000_000_000),
                 needs_receipt: false,
                 unidentified_sender: false,
                 was_plaintext: false,
@@ -5961,8 +5965,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            content.metadata.client_timestamp =
-                chrono::DateTime::from_timestamp_millis(at).expect("time");
+            content.metadata.client_timestamp = at_millis(at);
             content
         };
         // Newest first, as a page can come.
@@ -10767,10 +10770,8 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
                 destination: ServiceId::Aci(Uuid::nil().into()),
                 sender_device: DeviceId::new(1).expect("device"),
                 pni_verified: None,
-                client_timestamp: chrono::DateTime::from_timestamp_millis(1_700_000_000_000)
-                    .expect("time"),
-                server_timestamp: chrono::DateTime::from_timestamp_millis(1_700_000_000_000)
-                    .expect("time"),
+                client_timestamp: at_millis(1_700_000_000_000),
+                server_timestamp: at_millis(1_700_000_000_000),
                 needs_receipt: false,
                 unidentified_sender: false,
                 was_plaintext: false,
@@ -11336,7 +11337,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
                 profiled.uuid,
                 ProfileKey::create([1; 32]),
                 profile("Bea", Some("Lima")),
-                chrono::Utc::now(),
+                std::time::SystemTime::now().into(),
             )
             .await
             .expect("profile");
@@ -11346,7 +11347,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
                 keyed_only.uuid,
                 ProfileKey::create([3; 32]),
                 profile("Cid", None),
-                chrono::Utc::now(),
+                std::time::SystemTime::now().into(),
             )
             .await
             .expect("message key profile");
@@ -11993,8 +11994,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             track_live(&mut book, &timed_envelope(millis, Some(10)), None, 5_000);
         }
         let mut sync = sync_envelope(Default::default());
-        sync.metadata.client_timestamp =
-            chrono::DateTime::from_timestamp_millis(20_000).expect("time");
+        sync.metadata.client_timestamp = at_millis(20_000);
         if let ContentBody::SynchronizeMessage(message) = &mut sync.body {
             message.content = None;
             message.read = vec![presage::libsignal_service::proto::sync_message::Read {

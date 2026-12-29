@@ -86,13 +86,13 @@ fn count(view: &ChatFindView) -> String {
 
 /// One line of a result row: the time, then the sender, then the text
 /// around the match. An own message has "You".
-fn line(hit: &ChatFindHit, now: thinwire_core::ViewNow) -> String {
+fn line(hit: &ChatFindHit, now: &jiff::ZonedDateTime) -> String {
     let sender = if hit.outbound {
         "You"
     } else {
         hit.sender.trim()
     };
-    let time = super::ui::view_list_time(hit.sent_at, now);
+    let time = super::thread_layout::list_time(hit.sent_at, now);
     if sender.is_empty() {
         format!("{time}  {}", hit.text)
     } else {
@@ -230,7 +230,7 @@ pub(crate) fn bar(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         for (index, hit) in hits.iter().enumerate() {
-                            let text = line(hit, snapshot.now());
+                            let text = line(hit, &snapshot.now());
                             let response = ui
                                 .selectable_label(
                                     index == highlight,

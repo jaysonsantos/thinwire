@@ -86,7 +86,7 @@ pub(super) fn show(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>
     let mut clicked = None;
     for hit in &hits {
         let line = line(hit);
-        let time = super::ui::view_list_time(hit.message.sent_at, now);
+        let time = super::thread_layout::list_time(hit.message.sent_at, &now);
         // The account and the message id: two accounts can have a message
         // with the same id.
         let key = format!(

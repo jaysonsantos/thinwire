@@ -4,7 +4,6 @@
 use std::time::Instant;
 
 use eframe::egui::{self, AtomExt, RichText};
-use thinwire_core::ViewNow;
 use thinwire_core::mutes::ChatMute;
 use thinwire_protocol::ProtocolKind;
 use thinwire_protocol::{
@@ -18,7 +17,7 @@ use super::icons;
 use super::motion;
 use super::theme::{self, radius, size, space};
 use super::theme_mode::ThemeModeEgui;
-use super::thread_layout::{RowLayout, list_time, thread_rows};
+use super::thread_layout::{RowLayout, list_time, status_line, thread_rows};
 #[cfg(feature = "slack-oauth")]
 use thinwire_core::SlackIntent;
 use thinwire_core::secrets::Persistence;
@@ -1895,22 +1894,6 @@ fn helper_actions(ui: &mut egui::Ui, account: &AccountRow, out: &mut Vec<Intent>
     }
 }
 
-/// The chat-list time of `at`, in the zone of the view's clock (#120).
-/// The status line of a chat in the zone of the view.
-pub(super) fn view_status_line(status: thinwire_protocol::ChatStatus, now: ViewNow) -> String {
-    match now {
-        ViewNow::Local(now) => super::thread_layout::status_line(status, &now),
-        ViewNow::Fixed(now) => super::thread_layout::status_line(status, &now),
-    }
-}
-
-pub(super) fn view_list_time(at: i64, now: ViewNow) -> String {
-    match now {
-        ViewNow::Local(now) => list_time(at, &now),
-        ViewNow::Fixed(now) => list_time(at, &now),
-    }
-}
-
 /// Rows last frame, and the row the pointer was on.
 ///
 /// At the top of the list a new chat appears there and the rows below it
@@ -2018,7 +2001,7 @@ fn inbox(
             title: row.title.clone(),
             preview: row.preview.clone(),
             unread: snapshot.display_unread(row),
-            time: view_list_time(row.last_at, now),
+            time: list_time(row.last_at, &now),
             mute: snapshot.chat_mute(row.protocol, &row.id),
             avatar: row.avatar.clone(),
         })
@@ -3076,10 +3059,7 @@ fn thread(
     let is_group = snapshot
         .selected_conversation_row()
         .is_some_and(|row| row.is_group);
-    let layout = match snapshot.now() {
-        ViewNow::Local(now) => thread_rows(snapshot.selected_messages(), is_group, &now),
-        ViewNow::Fixed(now) => thread_rows(snapshot.selected_messages(), is_group, &now),
-    };
+    let layout = thread_rows(snapshot.selected_messages(), is_group, &snapshot.now());
     // A one-to-one chat has one other person, so it keeps the one color.
     let person_colors = is_group && snapshot.person_colors();
     let fetch_previews = snapshot.link_previews();
@@ -3818,7 +3798,7 @@ fn topic_list(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
                 ui,
                 &anchor,
                 &topic.name,
-                &view_list_time(topic.last_at, now),
+                &list_time(topic.last_at, &now),
                 topic.unread,
                 topic.closed,
                 mute.is_muted(),
@@ -4025,7 +4005,7 @@ fn thread_header(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) 
             // presence of the person, or the size of the group.
             let status = snapshot.chat_status(conversation.protocol, &conversation.id);
             let online = status == Some(thinwire_protocol::ChatStatus::Online);
-            let kind = status.map_or(kind, |status| view_status_line(status, snapshot.now()));
+            let kind = status.map_or(kind, |status| status_line(status, &snapshot.now()));
             // The left side pushes here: the right side holds `out`.
             let mut avatar_out = Vec::new();
             egui::Sides::new().shrink_left().truncate().show(
