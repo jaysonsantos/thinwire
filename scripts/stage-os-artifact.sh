@@ -721,42 +721,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   mv dist/THIRD_PARTY_NOTICES "$app/Contents/Resources/THIRD_PARTY_NOTICES"
   # The bundle icon: Finder, the Dock, and each notification show it.
   cp crates/thinwire/assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
-  cat >"$app/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleExecutable</key>
-  <string>thinwire</string>
-  <key>CFBundleIdentifier</key>
-  <string>dev.jaysonsantos.thinwire</string>
-  <key>CFBundleName</key>
-  <string>Thinwire</string>
-  <key>CFBundleDisplayName</key>
-  <string>Thinwire</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleIconFile</key>
-  <string>AppIcon</string>
-  <key>CFBundleIconName</key>
-  <string>AppIcon</string>
-  <key>CFBundleShortVersionString</key>
-  <string>${version}</string>
-  <key>CFBundleVersion</key>
-  <string>${version}</string>
-  <key>CFBundleInfoDictionaryVersion</key>
-  <string>6.0</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>11.0</string>
-  <key>NSHighResolutionCapable</key>
-  <true/>
-  <key>NSCameraUsageDescription</key>
-  <string>Thinwire uses the camera in a video call and in its camera settings.</string>
-  <key>NSMicrophoneUsageDescription</key>
-  <string>Thinwire uses the microphone in a call and in its microphone settings.</string>
-</dict>
-</plist>
-EOF
+  sed "s/@version@/${version}/g" crates/thinwire/assets/Info.plist.in >"$app/Contents/Info.plist"
   if [[ ! -s "$app/Contents/Resources/AppIcon.icns" ]]; then
     echo "::error::Thinwire.app is missing Contents/Resources/AppIcon.icns. Run scripts/make-icons.sh."
     exit 1

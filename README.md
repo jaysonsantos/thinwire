@@ -108,7 +108,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p thinwire
 ```
 
-With Nix:
+### Nix package
+
+Run `nix build` on Apple silicon or Linux (x86-64 or ARM64). It builds the release profile with all five protocols, video, and the WhatsApp and Signal helpers. Run `result/bin/thinwire` on Linux. On macOS, run `open result/Applications/Thinwire.app`.
+
+The macOS bundle has an ad-hoc signature and uses the native Keychain. Keep the Nix result available: the bundle loads GStreamer from the Nix store. The build includes no publisher credentials. For Telegram, enter your API ID and hash in Advanced.
+
+To sign a local copy with your own certificate, run `security find-identity -v -p codesigning`. Copy the 40-character fingerprint into `.env` as `MACOS_SIGNING_IDENTITY=...`. Run `scripts/nix-build-macos.sh` and then `open dist/Thinwire.app`. Keep `dist/nix-result` so Nix retains the libraries. The script signs both helpers and the app with your Keychain key. This local build has no hardened runtime, secure timestamp, or notarization.
+
+### Nix development shell
 
 ```bash
 nix develop --command scripts/lint.sh

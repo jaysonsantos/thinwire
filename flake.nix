@@ -10,30 +10,28 @@
         "x86_64-linux"
         "aarch64-linux"
         "aarch64-darwin"
-        "x86_64-darwin"
       ];
-    in
-    {
-      devShells = forAllSystems (
+      perSystem = forAllSystems (
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          guiLibs = pkgs.lib.optionals pkgs.stdenv.isLinux [
+          isLinux = pkgs.stdenv.hostPlatform.isLinux;
+          guiLibs = pkgs.lib.optionals isLinux [
             pkgs.libGL
             # `fontique` opens it at run time, for the fonts of the system.
             pkgs.fontconfig.lib
             pkgs.libxkbcommon
             pkgs.vulkan-loader
             pkgs.wayland
-            pkgs.xorg.libX11
-            pkgs.xorg.libXcursor
-            pkgs.xorg.libXi
-            pkgs.xorg.libXrandr
+            pkgs.libx11
+            pkgs.libxcursor
+            pkgs.libxi
+            pkgs.libxrandr
           ];
           # Static TDLib (`telegram-tdlib`) links and loads the LLVM C++ runtime.
-          cxxLibs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.llvmPackages.libcxx ];
+          cxxLibs = pkgs.lib.optionals isLinux [ pkgs.llvmPackages.libcxx ];
           # rodio's output device (cpal) links ALSA for in-app voice notes.
-          audioLibs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.alsa-lib ];
+          audioLibs = pkgs.lib.optionals isLinux [ pkgs.alsa-lib ];
           # In-app video (feature `video`, ADR 0015). The dev shell has the
           # libav plugin for H.264, H.265, and VP9. A release ships only LGPL
           # parts and the decoders of the platform.
@@ -47,10 +45,15 @@
           ];
           # Nix libglvnd does not see host GL drivers on non-NixOS Linux.
           # Point it at nixpkgs mesa (AMD / Intel). NVIDIA hosts need nixGL.
-          glDrivers = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.mesa ];
+          glDrivers = pkgs.lib.optionals isLinux [ pkgs.mesa ];
+          pluginPath = pkgs.lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstLibs;
+          buildInputs = cxxLibs ++ audioLibs ++ gstLibs;
         in
         {
-          default = pkgs.mkShell (
+          package = pkgs.callPackage ./package.nix {
+            inherit buildInputs guiLibs pluginPath;
+          };
+          shell = pkgs.mkShell (
             {
               packages = [
                 pkgs.cargo
@@ -81,7 +84,7 @@
                 pkgs.editorconfig-checker
               ]
               ++ guiLibs;
-              buildInputs = cxxLibs ++ audioLibs ++ gstLibs;
+              inherit buildInputs;
 
               RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
               RUST_LOG = "info";
@@ -90,9 +93,9 @@
               );
               # The app finds the GStreamer plugins of the dev shell, also when
               # it runs after `nix develop --command` returns.
-              GST_PLUGIN_SYSTEM_PATH_1_0 = pkgs.lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstLibs;
+              GST_PLUGIN_SYSTEM_PATH_1_0 = pluginPath;
             }
-            // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+            // pkgs.lib.optionalAttrs isLinux {
               __EGL_VENDOR_LIBRARY_DIRS = "${pkgs.mesa}/share/glvnd/egl_vendor.d";
               LIBGL_DRIVERS_PATH = "${pkgs.mesa}/lib/dri";
               # lavapipe: software Vulkan. Snapshot tests prefer a CPU adapter.
@@ -101,5 +104,12 @@
           );
         }
       );
+    in
+    {
+      packages = nixpkgs.lib.mapAttrs (_: p: {
+        default = p.package;
+        thinwire = p.package;
+      }) perSystem;
+      devShells = nixpkgs.lib.mapAttrs (_: p: { default = p.shell; }) perSystem;
     };
 }
