@@ -2713,6 +2713,13 @@ pub(super) fn user_id(jid: &str) -> UserId {
     UserId::new(conversation_id(jid))
 }
 
+/// The JID inside an id of [`user_id`].
+#[must_use]
+pub(super) fn user_jid(id: &UserId) -> &str {
+    let id = id.as_str();
+    id.strip_prefix(CONVERSATION_PREFIX).unwrap_or(id)
+}
+
 /// Chat JID from a conversation id. Placeholder and malformed ids return `None`.
 #[must_use]
 pub(super) fn parse_conversation_id(id: &str) -> Option<&str> {
@@ -2916,7 +2923,7 @@ pub(super) mod tests {
 
     fn sender_name(inbox: &Inbox, message: &ChatMessage) -> String {
         let id = message.sender_id.as_ref().expect("another person");
-        inbox.user(id.as_str()).name
+        inbox.user(user_jid(id)).name
     }
 
     /// A known name replaces the user part. The range covers "@" and the

@@ -596,7 +596,7 @@ mod bot_buttons {
         let message_id = format!("{conversation_id}:bot");
         built.core.apply_event(AdapterEvent::User {
             protocol,
-            person: thinwire_protocol::User::named(thinwire_protocol::UserId::new("Ada"), "Ada"),
+            user: thinwire_protocol::User::named(thinwire_protocol::UserId::new("Ada"), "Ada"),
         });
         built.core.apply_event(AdapterEvent::MessageReceived {
             message: ChatMessage {
@@ -1348,7 +1348,7 @@ mod signal_removed {
         });
         core.apply_event(AdapterEvent::User {
             protocol: ProtocolId::Signal,
-            person: thinwire_protocol::User::named(thinwire_protocol::UserId::new("Ada"), "Ada"),
+            user: thinwire_protocol::User::named(thinwire_protocol::UserId::new("Ada"), "Ada"),
         });
         core.apply_event(AdapterEvent::MessageReceived {
             message: ChatMessage {

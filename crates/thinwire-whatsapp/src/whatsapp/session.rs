@@ -1399,7 +1399,7 @@ impl Session {
         ]
         .into_iter()
         .flatten()
-        .map(|id| inbox.user(id.as_str()))
+        .map(|id| inbox.user(inbox::user_jid(id)))
         .collect()
     }
 
