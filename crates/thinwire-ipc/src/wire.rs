@@ -40,7 +40,8 @@ use crate::SecretText;
 /// Version 19 adds [`WireMessage::sender_id`] and [`WireEvent::User`].
 /// Version 20 moves the sender names from [`WireMessage`] and [`WireQuote`]
 /// to [`WireUser::name`], and adds [`WireEvent::ConversationMoved`].
-pub const PROTOCOL_VERSION: u32 = 20;
+/// Version 21 adds [`WireCommand::LoadChatPicture`].
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// One unreadable stretch on a history page.
 ///
@@ -205,6 +206,11 @@ pub enum WireCommand {
     MarkRead {
         conversation_id: String,
     },
+    /// The app shows this chat: get its picture when the helper has none or
+    /// an old one (version 21). The answer is [`WireEvent::Avatar`].
+    LoadChatPicture {
+        conversation_id: String,
+    },
     /// Send copies of messages of one chat to another chat of the same
     /// account, with their media. The helper sends a notice when it is
     /// done, or `CommandFailed`.
@@ -291,6 +297,7 @@ impl WireCommand {
             Self::SendMedia { .. } => "send_media",
             Self::ViewChat { .. } => "view_chat",
             Self::MarkRead { .. } => "mark_read",
+            Self::LoadChatPicture { .. } => "load_chat_picture",
             Self::ForwardMessages { .. } => "forward_messages",
             Self::SetAutoDownload { .. } => "set_auto_download",
             Self::DownloadVoice { .. } => "download_voice",

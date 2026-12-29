@@ -144,6 +144,11 @@ pub(crate) fn command_to_wire(
         } => WireCommand::MarkRead {
             conversation_id: conversation_id.clone(),
         },
+        AdapterCommand::LoadChatPicture {
+            conversation_id, ..
+        } => WireCommand::LoadChatPicture {
+            conversation_id: conversation_id.clone(),
+        },
         // A helper chat has no topics.
         AdapterCommand::ForwardMessages {
             from_conversation_id,
@@ -323,6 +328,10 @@ pub(crate) fn command_from_wire(
             conversation_id,
         },
         WireCommand::MarkRead { conversation_id } => AdapterCommand::MarkRead {
+            protocol,
+            conversation_id,
+        },
+        WireCommand::LoadChatPicture { conversation_id } => AdapterCommand::LoadChatPicture {
             protocol,
             conversation_id,
         },
@@ -2203,6 +2212,10 @@ mod tests {
                 conversation_id: None,
             },
             AdapterCommand::MarkRead {
+                protocol,
+                conversation_id: CHAT.into(),
+            },
+            AdapterCommand::LoadChatPicture {
                 protocol,
                 conversation_id: CHAT.into(),
             },

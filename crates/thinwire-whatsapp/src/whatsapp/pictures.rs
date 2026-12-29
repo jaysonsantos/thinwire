@@ -11,7 +11,7 @@ use std::fmt;
 
 /// The most pictures that the helper keeps. The picture with the oldest
 /// check goes first: a chat or a person in use is checked again each day.
-pub(super) const PICTURES: usize = 500;
+pub(super) const PICTURES: usize = 2000;
 
 /// A saved picture is good for this time with no question to WhatsApp.
 pub(super) const CHECK_EVERY_MS: i64 = 24 * 60 * 60 * 1000;

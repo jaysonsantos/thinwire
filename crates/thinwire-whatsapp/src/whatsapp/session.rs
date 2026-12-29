@@ -260,8 +260,9 @@ pub(super) type SubjectFuture<'a> =
 
 pub(super) type PhoneFuture<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
 
-/// Chat pictures that one run fetches: the newest chats only. A lookup for
-/// every chat at each start is a load that WhatsApp can see.
+/// Chat pictures that one link fetches with no request of the app: the
+/// newest chats only. A lookup for every chat at each start is a load that
+/// WhatsApp can see. An older chat gets its picture when the app shows it.
 const AVATAR_CHATS: usize = 50;
 
 /// Pictures of group senders that one pass asks for, and the most in one
@@ -275,6 +276,16 @@ const PHONE_ASKS: usize = 200;
 
 /// Picture lookups that run at one time.
 const AVATAR_LOOKUPS: usize = 2;
+
+/// The one queue of all picture lookups: each shown chat starts its own
+/// task, and together they must not ask more than [`AVATAR_LOOKUPS`] at once.
+struct PictureGate(Arc<tokio::sync::Semaphore>);
+
+impl Default for PictureGate {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(AVATAR_LOOKUPS)))
+    }
+}
 
 /// The answer of WhatsApp to a picture lookup.
 #[derive(Clone, PartialEq, Eq)]
@@ -435,6 +446,9 @@ struct State {
     /// The chats whose picture this link asked for. A reconnect does not
     /// ask again. A chat that later becomes one of the newest asks then.
     avatars_asked: HashSet<String>,
+    /// The chats that the app showed in this run.
+    chats_shown: HashSet<String>,
+    picture_gate: PictureGate,
     /// The version of the picture that the app has for each chat.
     avatars_sent: HashMap<String, u64>,
     /// The picture lookup of each group sender this link asked for, by JID.
@@ -593,6 +607,7 @@ impl Session {
         state.stopped = None;
         state.generation = NO_LINK;
         state.avatars_asked.clear();
+        state.chats_shown.clear();
         state.avatars_sent.clear();
         state.faces.clear();
         state.users_sent.clear();
@@ -916,8 +931,16 @@ impl Session {
         });
     }
 
-    /// After a connection: the group names, then the pictures of the
-    /// newest chats, one time for each link. A result of an old or a closed
+    /// The app shows this chat: get its picture, now or at the connection.
+    pub(super) fn chat_shown(&self, jid: &str, events: &EventTx) {
+        let mut state = self.lock();
+        if !state.closed && state.chats_shown.insert(jid.to_owned()) {
+            self.spawn_chat_details(&mut state, false, events);
+        }
+    }
+
+    /// After a connection: the group names, then the pictures of the newest
+    /// and the shown chats, one time for each link. A result of an old or a closed
     /// link is dropped.
     ///
     /// A first pairing connects before its history sync. So a history sync
@@ -931,9 +954,9 @@ impl Session {
         let generation = state.generation;
         let now = inbox::now_ms();
         let avatars: Vec<PictureAsk> = if state.connected {
-            state
-                .inbox
-                .recent_chats(AVATAR_CHATS)
+            let mut chats = state.inbox.recent_chats(AVATAR_CHATS);
+            chats.extend(state.inbox.known_chats(&state.chats_shown));
+            chats
                 .into_iter()
                 .filter(|jid| {
                     state.inbox.picture_due(jid, now) && state.avatars_asked.insert(jid.clone())
@@ -948,6 +971,7 @@ impl Session {
         }
         let session = self.clone();
         let events = events.clone();
+        let gate = state.picture_gate.0.clone();
         runtime.spawn(async move {
             if names {
                 let listed = sender.group_names().await.unwrap_or_default();
@@ -958,7 +982,6 @@ impl Session {
                     .fetch_subjects(generation, sender.as_ref(), &pending, &events)
                     .await;
             }
-            let gate = Arc::new(tokio::sync::Semaphore::new(AVATAR_LOOKUPS));
             let mut lookups = tokio::task::JoinSet::new();
             for ask in avatars {
                 let sender = sender.clone();
@@ -1169,8 +1192,8 @@ impl Session {
         let generation = state.generation;
         let session = self.clone();
         let events = events.clone();
+        let gate = state.picture_gate.0.clone();
         runtime.spawn(async move {
-            let gate = Arc::new(tokio::sync::Semaphore::new(AVATAR_LOOKUPS));
             let mut lookups = tokio::task::JoinSet::new();
             for ask in asks {
                 let sender = sender.clone();
@@ -2616,6 +2639,48 @@ mod tests {
             }
         }
         assert_eq!(pictures, 1, "one picture for the new chat, one time");
+    }
+
+    /// A chat that is not one of the newest gets its picture when the app
+    /// shows it, one time, also when the app shows it before the connection.
+    #[tokio::test]
+    async fn an_old_chat_gets_its_picture_when_the_app_shows_it() {
+        let old = |n: usize| format!("{}@lid", 9000 + n);
+        let (session, tx, mut rx) = linked();
+        let sender = Arc::new(fake::FakeSender {
+            picture: Some(crate::whatsapp::inbox::tests::PIXEL_PNG.to_vec()),
+            ..Default::default()
+        });
+        assert!(session.attach_sender(1, sender.clone()));
+        let chats = (0..AVATAR_CHATS + 3)
+            .map(|n| {
+                let time = 10_000 - i64::try_from(n).expect("small");
+                message(&old(n), &format!("m{n}"), "oi", time)
+            })
+            .collect();
+        session.apply(LinkEvent::Messages(chats), 1, &tx);
+        session.chat_shown(&old(AVATAR_CHATS), &tx);
+        session.apply(LinkEvent::Connected, 1, &tx);
+        session.chat_shown(&old(AVATAR_CHATS + 1), &tx);
+        session.chat_shown(&old(AVATAR_CHATS + 1), &tx);
+        session.chat_shown("5550@lid", &tx);
+        let mut pictures: HashMap<String, usize> = HashMap::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            if let AdapterEvent::ChatAvatar {
+                conversation_id, ..
+            } = event
+            {
+                *pictures.entry(conversation_id).or_default() += 1;
+            }
+        }
+        let count = |n: usize| pictures.get(&inbox::conversation_id(&old(n))).copied();
+        assert_eq!(count(AVATAR_CHATS), Some(1), "shown before the connection");
+        assert_eq!(count(AVATAR_CHATS + 1), Some(1), "shown after it");
+        assert_eq!(count(AVATAR_CHATS + 2), None, "not shown");
+        let asks = sender.picture_asks.lock().expect("asks");
+        assert!(!asks.iter().any(|jid| jid == "5550@lid"), "no such chat");
     }
 
     /// A mentioned LID asks the device store for its phone JID. The open

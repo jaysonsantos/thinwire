@@ -1257,6 +1257,15 @@ impl Inbox {
             .collect()
     }
 
+    /// The chats of `jids` that the inbox has, each under its id of now: a
+    /// phone chat can have joined its LID chat.
+    pub(super) fn known_chats(&self, jids: &std::collections::HashSet<String>) -> Vec<String> {
+        jids.iter()
+            .map(|jid| self.chat_key(jid))
+            .filter(|jid| is_inbox_chat(jid) && self.chats.contains_key(jid))
+            .collect()
+    }
+
     /// The subject of a group from the server. A known chat gets it and
     /// comes again. A group with no chat here is not added.
     pub(super) fn set_group_name(&mut self, jid: &str, name: &str) -> Option<AdapterEvent> {

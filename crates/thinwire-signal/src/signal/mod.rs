@@ -842,6 +842,18 @@ impl ProtocolAdapter for SignalAdapter {
                 let _ = conversation_id;
                 Ok(())
             }
+            AdapterCommand::LoadChatPicture {
+                protocol: ProtocolId::Signal,
+                conversation_id,
+            } => {
+                #[cfg(feature = "signal-local")]
+                if let Engine::Live(session) = &self.engine {
+                    session.chat_shown(conversation_id);
+                }
+                #[cfg(not(feature = "signal-local"))]
+                let _ = conversation_id;
+                Ok(())
+            }
             AdapterCommand::DownloadVoice {
                 protocol: ProtocolId::Signal,
                 file_id,
