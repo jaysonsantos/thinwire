@@ -594,12 +594,18 @@ mod bot_buttons {
             (last.protocol, last.conversation_id.clone())
         };
         let message_id = format!("{conversation_id}:bot");
+        built.core.apply_event(AdapterEvent::Person {
+            protocol,
+            person: thinwire_protocol::Person::named(
+                thinwire_protocol::PersonId::new("Ada"),
+                "Ada",
+            ),
+        });
         built.core.apply_event(AdapterEvent::MessageReceived {
             message: ChatMessage {
                 protocol,
                 conversation_id: conversation_id.clone(),
                 id: message_id.clone(),
-                sender: "Ada".into(),
                 body: "Which language do you want?".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -616,7 +622,7 @@ mod bot_buttons {
                 reply_to: None,
                 edited: false,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
                 keyboard: Some(MessageKeyboard {
                     rows: vec![
                         vec![callback("German"), callback("English")],
@@ -1343,12 +1349,18 @@ mod signal_removed {
                 avatar: Default::default(),
             },
         });
+        core.apply_event(AdapterEvent::Person {
+            protocol: ProtocolId::Signal,
+            person: thinwire_protocol::Person::named(
+                thinwire_protocol::PersonId::new("Ada"),
+                "Ada",
+            ),
+        });
         core.apply_event(AdapterEvent::MessageReceived {
             message: ChatMessage {
                 protocol: ProtocolId::Signal,
                 conversation_id: "signal:ada".into(),
                 id: "signal:ada:1".into(),
-                sender: "Ada".into(),
                 body: "kept".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -1366,7 +1378,7 @@ mod signal_removed {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         core.dispatch(Intent::SelectConversation {

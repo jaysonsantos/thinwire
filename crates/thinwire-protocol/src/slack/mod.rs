@@ -172,7 +172,6 @@ impl SlackAdapter {
                 protocol: ProtocolId::Slack,
                 conversation_id: "slack:example-channel".into(),
                 id: "slack:example-channel:1".into(),
-                sender: "thinwire".into(),
                 body: "Slack is a supported OAuth / workspace-app goal. This pane is placeholder data; no workspace token is stored.".into(),
                 outbound: false,
                 delivery: Delivery::Sent,

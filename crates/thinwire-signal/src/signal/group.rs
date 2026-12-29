@@ -150,7 +150,6 @@ mod tests {
             protocol,
             conversation_id: id.clone(),
             id: "1000".into(),
-            sender: "Ada".into(),
             body: "hi".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -168,7 +167,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         };
         let commands = [
             AdapterCommand::Connect { protocol },

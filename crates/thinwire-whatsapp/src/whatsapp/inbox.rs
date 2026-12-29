@@ -35,7 +35,6 @@ pub(super) const OPEN_CHAT_MESSAGES: usize = 50;
 pub(super) const CHAT_PAGE: usize = 200;
 
 const PREVIEW_CHARS: usize = 80;
-const OUTBOUND_SENDER: &str = "You";
 const GROUP_SERVER: &str = "@g.us";
 const PENDING_PREFIX: &str = "pending:";
 const STATUS_BROADCAST: &str = "status@broadcast";
@@ -406,11 +405,13 @@ enum MediaState {
     Failed(u8),
 }
 
-/// A person who sends in the open group.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct GroupPerson {
+/// What the inbox knows about one person.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct KnownPerson {
     /// The id on the messages of that person: the LID when it is known.
     pub id: String,
+    /// The name to show: never the raw JID.
+    pub name: String,
     /// The other JID of that person: a picture can be there only.
     pub other: Option<String>,
     /// Not in the address book, with a name of their own choice.
@@ -2267,15 +2268,14 @@ impl Inbox {
         })
     }
 
-    /// The quote of a reply for the app: the name of its sender, as for a
+    /// The quote of a reply for the app: the id of its sender, as for a
     /// sender of a row, and its text.
     fn reply_quote(&self, quote: &Quote) -> thinwire_protocol::ReplyQuote {
-        let sender = quote.sender_jid.as_deref().map_or_else(String::new, |jid| {
-            self.person_name(jid)
-                .unwrap_or_else(|| self.fallback_label(jid))
-        });
         thinwire_protocol::ReplyQuote {
-            sender,
+            sender_id: quote
+                .sender_jid
+                .as_deref()
+                .map(|jid| PersonId::new(self.person_id(jid))),
             text: quote.text.clone(),
         }
     }
@@ -2496,21 +2496,6 @@ impl Inbox {
         rows
     }
 
-    /// The name of the sender of an inbound message: the same rule for each
-    /// row, so every row of a person has one name.
-    fn sender_label(&self, message: &WaMessage) -> String {
-        let jid = message.sender();
-        self.person_name(jid)
-            .or_else(|| {
-                message
-                    .sender_name
-                    .as_ref()
-                    .filter(|name| !name.trim().is_empty())
-                    .cloned()
-            })
-            .unwrap_or_else(|| self.fallback_label(jid))
-    }
-
     /// The person is not in the address book and has a name of their own
     /// choice. A person with no name shows the number already.
     fn is_unsaved(&self, jid: &str) -> bool {
@@ -2529,9 +2514,25 @@ impl Inbox {
         self.lids.get(jid).map_or(jid, String::as_str)
     }
 
+    /// What the inbox knows about the person of `jid`: one of their JIDs.
+    pub(super) fn person(&self, jid: &str) -> KnownPerson {
+        let id = self.person_id(jid);
+        let other = self.alt_jid(id).map(str::to_owned);
+        let phone = phone_label(id).or_else(|| other.as_deref().and_then(phone_label));
+        KnownPerson {
+            id: id.to_owned(),
+            name: self
+                .person_name(jid)
+                .unwrap_or_else(|| self.fallback_label(jid)),
+            other,
+            unsaved: self.is_unsaved(jid),
+            phone,
+        }
+    }
+
     /// The people who send in the open group, each one time, newest first.
     /// Empty for a one-to-one chat.
-    pub(super) fn open_group_people(&self) -> Vec<GroupPerson> {
+    pub(super) fn open_group_people(&self) -> Vec<KnownPerson> {
         let Some(record) = self
             .open
             .as_deref()
@@ -2548,17 +2549,7 @@ impl Inbox {
             .filter(|row| !row.from_me)
             .map(WaMessage::sender)
             .filter(|jid| !is_group(jid) && seen.insert(self.person_id(jid)))
-            .map(|jid| {
-                let id = self.person_id(jid);
-                let other = self.alt_jid(id).map(str::to_owned);
-                let phone = phone_label(id).or_else(|| other.as_deref().and_then(phone_label));
-                GroupPerson {
-                    id: id.to_owned(),
-                    other,
-                    unsaved: self.is_unsaved(jid),
-                    phone,
-                }
-            })
+            .map(|jid| self.person(jid))
             .collect()
     }
 
@@ -2596,11 +2587,6 @@ impl Inbox {
     }
 
     fn chat_message(&self, message: &WaMessage, arrival: Arrival) -> ChatMessage {
-        let sender = if message.from_me {
-            OUTBOUND_SENDER.to_string()
-        } else {
-            self.sender_label(message)
-        };
         let failed = self
             .chats
             .get(&message.chat_jid)
@@ -2672,7 +2658,6 @@ impl Inbox {
             protocol: ProtocolId::WhatsApp,
             conversation_id: conversation_id(&message.chat_jid),
             id: message.id.clone(),
-            sender,
             body,
             outbound: message.from_me,
             delivery,
@@ -2703,8 +2688,7 @@ impl Inbox {
                 .as_ref()
                 .map(Link::preview)
                 .filter(|card| !card.is_empty()),
-            sender_id: (!message.from_me && is_group(&message.chat_jid))
-                .then(|| PersonId::new(self.person_id(message.sender()))),
+            sender_id: (!message.from_me).then(|| PersonId::new(self.person_id(message.sender()))),
         }
     }
 }
@@ -2833,14 +2817,18 @@ fn remember_name(names: &mut HashMap<String, String>, message: &WaMessage) -> bo
     if message.from_me {
         return false;
     }
-    let (Some(jid), Some(name)) = (&message.sender_jid, &message.sender_name) else {
+    let Some(name) = &message.sender_name else {
         return false;
     };
+    let jid = message.sender();
+    if is_group(jid) {
+        return false;
+    }
     let name = name.trim();
     if name.is_empty() {
         return false;
     }
-    names.insert(jid.clone(), name.to_string()).as_deref() != Some(name)
+    names.insert(jid.to_owned(), name.to_string()).as_deref() != Some(name)
 }
 
 /// Put `message` in its place by time. `true`: the cap dropped an older row,
@@ -2920,6 +2908,11 @@ pub(super) mod tests {
             .collect()
     }
 
+    fn sender_name(inbox: &Inbox, message: &ChatMessage) -> String {
+        let id = message.sender_id.as_ref().expect("another person");
+        inbox.person(id.as_str()).name
+    }
+
     /// A known name replaces the user part. The range covers "@" and the
     /// name. A mention with no known name keeps its text and its range.
     /// A group sender with no address-book name has the mark and the phone
@@ -2935,7 +2928,7 @@ pub(super) mod tests {
         row.sender_name = None;
         let events = inbox.apply_messages(vec![row.clone()]);
         let shown = received_id(&events, "m1").expect("a row");
-        assert_eq!(shown.sender, "WhatsApp user 2019");
+        assert_eq!(sender_name(&inbox, &shown), "WhatsApp user 2019");
         assert_eq!(shown.sender_id, Some(PersonId::new(ANA_LID)));
         assert!(!inbox.open_group_people()[0].unsaved, "no name to mark");
 
@@ -2945,7 +2938,7 @@ pub(super) mod tests {
         let events = inbox.apply_messages(vec![row]);
         for id in ["m1", "m2"] {
             let shown = received_id(&events, id).expect("a row");
-            assert_eq!(shown.sender, "Lena");
+            assert_eq!(sender_name(&inbox, &shown), "Lena");
         }
 
         let person = inbox.open_group_people().remove(0);
@@ -2961,7 +2954,7 @@ pub(super) mod tests {
         let shown = received_id(&events, "m3").expect("a row");
         assert_eq!(shown.sender_id, Some(PersonId::new(ANA_LID)));
         let people = inbox.open_group_people();
-        assert_eq!(people.len(), 1, "one person: {people:?}");
+        assert_eq!(people.len(), 1, "one person");
         assert_eq!(people[0].phone.as_deref(), Some("+1 212-555-0142"));
         assert!(people[0].unsaved);
 
@@ -2973,7 +2966,7 @@ pub(super) mod tests {
             phone: None,
         }]);
         let shown = received_id(&events, "m1").expect("the row comes again");
-        assert_eq!(shown.sender, "Lena Example");
+        assert_eq!(sender_name(&inbox, &shown), "Lena Example");
         assert!(!inbox.open_group_people()[0].unsaved);
     }
 
@@ -3917,7 +3910,7 @@ pub(super) mod tests {
         let rows = upserts(&events);
         assert_eq!(rows[0].id, conversation_id(ANA_LID));
         assert_eq!(rows[0].title, "Ana");
-        assert_eq!(rows_of(&events)[0].sender, "Ana");
+        assert_eq!(sender_name(&inbox, &rows_of(&events)[0]), "Ana");
 
         let mut inbox = Inbox::default();
         let _ = inbox.apply_messages(vec![live_from(ANA_LID, "l1", Some("Bia"), None)]);
@@ -3963,7 +3956,7 @@ pub(super) mod tests {
             sender_jid: Some(ANA_LID.into()),
             ..message(GROUP, "g1", "hi all", 11)
         }]);
-        assert_eq!(rows_of(&group)[0].sender, "Ana Maria");
+        assert_eq!(sender_name(&inbox, &rows_of(&group)[0]), "Ana Maria");
 
         let rows = inbox.apply_contacts(vec![WaContact {
             jid: ANA_LID.into(),
@@ -4127,7 +4120,7 @@ pub(super) mod tests {
         match shown {
             AdapterEvent::MessageReceived { message } => {
                 assert!(message.outbound);
-                assert_eq!(message.sender, "You");
+                assert_eq!(message.sender_id, None);
                 assert_eq!(message.id, pending);
             }
             other => panic!("unexpected {other:?}"),

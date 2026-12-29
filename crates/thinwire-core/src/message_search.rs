@@ -176,10 +176,10 @@ mod tests {
 
     fn found(id: &str, sent_at: i64) -> FoundMessage {
         FoundMessage {
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             conversation_id: "telegram:1".into(),
             message_id: id.into(),
             topic: None,
-            sender: "Ada".into(),
             outbound: false,
             sent_at,
             text: "tea".into(),

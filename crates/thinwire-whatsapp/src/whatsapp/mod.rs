@@ -429,9 +429,8 @@ impl WhatsAppAdapter {
 
     /// The first chat-list page (connect, Refresh while connected).
     fn load_chats(&self, events: &EventTx) {
-        for event in self.session.with_inbox(inbox::Inbox::chat_page) {
-            let _ = events.send(event);
-        }
+        let page = self.session.with_inbox(inbox::Inbox::chat_page);
+        self.session.send_rows(page, events);
     }
 
     /// The next chat-list page (`LoadChats`: "load another page"). After the
@@ -465,9 +464,7 @@ impl WhatsAppAdapter {
             .session
             .with_inbox(|inbox| inbox.open_chat(jid))
             .ok_or_else(|| unavailable(UNKNOWN_CHAT))?;
-        for event in &opened {
-            let _ = events.send(event.clone());
-        }
+        self.session.send_rows(opened.clone(), events);
         // The rows go first. A sticker image comes later with its row.
         self.session.fetch_media(&opened, events);
         self.session.chat_opened(events);
@@ -502,11 +499,9 @@ impl WhatsAppAdapter {
                 .unwrap_or(shown);
             (pending, shown, upsert, quote)
         });
-        let _ = events.send(shown);
         // The sidebar preview and order come from the chat upsert.
-        if let Some(upsert) = upsert {
-            let _ = events.send(upsert);
-        }
+        let rows = std::iter::once(shown).chain(upsert).collect();
+        self.session.send_rows(rows, events);
         // SendAccepted or SendRejected comes with the network result.
         let answer = session::SendRequest {
             conversation_id: conversation_id.to_string(),
@@ -640,9 +635,7 @@ impl WhatsAppAdapter {
                 sent += 1;
                 let rows =
                     session.with_inbox(|inbox| inbox.record_forward(&to, source, id, unix_now()));
-                for row in rows {
-                    let _ = events.send(row);
-                }
+                session.send_rows(rows, &events);
             }
             match forward_notice(sent, total) {
                 Some(text) => {
@@ -688,9 +681,7 @@ impl WhatsAppAdapter {
                 emoji: emoji.clone(),
             }])
         });
-        for row in rows {
-            let _ = events.send(row);
-        }
+        self.session.send_rows(rows, events);
         let events = events.clone();
         let conversation_id = conversation_id.to_string();
         tokio::spawn(async move {
@@ -727,10 +718,8 @@ impl WhatsAppAdapter {
             inbox.mark_media_send(&jid, &begun.0);
             begun
         });
-        let _ = events.send(shown);
-        if let Some(upsert) = upsert {
-            let _ = events.send(upsert);
-        }
+        let rows = std::iter::once(shown).chain(upsert).collect();
+        self.session.send_rows(rows, events);
         let answer = session::SendRequest {
             conversation_id: conversation_id.to_string(),
             request,
@@ -786,9 +775,7 @@ impl WhatsAppAdapter {
         if needs_phone && self.ask_for_older(conversation_id, before, &page, events) {
             return;
         }
-        for event in &page.events {
-            let _ = events.send(event.clone());
-        }
+        self.session.send_rows(page.events.clone(), events);
         self.session.fetch_media(&page.events, events);
         let more = if needs_phone {
             true
@@ -880,7 +867,7 @@ impl WhatsAppAdapter {
             emit_send_rejected(events, ProtocolId::WhatsApp, conversation_id, request);
             return;
         };
-        let _ = events.send(event);
+        self.session.send_rows(vec![event], events);
         let answer = session::SendRequest {
             conversation_id: conversation_id.to_string(),
             request,

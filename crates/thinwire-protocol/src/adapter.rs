@@ -367,8 +367,9 @@ impl Reaction {
 /// shows no name and no text.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct ReplyQuote {
-    /// The sender name. Empty when the protocol gave no sender.
-    pub sender: String,
+    /// The person who wrote the replied message. `None` when the protocol
+    /// gave no sender.
+    pub sender_id: Option<PersonId>,
     pub text: String,
 }
 
@@ -1270,16 +1271,11 @@ pub enum AdapterEvent {
         message_id: String,
         reactions: Vec<Reaction>,
     },
-    /// The picture of a person who sends in a group chat (2026-12-10). The
-    /// thread shows it beside the messages of that person. The sender is
-    /// the name that the messages of that person have.
-    SenderAvatar {
-        protocol: ProtocolId,
-        conversation_id: String,
-        picture: SenderPicture,
-    },
-    /// A person who sends in a group chat, or a change of that person. It
-    /// replaces what the protocol sent before for the same id.
+    /// A person who sends messages, or a change of that person: the name,
+    /// the picture, and the phone number. It replaces what the protocol sent
+    /// before for the same id. It comes before the first event that has the
+    /// id of that person (a message, a quote, a search result, or a typing
+    /// state), so the shell always knows the name.
     Person {
         protocol: ProtocolId,
         person: Person,
@@ -1377,15 +1373,13 @@ pub enum AdapterEvent {
         protocol: ProtocolId,
     },
     /// A person started (`typing: true`) or stopped typing in a chat, or in
-    /// one topic of a chat. `sender_id` tells one person from another.
-    /// `sender` is the name to show. The core shows the person as typing
-    /// for some seconds after the last event (#510).
+    /// one topic of a chat. The core shows the person as typing for some
+    /// seconds after the last event (#510).
     Typing {
         protocol: ProtocolId,
         conversation_id: String,
         topic: Option<MessageTopic>,
-        sender_id: String,
-        sender: String,
+        sender_id: PersonId,
         typing: bool,
     },
     /// The state of a call now (ADR 0019).
@@ -1543,7 +1537,6 @@ impl AdapterEvent {
             | Self::ChatStatus { protocol, .. }
             | Self::Call { protocol, .. }
             | Self::ChatMembers { protocol, .. }
-            | Self::SenderAvatar { protocol, .. }
             | Self::Person { protocol, .. }
             | Self::MessagesFound { protocol, .. }
             | Self::OlderHistoryLoaded { protocol, .. }
@@ -1630,7 +1623,6 @@ impl AdapterEvent {
             | Self::ChatStatus { protocol, .. }
             | Self::Call { protocol, .. }
             | Self::ChatMembers { protocol, .. }
-            | Self::SenderAvatar { protocol, .. }
             | Self::Person { protocol, .. }
             | Self::MessagesFound { protocol, .. }
             | Self::HistoryLoaded { protocol, .. }
@@ -1783,24 +1775,6 @@ impl ChatMember {
     }
 }
 
-/// The picture of one sender of a group chat: the name on the messages of
-/// that person, and the picture. `Debug` does not show the name.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SenderPicture {
-    /// The sender name, as on [`ChatMessage::sender`].
-    pub sender: String,
-    pub avatar: crate::media::ChatAvatar,
-}
-
-impl std::fmt::Debug for SenderPicture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SenderPicture")
-            .field("file_id", &self.avatar.file_id)
-            .field("accent", &self.avatar.accent)
-            .finish_non_exhaustive()
-    }
-}
-
 /// The text of a message search. `Debug` does not show it: a log line or a
 /// panic text must not have what the user typed.
 #[derive(Clone, PartialEq, Eq)]
@@ -1840,8 +1814,8 @@ pub struct FoundMessage {
     pub message_id: String,
     /// The forum topic or bot thread of the message, as on a `ChatMessage`.
     pub topic: Option<MessageTopic>,
-    /// The name of the sender, as on a `ChatMessage`.
-    pub sender: String,
+    /// The sender, as on a `ChatMessage`.
+    pub sender_id: Option<PersonId>,
     pub outbound: bool,
     /// Unix seconds when the message was sent. Zero when unknown.
     pub sent_at: i64,
@@ -2083,7 +2057,6 @@ pub struct ChatMessage {
     pub protocol: ProtocolId,
     pub conversation_id: String,
     pub id: String,
-    pub sender: String,
     pub body: String,
     pub outbound: bool,
     pub delivery: Delivery,
@@ -2118,13 +2091,14 @@ pub struct ChatMessage {
     pub keyboard: Option<crate::keyboard::MessageKeyboard>,
     /// The preview card of a web link, as the protocol sent it.
     pub link_preview: Option<crate::link_preview::LinkPreview>,
-    /// The id of the sender in the protocol, so two people with one name are
-    /// two people. [`AdapterEvent::Person`] has more about that person.
-    /// `None` when the protocol gives no id.
+    /// The person who sent the message. [`AdapterEvent::Person`] has the name
+    /// and the picture. `None` for a message of this account.
     pub sender_id: Option<PersonId>,
 }
 
-/// The id of a person in the protocol: the LID for WhatsApp. `Debug` does not
+/// The id of a person in the protocol. Two people with one name have two ids.
+/// When a one-to-one chat with a person has a known id, the person has the
+/// id of that chat (Telegram, Signal). WhatsApp has the LID. `Debug` does not
 /// show it.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PersonId(String);
@@ -2147,18 +2121,35 @@ impl fmt::Debug for PersonId {
     }
 }
 
-/// What the protocol knows about a person who sends in a group chat. The
-/// name stays on each message. `Debug` shows no id and no phone number.
+/// What the protocol knows about a person who sends messages. A bot, a
+/// webhook, and a channel that sends in a group are people here too. `Debug`
+/// shows no id, no name, and no phone number.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Person {
     /// The same id as [`ChatMessage::sender_id`].
     pub id: PersonId,
+    /// The name to show.
+    pub name: String,
     /// The person is not in the address book of the user: the name is their
     /// own choice, so the shell marks it.
     pub unsaved: bool,
     /// The phone number, ready to show.
     pub phone: Option<String>,
     pub avatar: crate::media::ChatAvatar,
+}
+
+impl Person {
+    /// A person with a name, and nothing else.
+    #[must_use]
+    pub fn named(id: PersonId, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            unsaved: false,
+            phone: None,
+            avatar: crate::media::ChatAvatar::default(),
+        }
+    }
 }
 
 impl fmt::Debug for Person {
@@ -2255,6 +2246,10 @@ pub fn emit_conversation(events: &EventTx, conversation: Conversation) {
 #[cfg_attr(not(feature = "telegram-tdlib"), allow(dead_code))]
 pub(crate) fn emit_topic(events: &EventTx, topic: ChatTopic) {
     let _ = events.send(AdapterEvent::TopicUpsert { topic });
+}
+
+pub fn emit_person(events: &EventTx, protocol: ProtocolId, person: Person) {
+    let _ = events.send(AdapterEvent::Person { protocol, person });
 }
 
 pub fn emit_message(events: &EventTx, message: ChatMessage) {
@@ -2775,7 +2770,6 @@ mod account_tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:1".into(),
             id: "telegram:1:1".into(),
-            sender: "Ana".into(),
             body: "hi".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -2793,7 +2787,7 @@ mod account_tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(crate::PersonId::new("Ana")),
         };
         let AdapterEvent::MessageReplaced {
             protocol, message, ..
@@ -2831,10 +2825,10 @@ mod search_tests {
 
     fn found(text: &str) -> FoundMessage {
         FoundMessage {
+            sender_id: Some(crate::PersonId::new("sender-fixture-d1")),
             conversation_id: "chat-fixture-5c2".into(),
             message_id: "message-fixture-88a".into(),
             topic: None,
-            sender: "sender-fixture-d1".into(),
             outbound: false,
             sent_at: 1,
             text: text.into(),

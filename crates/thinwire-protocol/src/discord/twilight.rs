@@ -258,6 +258,7 @@ fn message_summary(message: Message) -> MessageSummary {
     MessageSummary {
         id: message.id.get(),
         author_id: message.author.id.get(),
+        webhook: message.webhook_id.is_some(),
         author,
         content: message.content,
         images,

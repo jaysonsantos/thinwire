@@ -249,7 +249,6 @@ impl ProtocolAdapter for FakeClient {
                         protocol,
                         conversation_id: conversation_id.clone(),
                         id: format!("sent:{request}"),
-                        sender: "me".into(),
                         body,
                         outbound: true,
                         delivery: Delivery::Sent,

@@ -864,7 +864,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:1".into(),
             id: id.into(),
-            sender: "Ada".into(),
             body: "Voice message".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -882,7 +881,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         }
     }
 

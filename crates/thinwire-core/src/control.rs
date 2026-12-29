@@ -583,11 +583,14 @@ fn messages(view: &View<'_>, account: &str, chat: &str, limit: Option<u32>) -> R
     let skip = rows.len().saturating_sub(row_count(limit));
     Reply::Messages {
         loaded: true,
-        messages: rows[skip..].iter().map(message_info).collect(),
+        messages: rows[skip..]
+            .iter()
+            .map(|row| message_info(row, view.sender_name(row)))
+            .collect(),
     }
 }
 
-fn message_info(row: &ChatMessage) -> MessageInfo {
+fn message_info(row: &ChatMessage, sender: &str) -> MessageInfo {
     let media = if row.video.is_some() {
         Some("video")
     } else if row.photo.is_some() {
@@ -607,7 +610,7 @@ fn message_info(row: &ChatMessage) -> MessageInfo {
     });
     MessageInfo {
         id: row.id.clone(),
-        sender: row.sender.clone(),
+        sender: sender.to_owned(),
         text: row.body.clone(),
         outbound: row.outbound,
         sent_at: row.sent_at,

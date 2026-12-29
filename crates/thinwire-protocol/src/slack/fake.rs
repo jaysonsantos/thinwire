@@ -489,6 +489,18 @@ impl Harness {
         }
     }
 
+    /// The name that the app shows for the sender of `message`.
+    fn sender_name(&self, message: &ChatMessage) -> &str {
+        let id = message.sender_id.as_ref().expect("a sender");
+        self.seen
+            .iter()
+            .find_map(|event| match event {
+                AdapterEvent::Person { person, .. } if person.id == *id => Some(&*person.name),
+                _ => None,
+            })
+            .expect("the person comes before the message")
+    }
+
     async fn message(&mut self, body: &str) -> ChatMessage {
         match self
             .until(body, |event| {
@@ -1677,7 +1689,7 @@ async fn history_is_oldest_first_with_names_and_the_app_as_outbound() {
         conversation_id: "slack:C1".into(),
     });
     let first = h.message("first").await;
-    assert_eq!(first.sender, "Ana");
+    assert_eq!(h.sender_name(&first), "Ana");
     assert!(!first.outbound);
     assert_eq!(first.id, "slack:C1:1700000001000100");
     let second = h.message("second, from the app").await;
@@ -2305,7 +2317,7 @@ async fn send_posts_as_the_app_and_shows_the_sent_message() {
     });
     let sent = h.message("hello from thinwire").await;
     assert!(sent.outbound);
-    assert_eq!(sent.sender, "thinwire");
+    assert_eq!(sent.sender_id, None);
     assert_eq!(
         h.api.with(|state| state.posted.clone()),
         [("C1".to_string(), "hello from thinwire".to_string())]
@@ -2749,7 +2761,7 @@ async fn socket_mode_messages_update_preview_and_unread_and_stop_on_disconnect()
         "live hello",
     )));
     let live = h.message("live hello").await;
-    assert_eq!(live.sender, "Ana");
+    assert_eq!(h.sender_name(&live), "Ana");
     let row = h
         .until("updated row", |event| {
             matches!(event, AdapterEvent::ConversationUpsert { conversation } if conversation.preview == "live hello")
@@ -3137,7 +3149,7 @@ async fn failed_user_lookup_is_not_cached() {
         conversation_id: "slack:D1".into(),
     });
     let message = h.message("dm hello").await;
-    assert_eq!(message.sender, "Ana");
+    assert_eq!(h.sender_name(&message), "Ana");
     let lookups = h.api.with(|state| {
         state
             .calls

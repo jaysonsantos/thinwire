@@ -45,7 +45,7 @@ use crate::adapter::{
     Delivery, EventTx, ProtocolId, emit_account, emit_chat_list_loaded, emit_command_failed,
     emit_conversation, emit_conversation_removed, emit_history_loaded, emit_message,
     emit_message_delivery, emit_message_replaced, emit_notice, emit_older_history_loaded,
-    emit_send_accepted, emit_send_rejected, emit_status, emit_stopped,
+    emit_person, emit_send_accepted, emit_send_rejected, emit_status, emit_stopped,
 };
 use crate::clip::{Clip, ClipKind};
 
@@ -990,6 +990,13 @@ impl Owner {
                     .insert(super::inbox::video_file_id(message.id), video.url.clone());
             }
         }
+        for message in messages.iter().filter(|row| row.author_id != bot_id) {
+            emit_person(
+                &self.events,
+                ProtocolId::Discord,
+                super::inbox::author(message),
+            );
+        }
         let mut rows: Vec<ChatMessage> = messages
             .iter()
             .rev()
@@ -1684,7 +1691,6 @@ impl Owner {
                         protocol: ProtocolId::Discord,
                         conversation_id: conversation_id.clone(),
                         id: message_id.clone(),
-                        sender: "bot".into(),
                         body: body.clone(),
                         outbound: true,
                         delivery: Delivery::Pending,
@@ -1732,7 +1738,6 @@ impl Owner {
                         protocol: ProtocolId::Discord,
                         conversation_id: conversation_id.clone(),
                         id: message_id.clone(),
-                        sender: "bot".into(),
                         body: shown,
                         outbound: true,
                         delivery: Delivery::Pending,

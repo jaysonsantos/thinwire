@@ -866,7 +866,7 @@ pub struct Snapshot {
     /// The people of each group chat whose protocol sent them, for the name
     /// completion after "@" in the compose field.
     chat_members: HashMap<(ProtocolId, String), Vec<thinwire_protocol::ChatMember>>,
-    /// The people who send in group chats, by their id in the protocol
+    /// The people who send messages, by their id in the protocol
     /// (`AdapterEvent::Person`).
     people: HashMap<(ProtocolId, thinwire_protocol::PersonId), thinwire_protocol::Person>,
     /// The chats whose people this session already asked for.
@@ -909,9 +909,6 @@ pub struct Snapshot {
     api_source: TelegramApiSource,
     /// Telegram photo downloads in flight, keyed by protocol and file id.
     photo_downloads: HashSet<(ProtocolId, i32)>,
-    /// The picture of each sender of a group chat, by account, chat, and
-    /// sender name (`AdapterEvent::SenderAvatar`, 2026-12-10).
-    sender_avatars: HashMap<(ProtocolId, String, String), thinwire_protocol::ChatAvatar>,
     file_downloads: HashSet<(ProtocolId, i32)>,
     /// Video downloads in flight, keyed by protocol and file id: a Play and
     /// an automatic download ask one time.
@@ -1268,6 +1265,9 @@ impl std::fmt::Debug for ChatFindHit {
     }
 }
 
+/// The name of a sender that no [`AdapterEvent::Person`] named.
+pub const UNKNOWN_SENDER: &str = "Unknown sender";
+
 /// One found message and its chat.
 pub struct MessageHit<'a> {
     /// The account of the chat.
@@ -1276,6 +1276,8 @@ pub struct MessageHit<'a> {
     /// The account name, when the list has two accounts of this protocol.
     pub account: Option<String>,
     pub message: &'a FoundMessage,
+    /// The name of the sender, or "You".
+    pub sender: &'a str,
     /// One line of the text around the match.
     pub snippet: String,
 }
@@ -1284,7 +1286,11 @@ pub struct MessageHit<'a> {
 /// (upper and lower case equal), newest first, at most
 /// `FOUND_MESSAGES_LIMIT`. The search of a protocol with no server
 /// search (#514); the text around the match stays.
-fn loaded_find_hits(messages: &[ChatMessage], query: &str) -> Vec<ChatFindHit> {
+fn loaded_find_hits<'a>(
+    messages: &[ChatMessage],
+    query: &str,
+    sender: impl Fn(&ChatMessage) -> &'a str,
+) -> Vec<ChatFindHit> {
     let needle = query.to_lowercase();
     messages
         .iter()
@@ -1296,7 +1302,7 @@ fn loaded_find_hits(messages: &[ChatMessage], query: &str) -> Vec<ChatFindHit> {
             conversation_id: message.conversation_id.clone(),
             topic: message.topic,
             message_id: message.id.clone(),
-            sender: message.sender.clone(),
+            sender: sender(message).to_owned(),
             outbound: message.outbound,
             sent_at: message.sent_at,
             text: FoundMessage::cut_text(&message.body, query),
@@ -1412,7 +1418,6 @@ impl Snapshot {
             whatsapp_link_account: ProtocolId::WhatsApp,
             signal_link_account: ProtocolId::Signal,
             photo_downloads: HashSet::new(),
-            sender_avatars: HashMap::new(),
             file_downloads: HashSet::new(),
             video_downloads: HashSet::new(),
             background_media: HashSet::new(),
@@ -1816,7 +1821,9 @@ impl Snapshot {
                         message.conversation_id.clone(),
                         message.topic,
                     );
-                    self.typing.message_from(&thread, &message.sender);
+                    if let Some(sender) = &message.sender_id {
+                        self.typing.message_from(&thread, sender);
+                    }
                 }
                 let before =
                     self.delivery_of(message.protocol, &message.conversation_id, &message.id);
@@ -1930,13 +1937,11 @@ impl Snapshot {
                 conversation_id,
                 topic,
                 sender_id,
-                sender,
                 typing,
             } => {
                 let _ = self.typing.note(
                     (protocol, conversation_id, topic),
                     sender_id,
-                    sender,
                     typing,
                     Instant::now(),
                 );
@@ -2030,14 +2035,7 @@ impl Snapshot {
                 self.auth_rejection = Some(error);
             }
             AdapterEvent::TelegramSessionEnded => self.end_telegram_session(),
-            AdapterEvent::SenderAvatar {
-                protocol,
-                conversation_id,
-                picture,
-            } => self.note_sender_avatar(protocol, conversation_id, picture),
-            AdapterEvent::Person { protocol, person } => {
-                self.people.insert((protocol, person.id.clone()), person);
-            }
+            AdapterEvent::Person { protocol, person } => self.note_person(protocol, person),
             AdapterEvent::AccountEnded { protocol } => {
                 self.ended_accounts.push(protocol);
                 if protocol == ProtocolId::Signal {
@@ -3407,12 +3405,44 @@ impl Snapshot {
             .copied()
     }
 
-    /// The person who sent `message`, when the protocol gave an id and told
-    /// more about that person.
+    /// The person who sent `message`. `None` for a message of this account.
     #[must_use]
     pub fn person(&self, message: &ChatMessage) -> Option<&thinwire_protocol::Person> {
-        let id = message.sender_id.clone()?;
-        self.people.get(&(message.protocol, id))
+        self.people
+            .get(&(message.protocol, message.sender_id.clone()?))
+    }
+
+    /// The name of a person. An adapter sends the person before the first
+    /// message (ADR 0010, rule 11), so [`UNKNOWN_SENDER`] is a safety net: an
+    /// id never shows.
+    #[must_use]
+    pub fn person_name(&self, protocol: ProtocolId, id: &thinwire_protocol::PersonId) -> &str {
+        self.people
+            .get(&(protocol, id.clone()))
+            .map_or(UNKNOWN_SENDER, |person| person.name.as_str())
+    }
+
+    /// The name of the sender of a message, or "You".
+    #[must_use]
+    pub fn sender_name(&self, message: &ChatMessage) -> &str {
+        self.name_or_you(
+            message.protocol,
+            message.sender_id.as_ref(),
+            message.outbound,
+        )
+    }
+
+    fn name_or_you(
+        &self,
+        protocol: ProtocolId,
+        id: Option<&thinwire_protocol::PersonId>,
+        outbound: bool,
+    ) -> &str {
+        match id {
+            _ if outbound => "You",
+            Some(id) => self.person_name(protocol, id),
+            None => UNKNOWN_SENDER,
+        }
     }
 
     /// The people of a group chat, for the name completion after "@" in the
@@ -3464,7 +3494,13 @@ impl Snapshot {
     pub fn typing_line(&self) -> Option<String> {
         let chat = self.pane.conversation.clone()?;
         let thread = (self.pane.protocol, chat, self.pane.topic);
-        crate::typing::typing_line(&self.typing.names(&thread))
+        let names: Vec<&str> = self
+            .typing
+            .people(&thread)
+            .into_iter()
+            .map(|id| self.person_name(self.pane.protocol, id))
+            .collect();
+        crate::typing::typing_line(&names)
     }
 
     /// Add photos and videos to the tray of one thread. Another file is
@@ -4801,6 +4837,11 @@ impl Snapshot {
                     chat,
                     account: self.row_account_label(chat),
                     message,
+                    sender: self.name_or_you(
+                        *protocol,
+                        message.sender_id.as_ref(),
+                        message.outbound,
+                    ),
                     snippet: message.snippet(query),
                 })
             })
@@ -4842,7 +4883,9 @@ impl Snapshot {
                     conversation_id: message.conversation_id.clone(),
                     topic: message.topic,
                     message_id: message.message_id.clone(),
-                    sender: message.sender.clone(),
+                    sender: self
+                        .name_or_you(*protocol, message.sender_id.as_ref(), message.outbound)
+                        .to_owned(),
                     outbound: message.outbound,
                     sent_at: message.sent_at,
                     text: message.snippet(query),
@@ -4856,7 +4899,9 @@ impl Snapshot {
             }
             return ChatFindView::Empty;
         }
-        match loaded_find_hits(self.selected_messages(), query) {
+        match loaded_find_hits(self.selected_messages(), query, |message| {
+            self.sender_name(message)
+        }) {
             hits if hits.is_empty() => ChatFindView::Empty,
             hits => ChatFindView::Found(hits),
         }
@@ -7528,6 +7573,10 @@ impl Snapshot {
                 message.protocol == ProtocolId::Signal
                     && thinwire_protocol::signal_retained_slot(&message.conversation_id).is_some()
             }
+            AdapterEvent::Person { protocol, person } => {
+                *protocol == ProtocolId::Signal
+                    && thinwire_protocol::signal_retained_slot(person.id.as_str()).is_some()
+            }
             AdapterEvent::OlderHistoryLoaded {
                 protocol,
                 conversation_id,
@@ -7840,7 +7889,10 @@ impl Snapshot {
         }
         // A new session asks for the people of a chat again.
         self.chat_members.retain(|(owner, _), _| *owner != protocol);
-        self.people.retain(|(owner, _), _| *owner != protocol);
+        // The history of a previous Signal number stays, with its people.
+        self.people.retain(|(owner, id), _| {
+            *owner != protocol || thinwire_protocol::signal_retained_slot(id.as_str()).is_some()
+        });
         self.chat_keyboards
             .retain(|(owner, _), _| *owner != protocol);
         if self
@@ -8648,79 +8700,50 @@ impl Snapshot {
         });
     }
 
-    /// Store a finished download. `file` has a path or bytes.
-    /// A new sender picture. The same file keeps its download state.
-    fn note_sender_avatar(
-        &mut self,
-        protocol: ProtocolId,
-        conversation_id: String,
-        picture: thinwire_protocol::SenderPicture,
-    ) {
-        let key = (protocol, conversation_id, picture.sender);
-        let mut avatar = picture.avatar;
-        if let Some(known) = self.sender_avatars.get(&key)
-            && known.file_id == avatar.file_id
+    /// Keep a person. The same picture file keeps its download state.
+    fn note_person(&mut self, protocol: ProtocolId, mut person: thinwire_protocol::Person) {
+        let key = (protocol, person.id.clone());
+        if let Some(known) = self.people.get(&key)
+            && person.avatar.file_id.is_some()
+            && known.avatar.file_id == person.avatar.file_id
         {
-            if known.accent == avatar.accent {
-                return;
-            }
-            avatar.path.clone_from(&known.path);
-            avatar.bytes.clone_from(&known.bytes);
-            avatar.requested = known.requested;
-            avatar.failed = known.failed;
+            let accent = person.avatar.accent;
+            person.avatar.clone_from(&known.avatar);
+            person.avatar.accent = accent;
         }
-        self.sender_avatars.insert(key, avatar);
+        self.people.insert(key, person);
     }
 
-    /// The picture of a sender of a group chat. The picture that the
-    /// protocol sent goes first. Else it is the loaded photo of the
-    /// one-to-one chat of the same account with the sender name as its
-    /// title, when only one such chat has that title. WhatsApp and Signal
-    /// send no sender picture, but they send the picture of each chat.
-    /// [`Self::person`] goes first for a message with a sender id.
+    /// The picture of the sender of a message. The picture of the person goes
+    /// first. Else it is the loaded photo of the one-to-one chat with that
+    /// person: the chat has the id of the person (Telegram, Signal). The
+    /// name never finds a picture, because two people can have one name.
     #[must_use]
-    pub fn sender_avatar(
-        &self,
-        protocol: ProtocolId,
-        conversation_id: &str,
-        sender: &str,
-    ) -> Option<&thinwire_protocol::ChatAvatar> {
-        if let Some(avatar) =
-            self.sender_avatars
-                .get(&(protocol, conversation_id.to_owned(), sender.to_owned()))
-        {
-            return Some(avatar);
+    pub fn sender_avatar(&self, message: &ChatMessage) -> Option<&thinwire_protocol::ChatAvatar> {
+        let person = self.person(message)?;
+        if person.avatar.ready() || person.avatar.file_id.is_some() {
+            return Some(&person.avatar);
         }
-        if sender.is_empty() {
-            return None;
-        }
-        let mut direct = self
-            .conversations
-            .get(&protocol)?
-            .iter()
-            .filter(|row| !row.is_group && !row.placeholder && row.title == sender);
-        let row = direct.next()?;
-        if direct.next().is_some() || !row.avatar.ready() {
-            return None;
-        }
-        Some(&row.avatar)
+        self.conversation(message.protocol, person.id.as_str())
+            .map(|row| &row.avatar)
+            .filter(|avatar| avatar.ready())
+            .or(Some(&person.avatar))
     }
 
-    /// Download the photo of one sender. One request for each file.
-    pub(crate) fn load_sender_avatar(
+    /// Download the photo of one person. One request for each file.
+    pub(crate) fn load_person_avatar(
         &mut self,
         protocol: ProtocolId,
-        conversation_id: &str,
-        sender: &str,
+        person: thinwire_protocol::PersonId,
         file_id: i32,
     ) {
         if !protocol.downloads_avatar() {
             return;
         }
-        let key = (protocol, conversation_id.to_owned(), sender.to_owned());
-        let Some(avatar) = self.sender_avatars.get_mut(&key) else {
+        let Some(person) = self.people.get_mut(&(protocol, person)) else {
             return;
         };
+        let avatar = &mut person.avatar;
         if avatar.file_id != Some(file_id) || avatar.ready() || avatar.failed {
             return;
         }
@@ -8735,6 +8758,7 @@ impl Snapshot {
         });
     }
 
+    /// Store a finished download. `file` has a path or bytes.
     fn photo_ready(
         &mut self,
         protocol: ProtocolId,
@@ -8749,7 +8773,8 @@ impl Snapshot {
         );
         self.background_media.remove(&(protocol, file_id));
         self.photo_downloads.remove(&(protocol, file_id));
-        for ((owner, _, _), avatar) in &mut self.sender_avatars {
+        for ((owner, _), person) in &mut self.people {
+            let avatar = &mut person.avatar;
             if *owner != protocol || avatar.file_id != Some(file_id) {
                 continue;
             }
@@ -8857,7 +8882,8 @@ impl Snapshot {
 
     fn photo_failed(&mut self, protocol: ProtocolId, file_id: i32) {
         self.photo_downloads.remove(&(protocol, file_id));
-        for ((owner, _, _), avatar) in &mut self.sender_avatars {
+        for ((owner, _), person) in &mut self.people {
+            let avatar = &mut person.avatar;
             if *owner == protocol && avatar.file_id == Some(file_id) {
                 avatar.failed = true;
             }
@@ -11453,7 +11479,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: format!("telegram:{chat}"),
             id: format!("telegram:{chat}:{id}"),
-            sender: "Ada".into(),
             body: body.into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -11471,7 +11496,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         }
     }
 
@@ -12713,13 +12738,20 @@ mod tests {
         assert_eq!(typing_commands(&mut snapshot), [], "read-only");
     }
 
+    /// A person whose name is the id.
+    fn person(protocol: ProtocolId, name: &str) -> AdapterEvent {
+        AdapterEvent::Person {
+            protocol,
+            person: thinwire_protocol::Person::named(thinwire_protocol::PersonId::new(name), name),
+        }
+    }
+
     fn typing_event(chat: &str, topic: Option<MessageTopic>, who: &str, on: bool) -> AdapterEvent {
         AdapterEvent::Typing {
             protocol: ProtocolId::Telegram,
             conversation_id: chat.into(),
             topic,
-            sender_id: format!("user:{who}"),
-            sender: who.into(),
+            sender_id: thinwire_protocol::PersonId::new(who),
             typing: on,
         }
     }
@@ -12731,6 +12763,9 @@ mod tests {
     fn a_person_who_types_shows_over_the_open_thread() {
         let mut snapshot = telegram_chat_with_rows(&[(5, false)]);
         let forum = Some(MessageTopic::Forum(3));
+        for name in ["Ada", "Bob", "Cy", "Di"] {
+            snapshot.apply(person(ProtocolId::Telegram, name));
+        }
         snapshot.apply(typing_event("telegram:2", None, "Bob", true));
         snapshot.apply(typing_event("telegram:1", forum, "Cy", true));
         assert_eq!(snapshot.typing_line(), None);
@@ -12745,7 +12780,7 @@ mod tests {
         assert_eq!(snapshot.typing_line().as_deref(), Some("Di is typing…"));
 
         let mut message = telegram_text(1, 6, "Hello");
-        message.sender = "Di".into();
+        message.sender_id = Some(thinwire_protocol::PersonId::new("Di"));
         message.arrival = thinwire_protocol::Arrival::Live;
         snapshot.apply(typing_event("telegram:1", None, "Ada", true));
         snapshot.apply(AdapterEvent::MessageReceived { message });
@@ -14192,37 +14227,30 @@ mod tests {
         let _ = store;
     }
 
-    /// A sender picture of a group is kept by chat and name. The thread asks
-    /// for its download one time, and the file fills it (2026-12-10).
+    /// A sender with no picture of their own has the photo of the chat with
+    /// that person: the chat has the id of the person. The name does not
+    /// count.
     #[test]
     fn a_group_sender_uses_the_photo_of_the_one_to_one_chat() {
         use thinwire_protocol::{ChatAvatar, ImageBytes};
 
         let store = SecretStore::memory();
         let mut snapshot = ready_with_chats(&store);
-        let photo = ChatAvatar {
-            bytes: Some(ImageBytes::new(vec![1, 2, 3])),
-            ..ChatAvatar::default()
-        };
         let mut bibi = telegram_chat(40, "Bibi Paulino", 40);
-        bibi.avatar = photo.clone();
+        bibi.avatar.bytes = Some(ImageBytes::new(vec![1, 2, 3]));
         snapshot.apply(AdapterEvent::ConversationUpsert { conversation: bibi });
-        let shown = snapshot.sender_avatar(ProtocolId::Telegram, "telegram:-5", "Bibi Paulino");
-        assert!(shown.is_some_and(ChatAvatar::ready), "the chat photo shows");
-        assert!(
-            snapshot
-                .sender_avatar(ProtocolId::Telegram, "telegram:-5", "Other")
-                .is_none()
-        );
-        // Two chats with that name: the app cannot tell which person it is.
-        let mut twin = telegram_chat(41, "Bibi Paulino", 41);
-        twin.avatar = photo;
-        snapshot.apply(AdapterEvent::ConversationUpsert { conversation: twin });
-        assert!(
-            snapshot
-                .sender_avatar(ProtocolId::Telegram, "telegram:-5", "Bibi Paulino")
-                .is_none()
-        );
+        let mut ready = |id: &str| {
+            let id = thinwire_protocol::PersonId::new(id);
+            snapshot.apply(AdapterEvent::Person {
+                protocol: ProtocolId::Telegram,
+                person: thinwire_protocol::Person::named(id.clone(), "Bibi Paulino"),
+            });
+            let mut row = telegram_text(-5, 1, "hi");
+            row.sender_id = Some(id);
+            snapshot.sender_avatar(&row).is_some_and(ChatAvatar::ready)
+        };
+        assert!(ready("telegram:40"), "the chat photo shows");
+        assert!(!ready("telegram:41"), "another person with that name");
     }
 
     /// A person belongs to one account, a new value replaces the old one,
@@ -14236,18 +14264,23 @@ mod tests {
             protocol: ProtocolId::Telegram,
             person: thinwire_protocol::Person {
                 id: id.clone(),
+                name: "Lena".into(),
                 unsaved: true,
                 phone: Some(phone.into()),
                 avatar: Default::default(),
             },
         };
         let mut row = telegram_text(-5, 1, "hi");
-        assert!(snapshot.person(&row).is_none(), "a message with no id");
         row.sender_id = Some(id.clone());
+        assert_eq!(snapshot.sender_name(&row), UNKNOWN_SENDER, "no raw id");
         snapshot.apply(person("1"));
         snapshot.apply(person("2"));
         let found = snapshot.person(&row).expect("the person");
         assert_eq!(found.phone.as_deref(), Some("2"));
+        assert_eq!(snapshot.sender_name(&row), "Lena");
+        row.outbound = true;
+        assert_eq!(snapshot.sender_name(&row), "You");
+        row.outbound = false;
         row.protocol = ProtocolId::Signal;
         assert!(snapshot.person(&row).is_none(), "another account");
         row.protocol = ProtocolId::Telegram;
@@ -14257,35 +14290,29 @@ mod tests {
 
     #[test]
     fn a_sender_picture_downloads_once_and_fills_from_the_file() {
-        use thinwire_protocol::ChatAvatar;
+        use thinwire_protocol::{ChatAvatar, Person, PersonId};
 
         let store = SecretStore::memory();
         let mut snapshot = ready_with_chats(&store);
         snapshot.take_commands();
-        let picture = |file_id| thinwire_protocol::SenderPicture {
-            sender: "Ada".into(),
-            avatar: ChatAvatar {
-                file_id: Some(file_id),
-                accent: 3,
-                ..ChatAvatar::default()
-            },
+        let id = PersonId::new("telegram:7");
+        let ada = |accent| {
+            let mut person = Person::named(id.clone(), "Ada");
+            person.avatar.file_id = Some(70);
+            person.avatar.accent = accent;
+            AdapterEvent::Person {
+                protocol: ProtocolId::Telegram,
+                person,
+            }
         };
-        snapshot.apply(AdapterEvent::SenderAvatar {
-            protocol: ProtocolId::Telegram,
-            conversation_id: "telegram:-5".into(),
-            picture: picture(70),
-        });
-        let avatar = snapshot
-            .sender_avatar(ProtocolId::Telegram, "telegram:-5", "Ada")
-            .expect("picture");
+        let mut row = telegram_text(-5, 1, "hi");
+        row.sender_id = Some(id.clone());
+        assert!(snapshot.sender_avatar(&row).is_none());
+        snapshot.apply(ada(3));
+        let avatar = snapshot.sender_avatar(&row).expect("picture");
         assert_eq!(avatar.file_id, Some(70));
-        assert!(
-            snapshot
-                .sender_avatar(ProtocolId::Telegram, "telegram:-6", "Ada")
-                .is_none()
-        );
         for _ in 0..2 {
-            snapshot.load_sender_avatar(ProtocolId::Telegram, "telegram:-5", "Ada", 70);
+            snapshot.load_person_avatar(ProtocolId::Telegram, id.clone(), 70);
         }
         let downloads = snapshot
             .take_commands()
@@ -14300,26 +14327,35 @@ mod tests {
                 "/tmp/ada-small.jpg",
             )),
         });
-        assert!(
-            snapshot
-                .sender_avatar(ProtocolId::Telegram, "telegram:-5", "Ada")
-                .is_some_and(ChatAvatar::ready)
-        );
+        assert!(snapshot.sender_avatar(&row).is_some_and(ChatAvatar::ready));
         // The same picture again keeps the file.
-        snapshot.apply(AdapterEvent::SenderAvatar {
-            protocol: ProtocolId::Telegram,
-            conversation_id: "telegram:-5".into(),
-            picture: picture(70),
-        });
+        snapshot.apply(ada(4));
+        let avatar = snapshot.sender_avatar(&row).expect("picture");
+        assert!(avatar.ready() && avatar.accent == 4);
         assert!(
+            !format!("{:?}", ada(3)).contains("Ada"),
+            "Debug has no name"
+        );
+    }
+
+    /// The people of a previous Signal number stay when the session ends,
+    /// and they come with no session, as its messages do.
+    #[test]
+    fn a_retained_person_needs_no_session() {
+        let id = |id: &str| thinwire_protocol::PersonId::new(id);
+        let mut snapshot = Snapshot::new();
+        for who in ["retained:1:aa", "bb"] {
+            snapshot.apply(person(ProtocolId::Signal, who));
+        }
+        let name = |snapshot: &Snapshot, who: &str| {
             snapshot
-                .sender_avatar(ProtocolId::Telegram, "telegram:-5", "Ada")
-                .is_some_and(ChatAvatar::ready)
-        );
-        assert!(
-            !format!("{:?}", picture(70)).contains("Ada"),
-            "Debug shows no name"
-        );
+                .person_name(ProtocolId::Signal, &id(who))
+                .to_owned()
+        };
+        assert_eq!(name(&snapshot, "retained:1:aa"), "retained:1:aa");
+        assert_eq!(name(&snapshot, "bb"), UNKNOWN_SENDER);
+        snapshot.end_session(ProtocolId::Signal);
+        assert_eq!(name(&snapshot, "retained:1:aa"), "retained:1:aa");
     }
 
     /// A forum with no topic rows yet still shows its own unread, on the row
@@ -14788,7 +14824,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: format!("telegram:{chat}"),
             id: format!("telegram:{chat}:{id}"),
-            sender: "you".into(),
             body: body.into(),
             outbound: true,
             delivery,
@@ -15013,10 +15048,10 @@ mod tests {
 
     fn found(chat: i64, id: i64, sent_at: i64, text: &str) -> FoundMessage {
         FoundMessage {
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             conversation_id: format!("telegram:{chat}"),
             message_id: format!("telegram:{chat}:{id}"),
             topic: None,
-            sender: "Ada".into(),
             outbound: false,
             sent_at,
             text: text.into(),
@@ -15200,11 +15235,11 @@ mod tests {
             outgoing(1, 2, "coffee first", Delivery::Sent),
             outgoing(1, 3, "more TEA please", Delivery::Sent),
         ];
-        let hits = loaded_find_hits(&messages, "tea");
+        let hits = loaded_find_hits(&messages, "tea", |_| "You");
         let ids: Vec<&str> = hits.iter().map(|hit| hit.message_id.as_str()).collect();
         assert_eq!(ids, ["telegram:1:3", "telegram:1:1"], "newest first");
         assert!(hits[0].text.contains("TEA"));
-        assert!(loaded_find_hits(&messages, "zzz").is_empty());
+        assert!(loaded_find_hits(&messages, "zzz", |_| "You").is_empty());
         let shown = format!("{:?}", hits[0]);
         assert!(!shown.contains("TEA"), "no text in Debug: {shown}");
     }
@@ -15570,7 +15605,6 @@ mod tests {
                 protocol: ProtocolId::Signal,
                 conversation_id: chat.into(),
                 id: anchor.into(),
-                sender: "Ada".into(),
                 body: "hello".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -15588,7 +15622,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         snapshot.apply(AdapterEvent::OlderHistoryLoaded {
@@ -15615,7 +15649,6 @@ mod tests {
                 protocol: ProtocolId::Signal,
                 conversation_id: chat.into(),
                 id: anchor.into(),
-                sender: "Ada".into(),
                 body: "hello".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -15633,7 +15666,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         assert_eq!(snapshot.older_state(), OlderState::Idle);
@@ -16978,7 +17011,6 @@ mod tests {
                 protocol: ProtocolId::Signal,
                 conversation_id: "ada".into(),
                 id: "ada:1".into(),
-                sender: "Ada".into(),
                 body: "kept".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -16996,7 +17028,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         snapshot.select_conversation("ada".into());
@@ -17102,7 +17134,6 @@ mod tests {
                 protocol: ProtocolId::Signal,
                 conversation_id: "ada".into(),
                 id: "ada:1".into(),
-                sender: "Ada".into(),
                 body: "kept".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -17120,7 +17151,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         snapshot.select_conversation("ada".into());
@@ -17207,7 +17238,6 @@ mod tests {
             protocol: ProtocolId::Signal,
             conversation_id: "ada".into(),
             id: "ada:1".into(),
-            sender: "Ada".into(),
             body: "kept".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -17225,7 +17255,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         };
         snapshot.apply(AdapterEvent::ConversationUpsert {
             conversation: conversation.clone(),
@@ -17316,7 +17346,6 @@ mod tests {
             protocol: ProtocolId::Signal,
             conversation_id: "ada".into(),
             id: "ada:1".into(),
-            sender: "Ada".into(),
             body: "kept".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -17334,7 +17363,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         };
         snapshot.apply(AdapterEvent::ConversationUpsert {
             conversation: previous,
@@ -17384,7 +17413,6 @@ mod tests {
                 protocol: ProtocolId::Signal,
                 conversation_id: "bea".into(),
                 id: "bea:1".into(),
-                sender: "Bea".into(),
                 body: "new number".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -17402,7 +17430,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Bea")),
             },
         });
 
@@ -17585,7 +17613,6 @@ mod tests {
                 protocol: ProtocolId::Signal,
                 conversation_id: id.clone(),
                 id: format!("{id}:1"),
-                sender: "Ada".into(),
                 body: "kept".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -17603,7 +17630,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         snapshot.pane.protocol = ProtocolId::Signal;
@@ -17644,7 +17671,6 @@ mod tests {
             protocol: ProtocolId::Signal,
             conversation_id: id.clone(),
             id: format!("{millis}:ada"),
-            sender: "Ada".into(),
             body: body.into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -17662,7 +17688,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         };
         let pages = [
             [(base + 4, "e"), (base + 5, "f")],
@@ -17767,7 +17793,6 @@ mod tests {
                     protocol: ProtocolId::Telegram,
                     conversation_id: chat_id.into(),
                     id: message_id.into(),
-                    sender: "Ada".into(),
                     body: body.into(),
                     outbound: false,
                     delivery: Delivery::Sent,
@@ -17785,7 +17810,7 @@ mod tests {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
-                    sender_id: None,
+                    sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
                 },
             });
         }
@@ -17819,7 +17844,6 @@ mod tests {
                 protocol: ProtocolId::Signal,
                 conversation_id: old_id.clone(),
                 id: format!("{old_id}:1"),
-                sender: "Ada".into(),
                 body: "old".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -17837,7 +17861,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         snapshot.pane.protocol = ProtocolId::Signal;
@@ -17908,7 +17932,6 @@ mod tests {
                 protocol: ProtocolId::Signal,
                 conversation_id: kept_id.clone(),
                 id: format!("{kept_id}:1"),
-                sender: "Ada".into(),
                 body: "kept".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -17926,7 +17949,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         snapshot.select_retained_signal(1);
@@ -18055,7 +18078,6 @@ mod tests {
                     protocol: ProtocolId::Signal,
                     conversation_id: kept_id.clone(),
                     id: format!("{kept_id}:1"),
-                    sender: "Ada".into(),
                     body: "kept".into(),
                     outbound: false,
                     delivery: Delivery::Sent,
@@ -18073,7 +18095,7 @@ mod tests {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
-                    sender_id: None,
+                    sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
                 },
             });
             snapshot.apply(AdapterEvent::Status {
@@ -18178,7 +18200,6 @@ mod tests {
                 protocol: ProtocolId::Signal,
                 conversation_id: kept_id.clone(),
                 id: format!("{kept_id}:1"),
-                sender: "Ada".into(),
                 body: "kept".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -18196,7 +18217,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         snapshot.select_retained_signal(1);
@@ -18365,7 +18386,6 @@ mod tests {
                 protocol: ProtocolId::Signal,
                 conversation_id: first.clone(),
                 id: format!("{first}:1"),
-                sender: "Ada".into(),
                 body: "kept".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -18383,7 +18403,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         snapshot.select_retained_signal(1);
@@ -19288,7 +19308,6 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "telegram:1".into(),
                 id: "telegram:1:1".into(),
-                sender: "worker".into(),
                 body: "hello from telegram".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -19306,7 +19325,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("worker")),
             },
         });
         assert_eq!(
@@ -19613,7 +19632,6 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "telegram:4".into(),
                 id: "telegram:4:2".into(),
-                sender: "Ada".into(),
                 body: "second".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -19631,7 +19649,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         snapshot.apply(AdapterEvent::MessageReceived {
@@ -19639,7 +19657,6 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "telegram:4".into(),
                 id: "telegram:4:1".into(),
-                sender: "Ada".into(),
                 body: "first".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -19657,7 +19674,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         snapshot.apply(AdapterEvent::MessageReceived {
@@ -19665,7 +19682,6 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "telegram:4".into(),
                 id: "telegram:4:2".into(),
-                sender: "Ada".into(),
                 body: "second-edited-via-upsert".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -19683,7 +19699,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         let bodies: Vec<_> = snapshot
@@ -19700,7 +19716,6 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "telegram:4".into(),
                 id: "telegram:4:8".into(),
-                sender: "you".into(),
                 body: "sent".into(),
                 outbound: true,
                 delivery: Delivery::Sent,
@@ -19734,7 +19749,7 @@ mod tests {
             .find(|message| message.id == "telegram:4:8")
             .expect("replaced");
         assert_eq!(edited.body, "sent-edited");
-        assert_eq!(edited.sender, "you");
+        assert_eq!(edited.sender_id, None);
         assert!(edited.outbound);
     }
 
@@ -19750,7 +19765,6 @@ mod tests {
                     protocol: ProtocolId::Telegram,
                     conversation_id: "telegram:4".into(),
                     id: id.into(),
-                    sender: "Ada".into(),
                     body: body.into(),
                     outbound: false,
                     delivery: Delivery::Sent,
@@ -19768,7 +19782,7 @@ mod tests {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
-                    sender_id: None,
+                    sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
                 },
             });
         }
@@ -19818,7 +19832,6 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "telegram:3".into(),
                 id: "telegram:3:1".into(),
-                sender: "Ada".into(),
                 body: "hi".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -19836,7 +19849,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         let _ = snapshot.take_commands();
@@ -20015,7 +20028,6 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "telegram:4".into(),
                 id: "telegram:4:1".into(),
-                sender: "Ada".into(),
                 body: "from the cancelled account".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -20033,7 +20045,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: None,
+                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
             },
         });
         snapshot.apply(AdapterEvent::ChatListLoaded {
@@ -20304,7 +20316,6 @@ mod tests {
                     protocol,
                     conversation_id: id.into(),
                     id: format!("{id}:m1"),
-                    sender: "Ana".into(),
                     body: "hi".into(),
                     outbound: false,
                     delivery: Delivery::Sent,
@@ -20322,7 +20333,7 @@ mod tests {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
-                    sender_id: None,
+                    sender_id: Some(thinwire_protocol::PersonId::new("Ana")),
                 },
             });
             snapshot.apply(AdapterEvent::HistoryLoaded {
@@ -20393,7 +20404,6 @@ mod tests {
                 protocol: ProtocolId::WhatsApp,
                 conversation_id: id.into(),
                 id: "pending:1".into(),
-                sender: "You".into(),
                 body: "hi".into(),
                 outbound: true,
                 delivery: Delivery::Pending,
@@ -21341,7 +21351,6 @@ mod tests {
                 protocol: ProtocolId::Discord,
                 conversation_id: "discord:9".into(),
                 id: "discord:9:1".into(),
-                sender: "you".into(),
                 body: "hi".into(),
                 outbound: true,
                 delivery: Delivery::Failed,
@@ -21397,7 +21406,6 @@ mod tests {
                 protocol: ProtocolId::Discord,
                 conversation_id: "discord:ro".into(),
                 id: "discord:ro:1".into(),
-                sender: "you".into(),
                 body: "hi".into(),
                 outbound: true,
                 delivery: Delivery::Failed,
@@ -21959,7 +21967,6 @@ mod tests {
                 protocol: ProtocolId::Discord,
                 conversation_id: "discord:1:2".into(),
                 id: "discord:pending:2:1".into(),
-                sender: "bot".into(),
                 body: "keep me".into(),
                 outbound: true,
                 delivery: Delivery::Failed,
@@ -22038,7 +22045,6 @@ mod tests {
                 protocol: ProtocolId::Discord,
                 conversation_id: "discord:1:2".into(),
                 id: "discord:row-b".into(),
-                sender: "bot".into(),
                 body: "B".into(),
                 outbound: true,
                 delivery: Delivery::Failed,
@@ -23209,7 +23215,6 @@ mod tests {
                 protocol: ProtocolId::Slack,
                 conversation_id: "slack:C1".into(),
                 id: "slack:C1:m1".into(),
-                sender: "You".into(),
                 body: "try again".into(),
                 outbound: true,
                 delivery: Delivery::Failed,
@@ -23302,7 +23307,6 @@ mod tests {
             protocol: ProtocolId::Signal,
             conversation_id: chat.into(),
             id: format!("{millis}:ada"),
-            sender: "Ada".into(),
             body: body.into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -23320,7 +23324,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         }
     }
 

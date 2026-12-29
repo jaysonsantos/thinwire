@@ -661,6 +661,7 @@ pub(crate) fn event_to_wire(protocol: ProtocolId, event: AdapterEvent) -> Option
         } if own(seen) => WireEvent::Person {
             person: WirePerson {
                 id: person.id.as_str().to_owned(),
+                name: person.name,
                 unsaved: person.unsaved,
                 phone: person.phone,
                 // A picture that does not fit one line does not cross.
@@ -935,6 +936,7 @@ pub(crate) fn event_from_wire(protocol: ProtocolId, event: WireEvent) -> Option<
             protocol,
             person: crate::Person {
                 id: crate::PersonId::new(person.id),
+                name: person.name,
                 unsaved: person.unsaved,
                 phone: person.phone,
                 avatar: crate::ChatAvatar {
@@ -1145,7 +1147,6 @@ fn message_to_wire(message: ChatMessage) -> Box<WireMessage> {
     Box::new(WireMessage {
         conversation_id: message.conversation_id,
         id: message.id,
-        sender: message.sender,
         body: message.body,
         outbound: message.outbound,
         delivery: delivery_to_wire(message.delivery),
@@ -1158,7 +1159,7 @@ fn message_to_wire(message: ChatMessage) -> Box<WireMessage> {
         reactions: reactions_to_wire(&message.reactions),
         reply_to: message.reply_to.clone(),
         reply_quote: message.reply_quote.map(|quote| WireQuote {
-            sender: quote.sender,
+            sender_id: quote.sender_id.map(|id| id.as_str().to_owned()),
             text: quote.text,
         }),
         mentions: mentions_to_wire(&message.links),
@@ -1345,7 +1346,6 @@ fn message_from_wire(protocol: ProtocolId, message: Box<WireMessage>) -> ChatMes
         protocol,
         conversation_id: message.conversation_id,
         id: message.id,
-        sender: message.sender,
         body: message.body,
         outbound: message.outbound,
         delivery: delivery_from_wire(message.delivery),
@@ -1362,7 +1362,7 @@ fn message_from_wire(protocol: ProtocolId, message: Box<WireMessage>) -> ChatMes
         reactions: reactions_from_wire(message.reactions),
         reply_to: message.reply_to,
         reply_quote: message.reply_quote.map(|quote| crate::ReplyQuote {
-            sender: quote.sender,
+            sender_id: quote.sender_id.map(crate::PersonId::new),
             text: quote.text,
         }),
         edited: false,
@@ -1504,7 +1504,6 @@ mod tests {
             protocol,
             conversation_id: CHAT.into(),
             id: "m1".into(),
-            sender: "Ana".into(),
             body: "hello".into(),
             outbound: true,
             delivery: Delivery::Pending,
@@ -1522,7 +1521,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(crate::PersonId::new("ana")),
         }
     }
 
@@ -1882,6 +1881,7 @@ mod tests {
                 protocol: ProtocolId::WhatsApp,
                 person: crate::Person {
                     id: id.clone(),
+                    name: "Lena".into(),
                     unsaved: true,
                     phone: Some("+1 212-555-0142".into()),
                     avatar: crate::ChatAvatar {

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use thinwire_protocol::{MessageTopic, ProtocolId};
+use thinwire_protocol::{MessageTopic, PersonId, ProtocolId};
 
 /// The shortest time between two "typing" states for the same thread.
 pub(crate) const SEND_EVERY: Duration = Duration::from_secs(5);
@@ -25,8 +25,7 @@ pub(crate) type Thread = (ProtocolId, String, Option<MessageTopic>);
 
 /// One person who types, and the time of the last event.
 struct Typist {
-    sender_id: String,
-    name: String,
+    id: PersonId,
     at: Instant,
 }
 
@@ -40,7 +39,7 @@ pub(crate) struct Typing {
     people: HashMap<Thread, Vec<Typist>>,
 }
 
-/// Names are user data: only the counts show.
+/// The ids are user data: only the counts show.
 impl fmt::Debug for Typing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Typing")
@@ -93,33 +92,23 @@ impl Typing {
     }
 
     /// A person of `thread` started or stopped typing. `true` when the
-    /// names of that thread changed.
+    /// people of that thread changed.
     pub(crate) fn note(
         &mut self,
         thread: Thread,
-        sender_id: String,
-        name: String,
+        id: PersonId,
         typing: bool,
         now: Instant,
     ) -> bool {
         let people = self.people.entry(thread.clone()).or_default();
-        let found = people
-            .iter()
-            .position(|typist| typist.sender_id == sender_id);
+        let found = people.iter().position(|typist| typist.id == id);
         let changed = match (typing, found) {
             (true, Some(index)) => {
-                let typist = &mut people[index];
-                typist.at = now;
-                let renamed = typist.name != name;
-                typist.name = name;
-                renamed
+                people[index].at = now;
+                false
             }
             (true, None) => {
-                people.push(Typist {
-                    sender_id,
-                    name,
-                    at: now,
-                });
+                people.push(Typist { id, at: now });
                 true
             }
             (false, Some(index)) => {
@@ -134,12 +123,11 @@ impl Typing {
         changed
     }
 
-    /// A message of the person `name` came in `thread`: the message ends
-    /// the typing state of that person. A message has the name of its
-    /// sender only, so the name finds the person.
-    pub(crate) fn message_from(&mut self, thread: &Thread, name: &str) {
+    /// A message of the person `id` came in `thread`: the message ends the
+    /// typing state of that person.
+    pub(crate) fn message_from(&mut self, thread: &Thread, id: &PersonId) {
         if let Some(people) = self.people.get_mut(thread) {
-            people.retain(|typist| typist.name != name);
+            people.retain(|typist| typist.id != *id);
             if people.is_empty() {
                 self.people.remove(thread);
             }
@@ -159,11 +147,10 @@ impl Typing {
         changed
     }
 
-    /// The names of the people who type in `thread`, in the order they
-    /// started.
-    pub(crate) fn names(&self, thread: &Thread) -> Vec<&str> {
+    /// The people who type in `thread`, in the order they started.
+    pub(crate) fn people(&self, thread: &Thread) -> Vec<&PersonId> {
         self.people.get(thread).map_or_else(Vec::new, |people| {
-            people.iter().map(|typist| typist.name.as_str()).collect()
+            people.iter().map(|typist| &typist.id).collect()
         })
     }
 
@@ -216,6 +203,10 @@ mod tests {
         assert_eq!(typing.draft_changed(thread("a"), false, later), Some(true));
     }
 
+    fn person(id: &str) -> PersonId {
+        PersonId::new(id)
+    }
+
     #[test]
     fn another_thread_sends_typing_at_once() {
         let start = Instant::now();
@@ -261,47 +252,54 @@ mod tests {
     fn a_person_types_until_a_stop_or_six_quiet_seconds() {
         let start = Instant::now();
         let mut typing = Typing::default();
-        assert!(typing.note(thread("a"), "u1".into(), "Ada".into(), true, start));
-        assert!(typing.note(thread("a"), "u2".into(), "Bob".into(), true, start));
-        assert_eq!(typing.names(&thread("a")), ["Ada", "Bob"]);
-        assert!(typing.names(&thread("b")).is_empty());
+        assert!(typing.note(thread("a"), person("Ada"), true, start));
+        assert!(typing.note(thread("a"), person("Bob"), true, start));
+        assert_eq!(
+            typing.people(&thread("a")),
+            [&person("Ada"), &person("Bob")]
+        );
+        assert!(typing.people(&thread("b")).is_empty());
         // A repeat event keeps the person and changes no name.
         let later = start + Duration::from_secs(4);
-        assert!(!typing.note(thread("a"), "u1".into(), "Ada".into(), true, later));
-        assert!(typing.note(thread("a"), "u2".into(), "Bob".into(), false, later));
-        assert_eq!(typing.names(&thread("a")), ["Ada"]);
+        assert!(!typing.note(thread("a"), person("Ada"), true, later));
+        assert!(typing.note(thread("a"), person("Bob"), false, later));
+        assert_eq!(typing.people(&thread("a")), [&person("Ada")]);
         assert!(!typing.expire(start + SHOW_FOR));
         assert!(typing.expire(later + SHOW_FOR));
-        assert!(typing.names(&thread("a")).is_empty());
-        assert!(!typing.note(thread("a"), "u1".into(), "Ada".into(), false, later));
+        assert!(typing.people(&thread("a")).is_empty());
+        assert!(!typing.note(thread("a"), person("Ada"), false, later));
     }
 
     #[test]
     fn a_message_of_a_person_ends_their_typing() {
         let start = Instant::now();
         let mut typing = Typing::default();
-        let _ = typing.note(thread("a"), "u1".into(), "Ada".into(), true, start);
-        let _ = typing.note(thread("a"), "u2".into(), "Bob".into(), true, start);
-        let _ = typing.note(thread("b"), "u1".into(), "Ada".into(), true, start);
-        typing.message_from(&thread("a"), "Ada");
-        assert_eq!(typing.names(&thread("a")), ["Bob"]);
-        assert_eq!(typing.names(&thread("b")), ["Ada"], "another chat");
-        typing.message_from(&thread("a"), "Bob");
-        assert!(typing.names(&thread("a")).is_empty());
-        typing.message_from(&thread("c"), "Bob");
+        let _ = typing.note(thread("a"), person("Ada"), true, start);
+        let _ = typing.note(thread("a"), person("Bob"), true, start);
+        let _ = typing.note(thread("b"), person("Ada"), true, start);
+        typing.message_from(&thread("a"), &person("Ada"));
+        assert_eq!(typing.people(&thread("a")), [&person("Bob")]);
+        assert_eq!(
+            typing.people(&thread("b")),
+            [&person("Ada")],
+            "another chat"
+        );
+        typing.message_from(&thread("a"), &person("Bob"));
+        assert!(typing.people(&thread("a")).is_empty());
+        typing.message_from(&thread("c"), &person("Bob"));
     }
 
     #[test]
     fn an_ended_session_forgets_its_typing() {
         let start = Instant::now();
         let mut typing = Typing::default();
-        let _ = typing.note(thread("a"), "u1".into(), "Ada".into(), true, start);
+        let _ = typing.note(thread("a"), person("Ada"), true, start);
         let _ = typing.draft_changed(thread("a"), false, start);
         let other = (ProtocolId::Discord, "d".to_owned(), None);
-        let _ = typing.note(other.clone(), "u9".into(), "Zed".into(), true, start);
+        let _ = typing.note(other.clone(), person("Zed"), true, start);
         typing.forget(ProtocolId::Telegram);
-        assert!(typing.names(&thread("a")).is_empty());
-        assert_eq!(typing.names(&other), ["Zed"]);
+        assert!(typing.people(&thread("a")).is_empty());
+        assert_eq!(typing.people(&other), [&person("Zed")]);
         assert_eq!(typing.stop(start), None);
     }
 
@@ -324,10 +322,10 @@ mod tests {
     }
 
     #[test]
-    fn debug_shows_no_name() {
+    fn debug_shows_no_id() {
         let mut typing = Typing::default();
-        let _ = typing.note(thread("a"), "u1".into(), "Ada".into(), true, Instant::now());
+        let _ = typing.note(thread("a"), person("Ada"), true, Instant::now());
         let text = format!("{typing:?}");
-        assert!(!text.contains("Ada") && !text.contains("u1"), "{text}");
+        assert!(!text.contains("Ada"), "{text}");
     }
 }

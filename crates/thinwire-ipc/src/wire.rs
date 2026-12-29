@@ -38,7 +38,9 @@ use crate::SecretText;
 /// after it, [`WireEvent::Call`], [`AppLine::CallMedia`], and
 /// [`HelperLine::CallMedia`]. An older peer cannot read those lines.
 /// Version 19 adds [`WireMessage::sender_id`] and [`WireEvent::Person`].
-pub const PROTOCOL_VERSION: u32 = 19;
+/// Version 20 moves the sender names from [`WireMessage`] and [`WireQuote`]
+/// to [`WirePerson::name`].
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// One unreadable stretch on a history page.
 ///
@@ -419,7 +421,6 @@ impl fmt::Debug for WireConversation {
 pub struct WireMessage {
     pub conversation_id: String,
     pub id: String,
-    pub sender: String,
     pub body: String,
     pub outbound: bool,
     pub delivery: WireDelivery,
@@ -460,19 +461,21 @@ pub struct WireMessage {
     /// it (version 15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_preview: Option<WireLinkPreview>,
-    /// The id of the sender. [`WireEvent::Person`] has more about that person
-    /// (version 19).
+    /// The person who sent the message. [`WireEvent::Person`] has the name.
+    /// Absent for a message of this account (version 19).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_id: Option<String>,
 }
 
-/// What the helper knows about a person who sends in a group chat. `Debug`
-/// shows no id and no phone number.
+/// What the helper knows about a person who sends messages. `Debug` shows no
+/// id, no name, and no phone number.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WirePerson {
     /// The same id as [`WireMessage::sender_id`].
     pub id: String,
+    /// The name to show (version 20).
+    pub name: String,
     /// The person is not in the address book: the name is their own choice.
     #[serde(default)]
     pub unsaved: bool,
@@ -551,9 +554,10 @@ impl fmt::Debug for WireMention {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireQuote {
-    /// The sender name. Empty when the helper knows no sender.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub sender: String,
+    /// The person who wrote the replied message. Absent when the helper
+    /// knows no sender (version 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
     pub text: String,
 }
 
@@ -818,7 +822,8 @@ pub enum WireEvent {
         conversation_id: String,
         photo: WirePhoto,
     },
-    /// A person who sends in a group chat, or a change of that person.
+    /// A person who sends messages, or a change of that person. It comes
+    /// before the first message of that person.
     Person {
         person: WirePerson,
     },
@@ -976,7 +981,6 @@ mod tests {
         WireMessage {
             conversation_id: CHAT.into(),
             id: "m1".into(),
-            sender: "Ana".into(),
             body: BODY.into(),
             outbound: false,
             delivery: WireDelivery::Sent,
@@ -991,7 +995,7 @@ mod tests {
             reply_to: None,
             mentions: Vec::new(),
             link_preview: None,
-            sender_id: None,
+            sender_id: Some("Ana".into()),
         }
     }
 

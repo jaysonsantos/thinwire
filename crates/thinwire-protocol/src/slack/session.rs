@@ -34,7 +34,7 @@ use crate::adapter::{
     EventTx, ProtocolAdapter, ProtocolCapabilities, ProtocolId, emit_account,
     emit_chat_list_loaded, emit_command_failed, emit_conversation, emit_conversation_removed,
     emit_flush_secrets, emit_history_loaded, emit_message, emit_message_body,
-    emit_messages_removed, emit_notice, emit_older_history_loaded, emit_send_accepted,
+    emit_messages_removed, emit_notice, emit_older_history_loaded, emit_person, emit_send_accepted,
     emit_send_rejected, emit_status, emit_stopped,
 };
 use crate::clip::{Clip, ClipKind};
@@ -1022,6 +1022,25 @@ where
         name
     }
 
+    /// The person who wrote `post`. An integration writes with names of its
+    /// own, so such a name is part of the id.
+    async fn sender(&mut self, token: &SlackBotToken, post: &SlackPost) -> crate::Person {
+        let user = post.user.as_deref();
+        let shown = post.username.as_deref().map(str::trim);
+        let (id, name) = match (user, shown.filter(|name| !name.is_empty())) {
+            (user, Some(name)) => (
+                format!("slack:app:{}:{name}", user.unwrap_or_default()),
+                name.to_owned(),
+            ),
+            (Some(user), None) => (
+                format!("slack:user:{user}"),
+                self.user_name(token, user).await,
+            ),
+            (None, None) => ("slack:app".to_owned(), "Slack".to_owned()),
+        };
+        crate::Person::named(crate::PersonId::new(id), name)
+    }
+
     async fn open_channel(&mut self, conversation: &str) {
         let Some(channel) = channel_id(conversation).map(str::to_string) else {
             emit_command_failed(
@@ -1322,6 +1341,7 @@ where
         } else {
             crate::Arrival::Live
         };
+        let source = post.clone();
         let Some(built) = self.chat_message(&token, post, true).await else {
             // Older than every cached row. `remember` already dropped it
             // without `MessagesRemoved`, so the thread stays at the cap.
@@ -1330,12 +1350,11 @@ where
         let message = ChatMessage { arrival, ..built };
         let preview = message.body.clone();
         let outbound = message.outbound;
-        let sender = message.sender.clone();
         let Some(mut row) = self.channels.get(&channel).cloned() else {
             // A new DM or a channel the bot just joined. `conversations.list` fills the
             // real title on the next load; until then a DM shows the sender.
             let title = if channel.starts_with('D') {
-                sender
+                self.sender(&token, &source).await.name
             } else {
                 format!("#{channel}")
             };
@@ -1745,10 +1764,13 @@ where
             .live
             .as_ref()
             .is_some_and(|live| post.user.as_deref() == Some(live.bot_user_id.as_str()));
-        let sender = match (&post.user, &post.username) {
-            (_, Some(username)) if !username.trim().is_empty() => username.clone(),
-            (Some(user), _) => self.user_name(token, user).await,
-            (None, _) => "Slack".into(),
+        let sender = if outbound {
+            None
+        } else {
+            let sender = self.sender(token, &post).await;
+            let id = sender.id.clone();
+            emit_person(&self.events, ProtocolId::Slack, sender);
+            Some(id)
         };
         let shown = audio::present(&post.text, &post.channel, &post.ts, &post.files);
         let audio = shown.clip.and_then(|clip| {
@@ -1768,7 +1790,6 @@ where
             protocol: ProtocolId::Slack,
             conversation_id: conversation_id(&post.channel),
             id: message_id_of(&post.channel, &post.ts),
-            sender,
             body: shown.body,
             outbound,
             delivery: Delivery::Sent,
@@ -1786,7 +1807,7 @@ where
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: sender,
         })
     }
 

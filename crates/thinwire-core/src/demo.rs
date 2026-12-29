@@ -22,8 +22,9 @@ use thinwire_protocol::demo::{
 use thinwire_protocol::{
     AdapterEvent, AdapterHost, AdapterStatus, CallPhase, CallUpdate, ChatMessage, ChatTopic,
     Conversation, Delivery, ImageBytes, MessageAudio, MessageLink, MessagePhoto, MessageTopic,
-    PhotoSize, ProtocolAdapter, ProtocolCapabilities, ProtocolId, Reaction, TelegramApiSource,
-    TelegramAuthError, TelegramAuthPhase, TelegramAuthStep, WhatsAppPhoneVault, topic_mute_id,
+    PersonId, PhotoSize, ProtocolAdapter, ProtocolCapabilities, ProtocolId, Reaction,
+    TelegramApiSource, TelegramAuthError, TelegramAuthPhase, TelegramAuthStep, WhatsAppPhoneVault,
+    topic_mute_id,
 };
 use tokio::runtime::Handle;
 
@@ -405,7 +406,7 @@ impl Scenario {
                 telegram
                     .history
                     .insert(BOOK_CLUB.into(), unsaved_senders_chat());
-                telegram.start.extend(unsaved_senders());
+                telegram.people = unsaved_senders();
                 setup.intents.push(select(BOOK_CLUB));
             }
             Self::LinkPreview => {
@@ -529,7 +530,10 @@ pub fn summary(core: &Core) -> String {
         let _ = writeln!(
             text,
             "    {} {}: {} [{:?}]",
-            message.sent_at, message.sender, message.body, message.delivery
+            message.sent_at,
+            view.sender_name(message),
+            message.body,
+            message.delivery
         );
     }
     let _ = writeln!(text, "older: {:?}", view.older_state());
@@ -849,7 +853,6 @@ fn message(chat: &str, index: usize, sender: &str, body: &str, sent_at: i64) -> 
         protocol,
         conversation_id: chat.into(),
         id: format!("{chat}:{index}"),
-        sender: sender.into(),
         body: body.into(),
         outbound: sender == "You",
         delivery: Delivery::Sent,
@@ -867,7 +870,8 @@ fn message(chat: &str, index: usize, sender: &str, body: &str, sent_at: i64) -> 
         edited: false,
         keyboard: None,
         link_preview: None,
-        sender_id: None,
+        // The id is the name, except for people of `DemoScript::people`.
+        sender_id: (sender != "You").then(|| PersonId::new(sender)),
     }
 }
 
@@ -1109,51 +1113,42 @@ const LONG_NAME: &str =
 /// numbers are invented.
 fn unsaved_senders_chat() -> Vec<ChatMessage> {
     let lines = [
-        ("nora", "Nora", "Welcome, everyone!", -3 * HOUR),
-        ("nora-2", "Nora", "Thanks!", -2 * HOUR),
+        ("nora", "Welcome, everyone!", -3 * HOUR),
+        ("nora-2", "Thanks!", -2 * HOUR),
         (
             "nora-2",
-            "Nora",
             "I bring the second book on Thursday.",
             -2 * HOUR + MINUTE,
         ),
         (
             "long",
-            LONG_NAME,
             "Which edition do you read? I have two copies left in the shop.",
             -HOUR,
         ),
-        ("number", "+1 212-555-0177", "The blue one.", -30 * MINUTE),
+        ("number", "The blue one.", -30 * MINUTE),
     ];
     lines
         .iter()
         .enumerate()
-        .map(|(index, (id, sender, body, offset))| {
-            let mut row = message(BOOK_CLUB, index, sender, body, NOW + offset);
-            row.sender_id = Some(thinwire_protocol::PersonId::new(*id));
-            row
-        })
+        .map(|(index, (id, body, offset))| message(BOOK_CLUB, index, id, body, NOW + offset))
         .collect()
 }
 
-/// The people of [`unsaved_senders_chat`] who are not in the address book.
-fn unsaved_senders() -> Vec<AdapterEvent> {
+/// The people of [`unsaved_senders_chat`]. Two are not in the address book.
+fn unsaved_senders() -> Vec<thinwire_protocol::Person> {
     [
-        ("nora-2", "+1 212-555-0142", Some(AVATAR_PNG)),
-        ("long", "+44 1632 960983", None),
+        ("nora", "Nora", None, None),
+        ("nora-2", "Nora", Some("+1 212-555-0142"), Some(AVATAR_PNG)),
+        ("long", LONG_NAME, Some("+44 1632 960983"), None),
+        ("number", "+1 212-555-0177", None, None),
     ]
     .into_iter()
-    .map(|(id, phone, picture)| AdapterEvent::Person {
-        protocol: ProtocolId::Telegram,
-        person: thinwire_protocol::Person {
-            id: thinwire_protocol::PersonId::new(id),
-            unsaved: true,
-            phone: Some(phone.to_owned()),
-            avatar: thinwire_protocol::ChatAvatar {
-                bytes: picture.map(|png| thinwire_protocol::ImageBytes::new(png.to_vec())),
-                ..Default::default()
-            },
-        },
+    .map(|(id, name, phone, picture)| {
+        let mut person = thinwire_protocol::Person::named(PersonId::new(id), name);
+        person.unsaved = phone.is_some();
+        person.phone = phone.map(str::to_owned);
+        person.avatar.bytes = picture.map(|png| thinwire_protocol::ImageBytes::new(png.to_vec()));
+        person
     })
     .collect()
 }

@@ -38,10 +38,10 @@ use super::wake::AttemptCancel;
 use thinwire_protocol::clip::{Clip, ClipKind};
 use thinwire_protocol::{
     AccountState, AdapterEvent, AdapterStatus, ChatMessage, Conversation, Delivery, EventTx,
-    HistorySkipRun, HistoryStoreCursor, ProtocolId, RedactedPairingSecret, SIGNAL_PREVIOUS_ACCOUNT,
-    SIGNAL_RETAINED_RESET, SIGNAL_RETAINED_SETTLED, emit_account, emit_conversation, emit_message,
-    emit_status, signal_retained_chat, signal_retained_chat_id, signal_retained_slot,
-    signal_retained_unreadable_detail,
+    HistorySkipRun, HistoryStoreCursor, Person, PersonId, ProtocolId, RedactedPairingSecret,
+    SIGNAL_PREVIOUS_ACCOUNT, SIGNAL_RETAINED_RESET, SIGNAL_RETAINED_SETTLED, emit_account,
+    emit_conversation, emit_message, emit_person, emit_status, signal_retained_chat,
+    signal_retained_chat_id, signal_retained_slot, signal_retained_unreadable_detail,
 };
 
 const DATA_DIR_MISSING: &str =
@@ -2800,6 +2800,13 @@ fn emit_retained_content(
     message.conversation_id.clone_from(&conversation.id);
     let unread = HashMap::new();
     emit_refreshed_row(events, rows, &unread, conversation);
+    if message.sender_id.is_some() {
+        // The people of a previous number are not the people of the live one.
+        let mut person = sender_of(content, names);
+        person.id = PersonId::new(signal_retained_chat_id(slot, person.id.as_str()));
+        message.sender_id = Some(person.id.clone());
+        emit_person(events, ProtocolId::Signal, person);
+    }
     emit_message(events, message);
 }
 
@@ -3927,8 +3934,37 @@ fn emit_incoming(
     known.insert(conversation.id.clone());
     remember_row(rows, &conversation);
     emit_conversation(events, conversation);
-    emit_message(events, message);
+    emit_with_sender(events, content, names, message);
     true
+}
+
+/// One message, after the person who sent it (ADR 0010, rule 11). A person
+/// goes out with each message, so a new name reaches the older rows too.
+fn emit_with_sender(
+    events: &EventTx,
+    content: &Content,
+    names: &HashMap<String, String>,
+    message: ChatMessage,
+) {
+    if message.sender_id.is_some() {
+        emit_person(events, ProtocolId::Signal, sender_of(content, names));
+    }
+    emit_message(events, message);
+}
+
+/// The person who sent `content`. The id is the id of the one-to-one chat
+/// with that person, so the picture of that chat is the picture of the person.
+fn sender_of(content: &Content, names: &HashMap<String, String>) -> Person {
+    let id = contact_id(&content.metadata.sender);
+    let name = names
+        .get(&id)
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .unwrap_or_else(|| {
+            let uuid = content.metadata.sender.raw_uuid().to_string();
+            super::group::sender_name(&uuid, names)
+        });
+    Person::named(PersonId::new(id), name)
 }
 
 fn emit_content(
@@ -3956,7 +3992,7 @@ fn emit_content(
         remember_row(rows, &conversation);
         emit_conversation(events, conversation);
     }
-    emit_message(events, message);
+    emit_with_sender(events, content, names, message);
 }
 
 fn row_and_message(
@@ -4001,7 +4037,7 @@ fn row_and_message(
     let shown = super::message::visible_text(incoming)?;
     let thread = Thread::try_from(content).ok()?;
     let uuid = content.metadata.sender.raw_uuid().to_string();
-    let (conversation_id, sender, title, is_group) = match &thread {
+    let (conversation_id, title, is_group) = match &thread {
         Thread::Contact(id) => {
             let conversation_id = contact_id(id);
             let title = names
@@ -4010,7 +4046,7 @@ fn row_and_message(
                 .cloned()
                 .or_else(|| names.get(&uuid).filter(|name| !name.is_empty()).cloned())
                 .unwrap_or_else(|| visible_title("", &conversation_id));
-            (conversation_id, uuid, title, false)
+            (conversation_id, title, false)
         }
         Thread::Group(key) => {
             let conversation_id = super::group::group_id(key);
@@ -4018,12 +4054,7 @@ fn row_and_message(
                 .get(&conversation_id)
                 .cloned()
                 .unwrap_or_else(|| super::group::group_chat(key, "").title);
-            (
-                conversation_id,
-                super::group::sender_name(&uuid, names),
-                title,
-                true,
-            )
+            (conversation_id, title, true)
         }
     };
     let sent_millis =
@@ -4032,11 +4063,6 @@ fn row_and_message(
         protocol: ProtocolId::Signal,
         conversation_id: conversation_id.clone(),
         id: signal_message_id(sent_millis, &contact_id(&content.metadata.sender)),
-        sender: if shown.outbound {
-            "me".to_string()
-        } else {
-            sender
-        },
         body: shown.body.to_string(),
         outbound: shown.outbound,
         delivery: Delivery::Sent,
@@ -4054,7 +4080,7 @@ fn row_and_message(
         edited: false,
         keyboard: None,
         link_preview: None,
-        sender_id: None,
+        sender_id: (!shown.outbound).then(|| PersonId::new(contact_id(&content.metadata.sender))),
     };
     if let Some(media) = media
         && !view_once
@@ -4159,7 +4185,6 @@ async fn send_text(
             protocol: ProtocolId::Signal,
             conversation_id: outbound.conversation_id.clone(),
             id: id.clone(),
-            sender: "me".into(),
             body: shown,
             outbound: true,
             delivery: Delivery::Sent,
@@ -9963,8 +9988,9 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
                     && !conversation.is_group
                     && !conversation.placeholder
         ));
+        assert!(matches!(events.get(1), Some(AdapterEvent::Person { .. })));
         assert!(matches!(
-            events.get(1),
+            events.get(2),
             Some(AdapterEvent::MessageReceived { message })
                 if message.conversation_id == contact.to_string()
                     && message.body == "hello from a new thread"
@@ -9993,8 +10019,9 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             Some(AdapterEvent::ConversationUpsert { conversation })
                 if conversation.id == id && conversation.is_group && !conversation.placeholder
         ));
+        assert!(matches!(events.get(1), Some(AdapterEvent::Person { .. })));
         assert!(matches!(
-            events.get(1),
+            events.get(2),
             Some(AdapterEvent::MessageReceived { message })
                 if message.conversation_id == id && message.body == "in the group"
         ));
@@ -10038,8 +10065,9 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
                     && conversation.last_at == conversation.order
                     && conversation.order > 0
         ));
+        assert!(matches!(events.get(1), Some(AdapterEvent::Person { .. })));
         assert!(matches!(
-            events.get(1),
+            events.get(2),
             Some(AdapterEvent::MessageReceived { message })
                 if message.body == "second line"
         ));

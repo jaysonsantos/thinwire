@@ -26,14 +26,9 @@ pub(crate) struct RowLayout {
     pub run_end: bool,
 }
 
-/// The two messages are of one person. The id alone decides when there is
-/// one: two people can have the same name, and one person can change it. A
-/// protocol that sends no id has only the name.
+/// The two messages are of one person. A message of this account has no id.
 fn same_sender(left: &ChatMessage, right: &ChatMessage) -> bool {
-    match (&left.sender_id, &right.sender_id) {
-        (None, None) => left.sender == right.sender,
-        (left, right) => left == right,
-    }
+    left.sender_id == right.sender_id
 }
 
 /// Day breaks, sender runs, and times for `messages` (oldest first).
@@ -214,7 +209,6 @@ mod tests {
             conversation_id: "telegram:1".into(),
             id: format!("telegram:1:{sent_at}"),
             arrival: thinwire_protocol::Arrival::History,
-            sender: sender.into(),
             body: "text".into(),
             outbound,
             delivery: Delivery::Sent,
@@ -231,7 +225,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: (!outbound).then(|| thinwire_protocol::PersonId::new(sender)),
         }
     }
 
@@ -349,12 +343,6 @@ mod tests {
         }
         let rows = thread_rows(&messages, true, &now(0));
         assert!(rows.iter().all(|row| row.show_sender && row.run_end));
-
-        // One person with a new name is still one run.
-        messages[1].sender = "Ada P.".into();
-        messages[1].sender_id = messages[0].sender_id.clone();
-        let rows = thread_rows(&messages, true, &now(0));
-        assert!(!rows[1].show_sender && !rows[0].run_end);
     }
 
     #[test]

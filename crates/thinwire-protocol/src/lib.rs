@@ -34,10 +34,10 @@ pub use adapter::{
     HelperFault, HelperState, HistorySkipRun, HistoryStoreCursor, MAX_ACCOUNT_SLOT,
     MAX_HISTORY_CURSOR_RUNS, MessageActions, MessageTopic, OutgoingUpdate, Person, PersonId,
     ProtocolAdapter, ProtocolCapabilities, ProtocolId, ProtocolKind, Reaction,
-    RedactedPairingSecret, ReplyQuote, SearchQuery, SenderPicture, StoreAccessReason, SupportClass,
+    RedactedPairingSecret, ReplyQuote, SearchQuery, StoreAccessReason, SupportClass,
     TelegramAuthError, TelegramAuthPhase, TelegramAuthStep, TelegramCodeVia,
     command_reads_session_key, emit_account, emit_chat_list_loaded, emit_conversation,
-    emit_history_loaded, emit_message, emit_older_history_loaded, emit_send_accepted,
+    emit_history_loaded, emit_message, emit_older_history_loaded, emit_person, emit_send_accepted,
     emit_send_rejected, emit_status, emit_stopped, ordered_topics, outgoing_delivery,
     topic_mute_id, with_outbox_read,
 };

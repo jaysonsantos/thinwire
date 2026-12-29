@@ -439,9 +439,9 @@ struct State {
     avatars_sent: HashMap<String, u64>,
     /// The picture lookup of each group sender this link asked for, by JID.
     faces: HashMap<String, Face>,
-    /// What the app has about each group sender: unsaved, the phone number,
-    /// and the version of the picture. A connection sends it again.
-    people_sent: HashMap<String, (bool, Option<String>, Option<u64>)>,
+    /// What the app has about each person, by the id on the messages, with the
+    /// version of the picture. A connection sends it again.
+    people_sent: HashMap<String, (inbox::KnownPerson, Option<u64>)>,
     /// Groups this link already asked for the phone numbers of the members.
     members_asked: HashSet<String>,
     subjects_listed: bool,
@@ -1098,9 +1098,7 @@ impl Session {
         let learned: Vec<String> = found.iter().map(|(lid, _)| lid.clone()).collect();
         let rows = state.inbox.apply_phones(found);
         if state.announced {
-            for row in rows {
-                let _ = events.send(row);
-            }
+            Self::send_events(&mut state, rows, events);
         }
         // A LID chat with no picture tries again with its phone JID.
         for lid in learned {
@@ -1213,12 +1211,12 @@ impl Session {
         Self::send_people(&mut state, &people, events);
     }
 
-    /// Send each person whose mark, phone number, or picture changed.
-    fn send_people(state: &mut State, people: &[inbox::GroupPerson], events: &EventTx) {
+    /// Send each person whose name, mark, phone number, or picture changed.
+    fn send_people(state: &mut State, people: &[inbox::KnownPerson], events: &EventTx) {
         for person in people {
             let face = state.inbox.picture(&person.id);
             let version = face.map(|(version, _)| version);
-            let now = (person.unsaved, person.phone.clone(), version);
+            let now = (person.clone(), version);
             if state.people_sent.get(&person.id) == Some(&now) {
                 continue;
             }
@@ -1226,6 +1224,7 @@ impl Session {
                 protocol: ProtocolId::WhatsApp,
                 person: thinwire_protocol::Person {
                     id: thinwire_protocol::PersonId::new(person.id.clone()),
+                    name: person.name.clone(),
                     unsaved: person.unsaved,
                     phone: person.phone.clone(),
                     avatar: thinwire_protocol::ChatAvatar {
@@ -1385,9 +1384,39 @@ impl Session {
         }
     }
 
-    /// Send `rows`, and the kept picture after each chat row. The app drops
-    /// a picture of a chat that it does not have yet.
-    fn send_with_avatars(state: &mut State, rows: Vec<AdapterEvent>, events: &EventTx) {
+    /// The people that a message names: its sender and the sender of its
+    /// quote.
+    fn people_of(inbox: &inbox::Inbox, row: &AdapterEvent) -> Vec<inbox::KnownPerson> {
+        let (AdapterEvent::MessageReceived { message }
+        | AdapterEvent::MessageReplaced { message, .. }) = row
+        else {
+            return Vec::new();
+        };
+        let quoted = message.reply_quote.as_ref();
+        [
+            message.sender_id.as_ref(),
+            quoted.and_then(|quote| quote.sender_id.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|id| inbox.person(id.as_str()))
+        .collect()
+    }
+
+    /// Each person that the app has and that changed.
+    fn refresh_people(state: &mut State, events: &EventTx) {
+        let people: Vec<inbox::KnownPerson> = state
+            .people_sent
+            .keys()
+            .map(|id| state.inbox.person(id))
+            .collect();
+        Self::send_people(state, &people, events);
+    }
+
+    /// Send `rows`. A message goes after the people that it names (ADR 0010,
+    /// rule 11). The kept picture goes after each chat row: the app drops a
+    /// picture of a chat that it does not have yet.
+    fn send_events(state: &mut State, rows: Vec<AdapterEvent>, events: &EventTx) {
         for row in rows {
             let jid = match &row {
                 AdapterEvent::ConversationUpsert { conversation } => {
@@ -1401,6 +1430,8 @@ impl Session {
                 }
                 _ => None,
             };
+            let people = Self::people_of(&state.inbox, &row);
+            Self::send_people(state, &people, events);
             let _ = events.send(row);
             if let Some(jid) = jid {
                 Self::show_avatar(state, &jid, events);
@@ -1408,9 +1439,9 @@ impl Session {
         }
     }
 
-    /// Send a page of the chat list.
+    /// Send rows of the inbox: each message goes through here.
     pub(super) fn send_rows(&self, rows: Vec<AdapterEvent>, events: &EventTx) {
-        Self::send_with_avatars(&mut self.lock(), rows, events);
+        Self::send_events(&mut self.lock(), rows, events);
     }
 
     /// WhatsApp says that a picture changed. The old one shows until the new
@@ -1449,7 +1480,7 @@ impl Session {
             .inbox
             .finish_media(&request.chat_jid, &request.id, bytes)
         {
-            let _ = events.send(row);
+            Self::send_events(&mut state, vec![row], events);
         }
     }
 
@@ -1662,6 +1693,9 @@ impl Session {
             // The app can have dropped the people of the account.
             state.people_sent.clear();
         }
+        if contacts_now {
+            Self::refresh_people(&mut state, events);
+        }
         if connected_now || history_now || messages_now || contacts_now || picture_now {
             self.show_faces(&mut state, events);
         }
@@ -1674,7 +1708,7 @@ impl Session {
             // Logout, ban, or a dead pairing ends the session.
             out.push(account(AccountState::Unlinked));
         }
-        Self::send_with_avatars(&mut state, out, events);
+        Self::send_events(&mut state, out, events);
         if mute_may_change {
             self.arm_mute_timer(&mut state, generation, events);
         }
@@ -1830,9 +1864,7 @@ impl Session {
                 out
             }
         };
-        for event in &out {
-            let _ = events.send(event.clone());
-        }
+        Self::send_events(&mut state, out.clone(), events);
         // The photo of a media send downloads now. A text send has none.
         self.spawn_media(&mut state, &out, true, events);
         revoked
@@ -2645,6 +2677,69 @@ mod tests {
     }
 
     const FRIEND: &str = "12125550142@s.whatsapp.net";
+
+    /// A message goes after the people that it names (ADR 0010, rule 11):
+    /// its sender and the sender of its quote. A new name goes out one time
+    /// under the same id, with no new message.
+    #[test]
+    fn a_person_goes_before_the_message_and_again_with_a_new_name() {
+        const GROUP: &str = "120363000000000010@g.us";
+        const QUOTED: &str = "12125550143@s.whatsapp.net";
+        let session = Session::default();
+        session.begin(1);
+        let (tx, mut rx) = unbounded_channel();
+        let mut row = message(GROUP, "m1", "hola", 10);
+        row.sender_jid = Some(FRIEND.into());
+        row.sender_name = Some("Lena".into());
+        row.quote = Some(inbox::Quote {
+            sender_jid: Some(QUOTED.into()),
+            text: "before".into(),
+        });
+        session.apply(LinkEvent::Connected, 1, &tx);
+        session.apply(LinkEvent::Messages(vec![row]), 1, &tx);
+        let mut named = Vec::new();
+        let mut messages = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AdapterEvent::Person { person, .. } => {
+                    assert_eq!(messages, 0, "the people go first");
+                    named.push((person.id.as_str().to_owned(), person.name));
+                }
+                AdapterEvent::MessageReceived { message } => {
+                    messages += 1;
+                    let sender = message.sender_id.expect("another person");
+                    assert_eq!(sender.as_str(), FRIEND);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(messages, 1);
+        assert_eq!(
+            named,
+            [
+                (FRIEND.to_owned(), "Lena".to_owned()),
+                (QUOTED.to_owned(), "+1 212-555-0143".to_owned()),
+            ]
+        );
+
+        let contact = |name: &str| {
+            LinkEvent::Contacts(vec![inbox::WaContact {
+                jid: FRIEND.into(),
+                name: Some(name.into()),
+                lid: None,
+                phone: None,
+            }])
+        };
+        session.apply(contact("Lena Example"), 1, &tx);
+        session.apply(contact("Lena Example"), 1, &tx);
+        let names: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                AdapterEvent::Person { person, .. } => Some(person.name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["Lena Example"], "one time");
+    }
 
     /// The size of each picture that the app got for the chat of FRIEND, in
     /// order. It waits until the lookups end.

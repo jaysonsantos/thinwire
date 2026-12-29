@@ -958,6 +958,7 @@ impl Core {
                 .contains(message.protocol, &message.conversation_id),
             topic_muted,
             topic_name: topic_name.as_deref(),
+            sender: self.state.sender_name(message),
             now: unix_now(),
         };
         let chat = self
@@ -1257,14 +1258,11 @@ impl Core {
                 conversation_id,
                 file_id,
             } => self.state.load_avatar(protocol, &conversation_id, file_id),
-            Intent::LoadSenderAvatar {
+            Intent::LoadPersonAvatar {
                 protocol,
-                conversation_id,
-                sender,
+                person,
                 file_id,
-            } => self
-                .state
-                .load_sender_avatar(protocol, &conversation_id, &sender, file_id),
+            } => self.state.load_person_avatar(protocol, person, file_id),
             Intent::PlayAudio {
                 protocol,
                 conversation_id,
@@ -3522,7 +3520,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:2".into(),
             id: "telegram:2:5".into(),
-            sender: "Bob".into(),
             body: "hi".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -3540,7 +3537,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Bob")),
         });
         assert!(
             matches!(&core.take_notify()[..], [NotifyCommand::Show(note)] if note.title == "Bob"),
@@ -3568,7 +3565,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:2".into(),
             id: "telegram:2:9".into(),
-            sender: "Bob".into(),
             body: "hello".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -3586,7 +3582,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Bob")),
         };
         core.notify_message(&live);
         assert!(
@@ -3629,7 +3625,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: format!("telegram:{chat}"),
             id: format!("telegram:{chat}:9"),
-            sender: "Bob".into(),
             body: body.into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -3647,7 +3642,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Bob")),
         };
         // Chat 1 is open and the window has focus: nothing.
         core.notify_message(&live(1, "seen"));
@@ -3725,7 +3720,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:9".into(),
             id: format!("telegram:9:{id}"),
-            sender: "Ada".into(),
             body: body.into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -3743,7 +3737,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         };
         core.notify_message(&live(1, 3, "secret"));
         assert!(
@@ -3816,7 +3810,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:9".into(),
             id: format!("telegram:9:{id}"),
-            sender: "Ada".into(),
             body: "hello".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -3834,7 +3827,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         };
         let pump = |core: &mut Core, events: Vec<AdapterEvent>| {
             for event in events {
@@ -3938,7 +3931,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:9".into(),
             id: format!("telegram:9:{id}"),
-            sender: "Ada".into(),
             body: "hello".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -3956,7 +3948,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         };
         let pump = |core: &mut Core, events: Vec<AdapterEvent>| {
             for event in events {
@@ -4094,7 +4086,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:9".into(),
             id: format!("telegram:9:{id}"),
-            sender: "Ada".into(),
             body: "hello".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -4112,7 +4103,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         };
         let general = |muted: bool| ChatTopic {
             protocol: ProtocolId::Telegram,
@@ -4388,7 +4379,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:2".into(),
             id: "telegram:2:9".into(),
-            sender: "Bob".into(),
             body: "hi".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -4406,7 +4396,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Bob")),
         };
         let key = NotifyKey {
             protocol: ProtocolId::Telegram,
@@ -4721,7 +4711,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: format!("telegram:{chat}"),
             id: format!("telegram:{chat}:9"),
-            sender: "Bob".into(),
             body: "private words".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -4739,7 +4728,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Bob")),
         };
         core.notify_message(&live(2));
         assert_eq!(core.take_notify().len(), 1);
@@ -4796,7 +4785,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:1".into(),
             id: "telegram:1:9".into(),
-            sender: "Ada".into(),
             body: "while away".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -4814,7 +4802,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         });
         assert_eq!(
             core.take_notify().len(),
@@ -4849,7 +4837,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:1".into(),
             id: format!("telegram:1:{id}"),
-            sender: "Ada".into(),
             body: "while away".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -4867,7 +4854,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
         };
         for id in [90, 91] {
             core.apply_event(AdapterEvent::MessageReceived { message: live(id) });
@@ -5733,7 +5720,6 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "telegram:1".into(),
                 id: "telegram:1:9".into(),
-                sender: "you".into(),
                 body: "hello".into(),
                 outbound: true,
                 delivery,

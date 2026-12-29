@@ -131,6 +131,8 @@ pub(crate) struct NotifyContext<'a> {
     pub topic_muted: bool,
     /// Name of the message's topic, for the notification title.
     pub topic_name: Option<&'a str>,
+    /// Name of the sender of the message.
+    pub sender: &'a str,
     /// Unix seconds.
     pub now: i64,
 }
@@ -275,7 +277,7 @@ impl Notifications {
         let notification = Notification {
             key: key.clone(),
             title,
-            sender: (ctx.preview && chat.is_group).then(|| message.sender.clone()),
+            sender: (ctx.preview && chat.is_group).then(|| ctx.sender.to_owned()),
             preview: if ctx.preview {
                 let text = if message.body.is_empty() && message.photo.is_some() {
                     "Photo"
@@ -507,7 +509,6 @@ mod tests {
             protocol,
             conversation_id: chat.into(),
             id: format!("{chat}:1"),
-            sender: "Bob".into(),
             body: body.into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -525,7 +526,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
+            sender_id: Some(thinwire_protocol::PersonId::new("Bob")),
         }
     }
 
@@ -542,6 +543,7 @@ mod tests {
             also_shown: None,
             topic_muted: false,
             topic_name: None,
+            sender: "Bob",
         }
     }
 

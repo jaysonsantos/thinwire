@@ -21,7 +21,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::adapter::{
-    AccountState, AdapterCommand, AdapterEvent, AdapterStatus, EventTx, ProtocolAdapter,
+    AccountState, AdapterCommand, AdapterEvent, AdapterStatus, EventTx, PersonId, ProtocolAdapter,
     ProtocolCapabilities, ProtocolId,
 };
 use crate::host::dispatch_adapters;
@@ -459,6 +459,24 @@ fn fails_load(event: &AdapterEvent, protocol: ProtocolId, chat: Option<&str>) ->
     )
 }
 
+/// The people that an event names by id.
+fn named_people(event: &AdapterEvent) -> Vec<&PersonId> {
+    match event {
+        AdapterEvent::MessageReceived { message }
+        | AdapterEvent::MessageReplaced { message, .. } => {
+            let quoted = message.reply_quote.as_ref();
+            let quoted = quoted.and_then(|quote| quote.sender_id.as_ref());
+            message.sender_id.iter().chain(quoted).collect()
+        }
+        AdapterEvent::MessagesFound { results, .. } => results
+            .iter()
+            .filter_map(|row| row.sender_id.as_ref())
+            .collect(),
+        AdapterEvent::Typing { sender_id, .. } => vec![sender_id],
+        _ => Vec::new(),
+    }
+}
+
 /// The protocol that an event names, if it names one.
 fn event_protocol(event: &AdapterEvent) -> Option<ProtocolId> {
     match event {
@@ -483,6 +501,8 @@ fn event_protocol(event: &AdapterEvent) -> Option<ProtocolId> {
 ///   its chat, and each request gets one answer at most.
 /// - Rule 8: each pairing payload (WhatsApp and Signal) carries a
 ///   generation that was sent.
+/// - Rule 11: a [`AdapterEvent::Person`] comes before the first event that
+///   has the id of that person.
 #[must_use]
 pub fn violations(
     protocol: ProtocolId,
@@ -494,6 +514,7 @@ pub fn violations(
     let mut found = Vec::new();
     let mut session = false;
     let mut answers: HashMap<u64, usize> = HashMap::new();
+    let mut people: HashSet<&PersonId> = HashSet::new();
     for (index, event) in events.iter().enumerate() {
         if let Some(named) = event_protocol(event)
             && named != protocol
@@ -505,7 +526,10 @@ pub fn violations(
         if let AdapterEvent::Account { state, .. } = event {
             match state {
                 AccountState::Linked => session = true,
-                AccountState::Unlinked => session = false,
+                AccountState::Unlinked => {
+                    session = false;
+                    people.clear();
+                }
                 AccountState::Linking => {}
             }
         }
@@ -527,6 +551,12 @@ pub fn violations(
                     conversation.id
                 ));
             }
+        }
+        if let AdapterEvent::Person { person, .. } = event {
+            people.insert(&person.id);
+        }
+        if named_people(event).iter().any(|id| !people.contains(id)) {
+            found.push(format!("#{index}: rule 11: a person with no name yet"));
         }
         if let Some((request, chat)) = answer_of(event) {
             match requests.get(&request) {
@@ -635,7 +665,6 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "c1".into(),
                 id: "m1".into(),
-                sender: String::new(),
                 body: String::new(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -679,6 +708,35 @@ mod tests {
         assert!(has("#6: names Slack"), "{found:#?}");
         assert!(has("#8: rule 1"), "{found:#?}");
         assert_eq!(found.len(), 6, "{found:#?}");
+    }
+
+    /// Rule 11: the name of a sender comes before the message, and an
+    /// unlink forgets it.
+    #[test]
+    fn a_message_of_an_unknown_person_is_found() {
+        let id = PersonId::new("p1");
+        let typing = AdapterEvent::Typing {
+            protocol: ProtocolId::Telegram,
+            conversation_id: "c1".into(),
+            topic: None,
+            sender_id: id.clone(),
+            typing: true,
+        };
+        let person = AdapterEvent::Person {
+            protocol: ProtocolId::Telegram,
+            person: crate::Person::named(id, "Ada"),
+        };
+        let found = check(&[
+            linked(AccountState::Linked),
+            typing.clone(),
+            person,
+            typing.clone(),
+            linked(AccountState::Unlinked),
+            linked(AccountState::Linked),
+            typing,
+        ]);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(found[0].contains("#1: rule 11") && found[1].contains("#6: rule 11"));
     }
 
     /// A protocol that does not send text lists no writable row.

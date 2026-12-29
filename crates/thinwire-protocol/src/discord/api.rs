@@ -64,6 +64,8 @@ pub(crate) struct ChannelSummary {
 pub(crate) struct MessageSummary {
     pub id: u64,
     pub author_id: u64,
+    /// A webhook wrote the message. One webhook writes with many names.
+    pub webhook: bool,
     pub author: String,
     pub content: String,
     /// Image attachments. A message that is only these is labeled `[image]`.
