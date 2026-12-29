@@ -42,6 +42,7 @@ serde_json.workspace = true
 # The media keys and the video thumbnails in the chat cache: one string each.
 base64 = "0.23"
 dirs.workspace = true
+phonenumber = "0.3.10"
 # `photo-resize`: a WhatsApp photo crosses the pipe as a smaller image.
 thinwire-protocol = { workspace = true, features = ["photo-resize"] }
 # `io-std`: the helper talks over its stdin and stdout.

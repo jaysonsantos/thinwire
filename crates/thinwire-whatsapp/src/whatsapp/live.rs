@@ -1201,6 +1201,31 @@ impl WhatsAppSender for LiveSender {
         })
     }
 
+    fn group_phones<'a>(&'a self, jid: &'a str) -> NamesFuture<'a> {
+        Box::pin(async move {
+            let jid: Jid = jid.parse().map_err(|_| ())?;
+            let group = self
+                .client
+                .groups()
+                .fetch_metadata(&jid)
+                .await
+                .map_err(|_| ())?;
+            Ok(group
+                .participants
+                .into_iter()
+                .filter_map(|member| {
+                    // One of the two JIDs is the LID, by the group mode.
+                    let (lid, phone) = match (member.lid, member.phone_number) {
+                        (_, Some(phone)) => (member.jid, phone),
+                        (Some(lid), None) => (lid, member.jid),
+                        (None, None) => return None,
+                    };
+                    Some((lid.to_non_ad().to_string(), phone.to_non_ad().to_string()))
+                })
+                .collect())
+        })
+    }
+
     fn phone_of<'a>(&'a self, lid: &'a str) -> PhoneFuture<'a> {
         Box::pin(async move {
             let jid: Jid = lid.parse().ok()?;

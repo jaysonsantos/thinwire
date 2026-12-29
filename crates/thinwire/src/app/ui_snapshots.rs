@@ -216,6 +216,7 @@ shots! {
     showcase => Showcase,
     all_chats => AllChats,
     link_preview => LinkPreview,
+    unsaved_senders => UnsavedSenders,
     incoming_call => IncomingCall,
     video_call => VideoCall,
 }
@@ -615,6 +616,7 @@ mod bot_buttons {
                 reply_to: None,
                 edited: false,
                 link_preview: None,
+                unsaved_sender: None,
                 keyboard: Some(MessageKeyboard {
                     rows: vec![
                         vec![callback("German"), callback("English")],
@@ -1364,6 +1366,7 @@ mod signal_removed {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
+                unsaved_sender: None,
             },
         });
         core.dispatch(Intent::SelectConversation {

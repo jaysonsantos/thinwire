@@ -387,6 +387,7 @@ impl GatedFake {
             edited: false,
             keyboard: None,
             link_preview: None,
+            unsaved_sender: None,
         }
     }
 

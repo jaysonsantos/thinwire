@@ -2109,6 +2109,24 @@ pub struct ChatMessage {
     pub keyboard: Option<crate::keyboard::MessageKeyboard>,
     /// The preview card of a web link, as the protocol sent it.
     pub link_preview: Option<crate::link_preview::LinkPreview>,
+    /// The sender is not in the address book of the user. `None` for a
+    /// saved person, and when the protocol does not say.
+    pub unsaved_sender: Option<UnsavedSender>,
+}
+
+/// A sender who is not in the address book: [`ChatMessage::sender`] is the
+/// name that this person chose, so the shell marks it. `Debug` shows no
+/// phone number.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct UnsavedSender {
+    /// The phone number, ready to show.
+    pub phone: Option<String>,
+}
+
+impl fmt::Debug for UnsavedSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UnsavedSender(<redacted>)")
+    }
 }
 
 /// How a message reached the app.
@@ -2735,6 +2753,7 @@ mod account_tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            unsaved_sender: None,
         };
         let AdapterEvent::MessageReplaced {
             protocol, message, ..

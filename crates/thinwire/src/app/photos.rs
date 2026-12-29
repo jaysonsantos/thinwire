@@ -281,7 +281,8 @@ pub(crate) fn paint_person(
     out: &mut Vec<Intent>,
 ) {
     prune_loads(ui.ctx());
-    let accent = avatar.map_or_else(
+    // Only Telegram gives an accent. Else the circle has the hue of the name.
+    let accent = avatar.filter(|_| protocol.downloads_avatar()).map_or_else(
         || super::theme::sender_index(sender) as u8,
         |avatar| avatar.accent,
     );

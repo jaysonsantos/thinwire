@@ -37,7 +37,9 @@ use crate::SecretText;
 /// Version 18 adds calls: [`WireCommand::StartCall`] and the call commands
 /// after it, [`WireEvent::Call`], [`AppLine::CallMedia`], and
 /// [`HelperLine::CallMedia`]. An older peer cannot read those lines.
-pub const PROTOCOL_VERSION: u32 = 18;
+/// Version 19 adds [`WireMessage::unsaved_sender`] and
+/// [`WireEvent::SenderAvatar`].
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// One unreadable stretch on a history page.
 ///
@@ -459,6 +461,25 @@ pub struct WireMessage {
     /// it (version 15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_preview: Option<WireLinkPreview>,
+    /// The sender is not in the address book of the user (version 19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsaved_sender: Option<WireUnsavedSender>,
+}
+
+/// A sender that is not in the address book: [`WireMessage::sender`] is the
+/// name that this person chose. `Debug` shows no phone number.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireUnsavedSender {
+    /// The phone number, ready to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+}
+
+impl fmt::Debug for WireUnsavedSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WireUnsavedSender(<redacted>)")
+    }
 }
 
 /// The preview card of a web link: the title, the text, the site, and a
@@ -788,6 +809,14 @@ pub enum WireEvent {
         conversation_id: String,
         photo: WirePhoto,
     },
+    /// The small picture of a person who sends in a group chat. `sender` is
+    /// the name on the messages of that person. No photo removes it.
+    SenderAvatar {
+        conversation_id: String,
+        sender: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        photo: Option<WirePhoto>,
+    },
     /// The reactions of one message now. An empty list has none.
     Reactions {
         conversation_id: String,
@@ -915,6 +944,7 @@ impl WireEvent {
             Self::FileReady { .. } => "file_ready",
             Self::FileFailed { .. } => "file_failed",
             Self::Avatar { .. } => "avatar",
+            Self::SenderAvatar { .. } => "sender_avatar",
             Self::Reactions { .. } => "reactions",
             Self::Call { .. } => "call",
         }
@@ -956,6 +986,7 @@ mod tests {
             reply_to: None,
             mentions: Vec::new(),
             link_preview: None,
+            unsaved_sender: None,
         }
     }
 

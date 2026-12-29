@@ -218,6 +218,11 @@ pub(super) trait WhatsAppSender: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// The LID and the phone JID of each member of a group, from WhatsApp.
+    fn group_phones<'a>(&'a self, _jid: &'a str) -> NamesFuture<'a> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// Record the id before [`Self::request_history`]. The history
     /// notification can arrive before that send finishes.
     fn allocate_history_id(&self) -> Option<String> {
@@ -257,11 +262,34 @@ pub(super) type PhoneFuture<'a> = Pin<Box<dyn Future<Output = Option<String>> + 
 /// every chat at each start is a load that WhatsApp can see.
 const AVATAR_CHATS: usize = 50;
 
-/// The most mentioned LIDs that one pass asks the device store for.
+/// Pictures of group senders that one pass asks for, and the most in one
+/// link. Only the open group asks, so WhatsApp sees no more than a user who
+/// reads that group.
+const FACE_ASKS: usize = 30;
+const FACES: usize = 200;
+
+/// The most LIDs that one pass asks the device store for.
 const PHONE_ASKS: usize = 200;
 
 /// Picture lookups that run at one time.
 const AVATAR_LOOKUPS: usize = 2;
+
+/// The small picture of a person or a group. A LID can have its picture on
+/// the phone JID only, so `other` is the second try.
+async fn small_picture(
+    sender: &dyn WhatsAppSender,
+    jid: &str,
+    other: Option<&str>,
+) -> Option<Vec<u8>> {
+    let bytes = match sender.profile_picture(jid).await {
+        Ok(bytes) => bytes,
+        Err(()) => sender.profile_picture(other?).await.ok()?,
+    };
+    tokio::task::spawn_blocking(move || thinwire_protocol::photo_resize::avatar_from_bytes(&bytes))
+        .await
+        .ok()
+        .flatten()
+}
 
 /// Boxed media download. Resolves to the plain bytes. The error has no text.
 pub(super) type DownloadFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, ()>> + Send + 'a>>;
@@ -358,12 +386,27 @@ struct State {
     avatars_asked: HashSet<String>,
     /// The chats whose picture this link found.
     avatars_found: HashSet<String>,
+    /// The picture of each group sender this link asked for, by JID.
+    faces: HashMap<String, Face>,
+    /// The person whose picture the app has for a chat and a sender name.
+    faces_sent: HashMap<(String, String), String>,
+    /// Groups this link already asked for the phone numbers of the members.
+    members_asked: HashSet<String>,
     subjects_listed: bool,
     /// Groups this link already asked for a subject. A query that fails
     /// or returns no name stays here until `begin` or `reset`. A socket
     /// reconnect does not clear it, so a miss is not asked again then.
     subjects_asked: HashSet<String>,
     older_waits: HashMap<String, OlderWait>,
+}
+
+/// The picture of one group sender.
+enum Face {
+    /// The lookup runs.
+    Asked,
+    /// WhatsApp has no picture for this JID, or the person hides it.
+    Missing,
+    Ready(Vec<u8>),
 }
 
 struct OlderWait {
@@ -498,6 +541,9 @@ impl Session {
         state.generation = NO_LINK;
         state.avatars_asked.clear();
         state.avatars_found.clear();
+        state.faces.clear();
+        state.faces_sent.clear();
+        state.members_asked.clear();
         state.subjects_listed = false;
         state.subjects_asked.clear();
         Self::clear_older_waits(state);
@@ -865,17 +911,7 @@ impl Session {
                 let gate = gate.clone();
                 lookups.spawn(async move {
                     let _permit = gate.acquire_owned().await.ok();
-                    // A LID chat can have its picture on the phone JID only.
-                    let bytes = match sender.profile_picture(&jid).await {
-                        Ok(bytes) => bytes,
-                        Err(()) => sender.profile_picture(other.as_deref()?).await.ok()?,
-                    };
-                    let small = tokio::task::spawn_blocking(move || {
-                        thinwire_protocol::photo_resize::avatar_from_bytes(&bytes)
-                    })
-                    .await
-                    .ok()
-                    .flatten()?;
+                    let small = small_picture(sender.as_ref(), &jid, other.as_deref()).await?;
                     Some((jid, small))
                 });
             }
@@ -986,10 +1022,17 @@ impl Session {
         events: &EventTx,
     ) {
         let mut found = Vec::new();
+        let mut missing = Vec::new();
         for lid in pending {
-            if let Some(phone) = sender.phone_of(lid).await {
-                found.push((lid.clone(), phone));
+            match sender.phone_of(lid).await {
+                Some(phone) => found.push((lid.clone(), phone)),
+                None => missing.push(lid.clone()),
             }
+        }
+        // The store does not know a sender of the open group: the member
+        // list of that group can, one time for each link.
+        if let Some(group) = self.claim_members(generation, &missing) {
+            found.extend(sender.group_phones(&group).await.unwrap_or_default());
         }
         if found.is_empty() {
             return;
@@ -1012,6 +1055,146 @@ impl Session {
             }
         }
         self.spawn_chat_details(&mut state, false, events);
+        self.show_faces(&mut state, events);
+    }
+
+    fn claim_members(&self, generation: u64, missing: &[String]) -> Option<String> {
+        let mut state = self.lock();
+        if state.closed || state.generation != generation {
+            return None;
+        }
+        let group = state.inbox.open_group_with(missing)?;
+        state.members_asked.insert(group.clone()).then_some(group)
+    }
+
+    /// The user opened a chat: a group looks for the phone numbers and the
+    /// pictures of its senders.
+    pub(super) fn chat_opened(&self, events: &EventTx) {
+        let mut state = self.lock();
+        self.spawn_phone_lookups(&mut state, events);
+        self.show_faces(&mut state, events);
+    }
+
+    /// Send the pictures that this link has for the senders of the open
+    /// group, and ask for the next ones.
+    fn show_faces(&self, state: &mut State, events: &EventTx) {
+        if state.closed || !state.connected || !state.announced {
+            return;
+        }
+        let Some((group, people)) = state.inbox.open_group_people() else {
+            return;
+        };
+        Self::send_faces(state, &group, &people, events);
+        let (Some(sender), Ok(runtime)) =
+            (state.sender.clone(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let mut asks: Vec<(String, Option<String>)> = Vec::new();
+        for person in &people {
+            if asks.len() >= FACE_ASKS || state.faces.len() >= FACES {
+                break;
+            }
+            // A lookup from before the phone JID was known counts too. Only a
+            // miss tries again with that JID.
+            let known = matches!(
+                state.faces.get(&person.jid),
+                Some(Face::Asked | Face::Ready(_))
+            );
+            if known || state.faces.contains_key(&person.person) {
+                continue;
+            }
+            state.faces.insert(person.person.clone(), Face::Asked);
+            let other = (person.jid != person.person).then(|| person.jid.clone());
+            asks.push((person.person.clone(), other));
+        }
+        if asks.is_empty() {
+            return;
+        }
+        let generation = state.generation;
+        let session = self.clone();
+        let events = events.clone();
+        runtime.spawn(async move {
+            let gate = Arc::new(tokio::sync::Semaphore::new(AVATAR_LOOKUPS));
+            let mut lookups = tokio::task::JoinSet::new();
+            for (person, other) in asks {
+                let sender = sender.clone();
+                let gate = gate.clone();
+                lookups.spawn(async move {
+                    let _permit = gate.acquire_owned().await.ok();
+                    let small = small_picture(sender.as_ref(), &person, other.as_deref()).await;
+                    (person, small)
+                });
+            }
+            while let Some(result) = lookups.join_next().await {
+                if let Ok((person, bytes)) = result {
+                    session.finish_face(generation, person, bytes, &events);
+                }
+            }
+        });
+    }
+
+    fn finish_face(
+        &self,
+        generation: u64,
+        person: String,
+        bytes: Option<Vec<u8>>,
+        events: &EventTx,
+    ) {
+        let mut state = self.lock();
+        if state.closed || state.generation != generation {
+            return;
+        }
+        let face = bytes
+            .filter(|bytes| !bytes.is_empty())
+            .map_or(Face::Missing, Face::Ready);
+        state.faces.insert(person, face);
+        if let Some((group, people)) = state.inbox.open_group_people() {
+            Self::send_faces(&mut state, &group, &people, events);
+        }
+    }
+
+    /// The app finds a sender picture by the sender name. So a name that two
+    /// people of the group have gets no picture: it would show the wrong
+    /// person.
+    fn send_faces(state: &mut State, group: &str, people: &[inbox::GroupPerson], events: &EventTx) {
+        for person in people {
+            let shared = people
+                .iter()
+                .any(|other| other.name == person.name && other.person != person.person);
+            let key = (group.to_owned(), person.name.clone());
+            let sent = state.faces_sent.get(&key);
+            let bytes = if shared {
+                if sent.is_none() {
+                    continue;
+                }
+                state.faces_sent.remove(&key);
+                None
+            } else {
+                let face = [&person.person, &person.jid].into_iter().find_map(|jid| {
+                    match state.faces.get(jid) {
+                        Some(Face::Ready(bytes)) => Some(bytes.clone()),
+                        _ => None,
+                    }
+                });
+                let Some(face) = face.filter(|_| sent != Some(&person.person)) else {
+                    continue;
+                };
+                state.faces_sent.insert(key, person.person.clone());
+                Some(thinwire_protocol::ImageBytes::new(face))
+            };
+            let _ = events.send(AdapterEvent::SenderAvatar {
+                protocol: ProtocolId::WhatsApp,
+                conversation_id: inbox::conversation_id(group),
+                picture: thinwire_protocol::SenderPicture {
+                    sender: person.name.clone(),
+                    avatar: thinwire_protocol::ChatAvatar {
+                        bytes,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
     }
 
     fn spawn_missing_subjects(&self, state: &mut State, events: &EventTx) {
@@ -1337,6 +1520,7 @@ impl Session {
         }
         if connected_now || history_now || messages_now {
             self.spawn_phone_lookups(&mut state, events);
+            self.show_faces(&mut state, events);
         }
         if let Some(detail) = stop {
             state.connected = false;
@@ -1595,6 +1779,10 @@ pub(super) mod fake {
         /// The phone JID of each LID that the store knows.
         pub phones: Vec<(String, String)>,
         pub phone_asks: Mutex<Vec<String>>,
+        /// The LID and the phone JID of each member that WhatsApp lists.
+        pub members: Vec<(String, String)>,
+        pub member_asks: Mutex<usize>,
+        pub picture_asks: Mutex<Vec<String>>,
     }
 
     impl FakeSender {
@@ -1707,8 +1895,21 @@ pub(super) mod fake {
             Box::pin(async { Ok(()) })
         }
 
-        fn profile_picture<'a>(&'a self, _jid: &'a str) -> DownloadFuture<'a> {
-            Box::pin(async move { self.picture.clone().ok_or(()) })
+        fn profile_picture<'a>(&'a self, jid: &'a str) -> DownloadFuture<'a> {
+            Box::pin(async move {
+                self.picture_asks
+                    .lock()
+                    .expect("fake lock")
+                    .push(jid.to_string());
+                self.picture.clone().ok_or(())
+            })
+        }
+
+        fn group_phones<'a>(&'a self, _jid: &'a str) -> NamesFuture<'a> {
+            Box::pin(async move {
+                *self.member_asks.lock().expect("fake lock") += 1;
+                Ok(self.members.clone())
+            })
         }
 
         fn send_reply<'a>(
@@ -2217,6 +2418,70 @@ mod tests {
 
     /// A mentioned LID asks the device store for its phone JID. The open
     /// chat then shows the contact name of the mention.
+    /// The senders of the open group get their phone number from the member
+    /// list when the store has none, and their picture, each one time. A
+    /// name that two people have loses its picture.
+    #[tokio::test]
+    async fn the_senders_of_the_open_group_get_a_phone_and_a_picture() {
+        const GROUP: &str = "120363000000000010@g.us";
+        const LID: &str = "223853863252019@lid";
+        const PHONE: &str = "12125550142@s.whatsapp.net";
+        async fn next_picture(
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<AdapterEvent>,
+        ) -> (String, bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(AdapterEvent::SenderAvatar { picture, .. }) = rx.recv().await {
+                        return (picture.sender, picture.avatar.ready());
+                    }
+                }
+            })
+            .await
+            .expect("a sender picture")
+        }
+        let from = |jid: &str, id: &str| {
+            let mut row = message(GROUP, id, "hola", 10);
+            row.sender_jid = Some(jid.into());
+            row.sender_name = Some("Lena".into());
+            row
+        };
+        let session = Session::default();
+        session.begin(1);
+        let (tx, mut rx) = unbounded_channel();
+        let sender = Arc::new(fake::FakeSender {
+            members: vec![(LID.into(), PHONE.into())],
+            picture: Some(crate::whatsapp::inbox::tests::PIXEL_PNG.to_vec()),
+            ..Default::default()
+        });
+        assert!(session.attach_sender(1, sender.clone()));
+        session.apply(LinkEvent::Connected, 1, &tx);
+        session.apply(LinkEvent::Messages(vec![from(LID, "m1")]), 1, &tx);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(*sender.member_asks.lock().expect("fake lock"), 0);
+
+        let _ = session.with_inbox(|inbox| inbox.view(Some(GROUP)));
+        session.chat_opened(&tx);
+        assert_eq!(next_picture(&mut rx).await, ("Lena".to_string(), true));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while session.with_inbox(|inbox| {
+            inbox
+                .open_group_people()
+                .is_none_or(|(_, people)| people[0].person != PHONE)
+        }) {
+            assert!(tokio::time::Instant::now() < deadline, "the phone is known");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        session.chat_opened(&tx);
+        assert_eq!(*sender.member_asks.lock().expect("fake lock"), 1);
+        let asked = sender.picture_asks.lock().expect("fake lock").clone();
+        let faces = asked.iter().filter(|jid| *jid != GROUP).count();
+        assert_eq!(faces, 1, "one lookup for each person: {asked:?}");
+
+        let other = from("12125550177@s.whatsapp.net", "m2");
+        session.apply(LinkEvent::Messages(vec![other]), 1, &tx);
+        assert_eq!(next_picture(&mut rx).await, ("Lena".to_string(), false));
+    }
+
     #[tokio::test]
     async fn a_mentioned_lid_gets_its_phone_from_the_store() {
         const GROUP: &str = "120363000000000010@g.us";

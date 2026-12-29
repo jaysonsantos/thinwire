@@ -1039,6 +1039,7 @@ pub(super) fn to_chat_message(
         edited: false,
         keyboard: None,
         link_preview: None,
+        unsaved_sender: None,
     }
 }
 

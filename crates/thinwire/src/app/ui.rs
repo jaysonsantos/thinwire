@@ -3146,6 +3146,7 @@ fn thread(
             outbound: message.outbound,
             person_colors,
             sender: &message.sender,
+            unsaved: message.unsaved_sender.as_ref(),
             body: shown_body(message),
             links: &message.links,
             photo: message.photo.as_ref(),
@@ -3737,6 +3738,8 @@ struct Bubble<'a> {
     /// Each other person has a bubble color (#581).
     person_colors: bool,
     sender: &'a str,
+    /// The sender is not in the address book: the name is their own choice.
+    unsaved: Option<&'a thinwire_protocol::UnsavedSender>,
     body: &'a str,
     links: &'a [MessageLink],
     photo: Option<&'a MessagePhoto>,
@@ -4388,15 +4391,7 @@ fn bubble(
                     ui.set_max_width(max_width);
                     let above = ui.scope(|ui| {
                         if message.layout.show_sender {
-                            let ink = theme::sender_ink(message.sender, ui.visuals().dark_mode);
-                            let response = ui.label(
-                                RichText::new(message.sender)
-                                    .small()
-                                    .family(theme::semibold())
-                                    .color(ink),
-                            );
-                            // The pane name already includes the sender.
-                            hide_from_accesskit(ui, response.id);
+                            sender_line(ui, message, ink.time, left + width);
                         }
                         if let Some(replied) = message.reply {
                             quote = Some(super::message_menu::quote(
@@ -4558,6 +4553,56 @@ fn bubble(
             out,
         );
     }
+}
+
+/// The name over the first bubble of a run. A person who is not in the
+/// address book has "~" before the name that they chose, and the phone number
+/// at the right end of the bubble (`right`).
+fn sender_line(ui: &mut egui::Ui, message: &Bubble<'_>, meta: egui::Color32, right: f32) {
+    let ink = theme::sender_ink(message.sender, ui.visuals().dark_mode);
+    let name = if message.unsaved.is_some() {
+        format!("~ {}", message.sender)
+    } else {
+        message.sender.to_owned()
+    };
+    let phone = message.unsaved.and_then(|sender| sender.phone.as_deref());
+    ui.scope(|ui| {
+        // The line is as high as its text, not as a button.
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.horizontal(|ui| {
+            let phone = phone.map(|phone| {
+                ui.painter().layout_no_wrap(
+                    phone.to_owned(),
+                    egui::TextStyle::Small.resolve(ui.style()),
+                    meta,
+                )
+            });
+            // A long name truncates, so the number always shows.
+            let taken = phone
+                .as_ref()
+                .map_or(0.0, |phone| phone.size().x + space::M);
+            let room = (ui.available_width() - taken).max(0.0);
+            let text = RichText::new(name)
+                .small()
+                .family(theme::semibold())
+                .color(ink);
+            let response = ui
+                .scope(|ui| {
+                    ui.set_max_width(room);
+                    ui.add(egui::Label::new(text).truncate())
+                })
+                .inner;
+            // The pane name already includes the sender.
+            hide_from_accesskit(ui, response.id);
+            if let Some(phone) = phone {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(space::M);
+                let (rect, _) = ui.allocate_exact_size(phone.size(), egui::Sense::hover());
+                let at = egui::pos2(rect.left().max(right - phone.size().x), rect.top());
+                ui.painter().galley(at, phone, meta);
+            }
+        });
+    });
 }
 
 /// The photo, the video, the voice note, and the file of a message, with
@@ -5029,7 +5074,12 @@ fn bubble_access_label(message: &Bubble<'_>) -> String {
         message.body
     };
     let mut label = if message.group {
-        format!("{} {} {body}", message.sender, message.layout.time)
+        let phone = message.unsaved.and_then(|sender| sender.phone.as_deref());
+        let sender = phone.map_or_else(
+            || message.sender.to_owned(),
+            |phone| format!("{}, {phone},", message.sender),
+        );
+        format!("{sender} {} {body}", message.layout.time)
     } else {
         body.to_owned()
     };

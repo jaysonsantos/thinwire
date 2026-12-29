@@ -26,6 +26,12 @@ pub(crate) struct RowLayout {
     pub run_end: bool,
 }
 
+/// The two messages are of one person. Two people who are not in the
+/// address book can choose the same name: their phone numbers differ.
+fn same_sender(left: &ChatMessage, right: &ChatMessage) -> bool {
+    left.sender == right.sender && left.unsaved_sender == right.unsaved_sender
+}
+
 /// Day breaks, sender runs, and times for `messages` (oldest first).
 ///
 /// A group chat names the sender at the start of each run of incoming
@@ -55,7 +61,7 @@ where
             _ => None,
         };
         let new_run = previous.is_none_or(|previous| {
-            previous.outbound || previous.sender != message.sender || day_break.is_some()
+            previous.outbound || !same_sender(previous, message) || day_break.is_some()
         });
         let time = local
             .map(|local| local.format("%H:%M").to_string())
@@ -78,7 +84,7 @@ where
             Some(next) => {
                 rows[index + 1].day_break.is_some()
                     || next.outbound != messages[index].outbound
-                    || next.sender != messages[index].sender
+                    || !same_sender(next, &messages[index])
             }
         };
     }
@@ -221,6 +227,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            unsaved_sender: None,
         }
     }
 
@@ -325,6 +332,21 @@ mod tests {
         assert_eq!(group, vec![true, false, true, false, true, true]);
         let private = thread_rows(&messages, false, &now(0));
         assert!(private.iter().all(|row| !row.show_sender));
+    }
+
+    #[test]
+    fn two_unsaved_people_with_one_name_are_two_runs() {
+        let mut messages = [
+            message("Ada", false, NOON),
+            message("Ada", false, NOON + 60),
+        ];
+        for (row, phone) in messages.iter_mut().zip(["+1 555 0100", "+1 555 0101"]) {
+            row.unsaved_sender = Some(thinwire_protocol::UnsavedSender {
+                phone: Some(phone.into()),
+            });
+        }
+        let rows = thread_rows(&messages, true, &now(0));
+        assert!(rows.iter().all(|row| row.show_sender && row.run_end));
     }
 
     #[test]
