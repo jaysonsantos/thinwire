@@ -37,8 +37,7 @@ use crate::SecretText;
 /// Version 18 adds calls: [`WireCommand::StartCall`] and the call commands
 /// after it, [`WireEvent::Call`], [`AppLine::CallMedia`], and
 /// [`HelperLine::CallMedia`]. An older peer cannot read those lines.
-/// Version 19 adds [`WireMessage::sender_id`] and [`WireEvent::Person`].
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// One unreadable stretch on a history page.
 ///
@@ -460,34 +459,6 @@ pub struct WireMessage {
     /// it (version 15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_preview: Option<WireLinkPreview>,
-    /// The id of the sender. [`WireEvent::Person`] has more about that person
-    /// (version 19).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_id: Option<String>,
-}
-
-/// What the helper knows about a person who sends in a group chat. `Debug`
-/// shows no id and no phone number.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WirePerson {
-    /// The same id as [`WireMessage::sender_id`].
-    pub id: String,
-    /// The person is not in the address book: the name is their own choice.
-    #[serde(default)]
-    pub unsaved: bool,
-    /// The phone number, ready to show.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phone: Option<String>,
-    /// The small picture.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub photo: Option<WirePhoto>,
-}
-
-impl fmt::Debug for WirePerson {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("WirePerson(<redacted>)")
-    }
 }
 
 /// The preview card of a web link: the title, the text, the site, and a
@@ -812,15 +783,10 @@ pub enum WireEvent {
     FileFailed {
         file_id: i32,
     },
-    /// The small picture of the chat `conversation_id`. A photo with no
-    /// bytes removes the picture (version 19).
+    /// The small picture of the chat `conversation_id`.
     Avatar {
         conversation_id: String,
         photo: WirePhoto,
-    },
-    /// A person who sends in a group chat, or a change of that person.
-    Person {
-        person: WirePerson,
     },
     /// The reactions of one message now. An empty list has none.
     Reactions {
@@ -949,7 +915,6 @@ impl WireEvent {
             Self::FileReady { .. } => "file_ready",
             Self::FileFailed { .. } => "file_failed",
             Self::Avatar { .. } => "avatar",
-            Self::Person { .. } => "person",
             Self::Reactions { .. } => "reactions",
             Self::Call { .. } => "call",
         }
@@ -991,7 +956,6 @@ mod tests {
             reply_to: None,
             mentions: Vec::new(),
             link_preview: None,
-            sender_id: None,
         }
     }
 

@@ -1278,15 +1278,8 @@ pub enum AdapterEvent {
         conversation_id: String,
         picture: SenderPicture,
     },
-    /// A person who sends in a group chat, or a change of that person. It
-    /// replaces what the protocol sent before for the same id.
-    Person {
-        protocol: ProtocolId,
-        person: Person,
-    },
     /// The small picture of a chat, as image bytes: a contact or a group
-    /// picture. It changes only the picture of that row. No bytes: the chat
-    /// has no picture any more.
+    /// picture. It changes only the picture of that row.
     ChatAvatar {
         protocol: ProtocolId,
         conversation_id: String,
@@ -1544,7 +1537,6 @@ impl AdapterEvent {
             | Self::Call { protocol, .. }
             | Self::ChatMembers { protocol, .. }
             | Self::SenderAvatar { protocol, .. }
-            | Self::Person { protocol, .. }
             | Self::MessagesFound { protocol, .. }
             | Self::OlderHistoryLoaded { protocol, .. }
             | Self::HistoryLoaded { protocol, .. }
@@ -1631,7 +1623,6 @@ impl AdapterEvent {
             | Self::Call { protocol, .. }
             | Self::ChatMembers { protocol, .. }
             | Self::SenderAvatar { protocol, .. }
-            | Self::Person { protocol, .. }
             | Self::MessagesFound { protocol, .. }
             | Self::HistoryLoaded { protocol, .. }
             | Self::OlderHistoryLoaded { protocol, .. } => Some(*protocol),
@@ -2118,55 +2109,6 @@ pub struct ChatMessage {
     pub keyboard: Option<crate::keyboard::MessageKeyboard>,
     /// The preview card of a web link, as the protocol sent it.
     pub link_preview: Option<crate::link_preview::LinkPreview>,
-    /// The id of the sender in the protocol, so two people with one name are
-    /// two people. [`AdapterEvent::Person`] has more about that person.
-    /// `None` when the protocol gives no id.
-    pub sender_id: Option<PersonId>,
-}
-
-/// The id of a person in the protocol: the LID for WhatsApp. `Debug` does not
-/// show it.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct PersonId(String);
-
-impl PersonId {
-    #[must_use]
-    pub fn new(id: impl Into<String>) -> Self {
-        Self(id.into())
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for PersonId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PersonId(<redacted>)")
-    }
-}
-
-/// What the protocol knows about a person who sends in a group chat. The
-/// name stays on each message. `Debug` shows no id and no phone number.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Person {
-    /// The same id as [`ChatMessage::sender_id`].
-    pub id: PersonId,
-    /// The person is not in the address book of the user: the name is their
-    /// own choice, so the shell marks it.
-    pub unsaved: bool,
-    /// The phone number, ready to show.
-    pub phone: Option<String>,
-    pub avatar: crate::media::ChatAvatar,
-}
-
-impl fmt::Debug for Person {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Person")
-            .field("unsaved", &self.unsaved)
-            .finish_non_exhaustive()
-    }
 }
 
 /// How a message reached the app.
@@ -2793,7 +2735,6 @@ mod account_tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: None,
         };
         let AdapterEvent::MessageReplaced {
             protocol, message, ..

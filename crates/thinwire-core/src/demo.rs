@@ -146,8 +146,6 @@ pub enum Scenario {
     /// Link cards under the text: a video with a play mark, an article
     /// with a wide picture, and a page with a small picture.
     LinkPreview,
-    /// A group chat with people who are not in the address book.
-    UnsavedSenders,
     /// A video call rings over an open chat (ADR 0019).
     IncomingCall,
     /// A video call runs, and the other person shows a camera.
@@ -156,7 +154,7 @@ pub enum Scenario {
 
 impl Scenario {
     /// Every scenario, in a fixed order.
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 34] = [
         Self::FirstRun,
         Self::EmptyInbox,
         Self::LongChat,
@@ -189,7 +187,6 @@ impl Scenario {
         Self::Showcase,
         Self::AllChats,
         Self::LinkPreview,
-        Self::UnsavedSenders,
         Self::IncomingCall,
         Self::VideoCall,
     ];
@@ -230,7 +227,6 @@ impl Scenario {
             Self::Showcase => "showcase",
             Self::AllChats => "all_chats",
             Self::LinkPreview => "link_preview",
-            Self::UnsavedSenders => "unsaved_senders",
             Self::IncomingCall => "incoming_call",
             Self::VideoCall => "video_call",
         }
@@ -400,13 +396,6 @@ impl Scenario {
                 set_ada_preview(&mut telegram, &preview);
                 telegram.history.insert(ADA.into(), photo_chat(photo));
                 setup.intents.push(select(ADA));
-            }
-            Self::UnsavedSenders => {
-                telegram
-                    .history
-                    .insert(BOOK_CLUB.into(), unsaved_senders_chat());
-                telegram.start.extend(unsaved_senders());
-                setup.intents.push(select(BOOK_CLUB));
             }
             Self::LinkPreview => {
                 let thread = link_preview_chat();
@@ -867,7 +856,6 @@ fn message(chat: &str, index: usize, sender: &str, body: &str, sent_at: i64) -> 
         edited: false,
         keyboard: None,
         link_preview: None,
-        sender_id: None,
     }
 }
 
@@ -1099,63 +1087,6 @@ fn two_person_chat(chat: &str, count: usize) -> Vec<ChatMessage> {
             )
         })
         .collect()
-}
-
-const LONG_NAME: &str =
-    "Bartholomew Montgomery from the book shop at the corner of the old town square";
-
-/// A group chat with a saved person, a person who is not saved and has the
-/// same name, one with a long name, and one with no name. The people and the
-/// numbers are invented.
-fn unsaved_senders_chat() -> Vec<ChatMessage> {
-    let lines = [
-        ("nora", "Nora", "Welcome, everyone!", -3 * HOUR),
-        ("nora-2", "Nora", "Thanks!", -2 * HOUR),
-        (
-            "nora-2",
-            "Nora",
-            "I bring the second book on Thursday.",
-            -2 * HOUR + MINUTE,
-        ),
-        (
-            "long",
-            LONG_NAME,
-            "Which edition do you read? I have two copies left in the shop.",
-            -HOUR,
-        ),
-        ("number", "+1 212-555-0177", "The blue one.", -30 * MINUTE),
-    ];
-    lines
-        .iter()
-        .enumerate()
-        .map(|(index, (id, sender, body, offset))| {
-            let mut row = message(BOOK_CLUB, index, sender, body, NOW + offset);
-            row.sender_id = Some(thinwire_protocol::PersonId::new(*id));
-            row
-        })
-        .collect()
-}
-
-/// The people of [`unsaved_senders_chat`] who are not in the address book.
-fn unsaved_senders() -> Vec<AdapterEvent> {
-    [
-        ("nora-2", "+1 212-555-0142", Some(AVATAR_PNG)),
-        ("long", "+44 1632 960983", None),
-    ]
-    .into_iter()
-    .map(|(id, phone, picture)| AdapterEvent::Person {
-        protocol: ProtocolId::Telegram,
-        person: thinwire_protocol::Person {
-            id: thinwire_protocol::PersonId::new(id),
-            unsaved: true,
-            phone: Some(phone.to_owned()),
-            avatar: thinwire_protocol::ChatAvatar {
-                bytes: picture.map(|png| thinwire_protocol::ImageBytes::new(png.to_vec())),
-                ..Default::default()
-            },
-        },
-    })
-    .collect()
 }
 
 /// A group chat over two days, so a day break shows.
@@ -1677,14 +1608,6 @@ mod tests {
                     assert_eq!(call.has_media(), running, "{name}");
                     assert_eq!(call.since.is_some(), running, "{name}");
                     assert!(!view.can_call(call.protocol, &call.update.conversation_id));
-                }
-                Scenario::UnsavedSenders => {
-                    let messages = view.selected_messages();
-                    assert_eq!(messages.len(), 5, "{name}");
-                    let unsaved = messages
-                        .iter()
-                        .filter(|row| view.person(row).is_some_and(|person| person.unsaved));
-                    assert_eq!(unsaved.count(), 3, "{name}");
                 }
                 Scenario::LinkPreview => {
                     let messages = view.selected_messages();
