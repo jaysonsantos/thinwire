@@ -594,12 +594,9 @@ mod bot_buttons {
             (last.protocol, last.conversation_id.clone())
         };
         let message_id = format!("{conversation_id}:bot");
-        built.core.apply_event(AdapterEvent::Person {
+        built.core.apply_event(AdapterEvent::User {
             protocol,
-            person: thinwire_protocol::Person::named(
-                thinwire_protocol::PersonId::new("Ada"),
-                "Ada",
-            ),
+            person: thinwire_protocol::User::named(thinwire_protocol::UserId::new("Ada"), "Ada"),
         });
         built.core.apply_event(AdapterEvent::MessageReceived {
             message: ChatMessage {
@@ -622,7 +619,7 @@ mod bot_buttons {
                 reply_to: None,
                 edited: false,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
                 keyboard: Some(MessageKeyboard {
                     rows: vec![
                         vec![callback("German"), callback("English")],
@@ -1349,12 +1346,9 @@ mod signal_removed {
                 avatar: Default::default(),
             },
         });
-        core.apply_event(AdapterEvent::Person {
+        core.apply_event(AdapterEvent::User {
             protocol: ProtocolId::Signal,
-            person: thinwire_protocol::Person::named(
-                thinwire_protocol::PersonId::new("Ada"),
-                "Ada",
-            ),
+            person: thinwire_protocol::User::named(thinwire_protocol::UserId::new("Ada"), "Ada"),
         });
         core.apply_event(AdapterEvent::MessageReceived {
             message: ChatMessage {
@@ -1378,7 +1372,7 @@ mod signal_removed {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         core.dispatch(Intent::SelectConversation {

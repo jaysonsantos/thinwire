@@ -274,24 +274,24 @@ pub(crate) fn paint_person(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     protocol: ProtocolId,
-    person: &thinwire_protocol::Person,
+    user: &thinwire_protocol::User,
     avatar: Option<&ChatAvatar>,
     out: &mut Vec<Intent>,
 ) {
     prune_loads(ui.ctx());
     // The circle has the hue of the name over the bubble: both use the id.
-    let accent = super::theme::sender_index(&person.id) as u8;
+    let accent = super::theme::sender_index(&user.id) as u8;
     let ink = super::theme::avatar_ink(accent, ui.visuals().dark_mode);
     ui.painter()
         .circle_filled(rect.center(), rect.width() * 0.5, ink.fill);
     // The texture key has a hash of the id, not the value. One person has one
     // texture in every chat.
-    let key = format!("sender/{:016x}", id_hash(&person.id));
+    let key = format!("sender/{:016x}", id_hash(&user.id));
     let shown = avatar.and_then(|avatar| avatar_image(ui, protocol, &key, avatar));
     if let Some(shown) = &shown {
         paint_circle(ui, &avatar_base(protocol, &key), shown, rect);
     } else {
-        paint_initials(ui, rect, &person.name, ink.text);
+        paint_initials(ui, rect, &user.name, ink.text);
     }
     if let Some(avatar) = avatar
         && protocol.downloads_avatar()
@@ -302,16 +302,16 @@ pub(crate) fn paint_person(
         && ui.is_rect_visible(rect)
         && let Some(file_id) = avatar.file_id
     {
-        out.push(Intent::LoadPersonAvatar {
+        out.push(Intent::LoadUserAvatar {
             protocol,
-            person: person.id.clone(),
+            user: user.id.clone(),
             file_id,
         });
     }
 }
 
 /// A stable hash of an id, for a texture key with no id in it.
-fn id_hash(id: &thinwire_protocol::PersonId) -> u64 {
+fn id_hash(id: &thinwire_protocol::UserId) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     id.hash(&mut hasher);

@@ -386,7 +386,7 @@ impl GatedFake {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: (!outbound).then(|| crate::PersonId::new("Ana")),
+            sender_id: (!outbound).then(|| crate::UserId::new("Ana")),
         }
     }
 
@@ -468,8 +468,8 @@ impl ProtocolAdapter for GatedFake {
                 conversation_id, ..
             } => {
                 if self.linked && conversation_id == CHAT {
-                    let ana = crate::Person::named(crate::PersonId::new("Ana"), "Ana");
-                    crate::adapter::emit_person(events, PROTOCOL, ana);
+                    let ana = crate::User::named(crate::UserId::new("Ana"), "Ana");
+                    crate::adapter::emit_user(events, PROTOCOL, ana);
                     emit_message(events, Self::message("m1", "hello", false));
                 } else {
                     Self::failed(events, Some(conversation_id.clone()));

@@ -283,9 +283,9 @@ pub enum Intent {
     },
     /// Download the photo of one person (`Snapshot::sender_avatar`). One
     /// request for each file.
-    LoadPersonAvatar {
+    LoadUserAvatar {
         protocol: ProtocolId,
-        person: thinwire_protocol::PersonId,
+        user: thinwire_protocol::UserId,
         file_id: i32,
     },
     /// Ask Telegram for this voice file. The open message must be that file

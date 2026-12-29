@@ -41,10 +41,10 @@ use std::sync::Arc;
 
 use thinwire_protocol::AccountState;
 use thinwire_protocol::{
-    AdapterCommand, AdapterError, AdapterEvent, AdapterStatus, EventTx, Person, ProtocolAdapter,
-    ProtocolCapabilities, ProtocolId, RedactedPairingSecret, SupportClass, emit_account,
-    emit_chat_list_loaded, emit_conversation, emit_history_loaded, emit_message, emit_person,
-    emit_status, emit_stopped,
+    AdapterCommand, AdapterError, AdapterEvent, AdapterStatus, EventTx, ProtocolAdapter,
+    ProtocolCapabilities, ProtocolId, RedactedPairingSecret, SupportClass, User, emit_account,
+    emit_chat_list_loaded, emit_conversation, emit_history_loaded, emit_message, emit_status,
+    emit_stopped, emit_user,
 };
 
 #[cfg(not(feature = "signal-local"))]
@@ -387,8 +387,8 @@ impl SignalAdapter {
                         for message in history {
                             // The test device knows no name but the id.
                             if let Some(id) = &message.sender_id {
-                                let person = Person::named(id.clone(), id.as_str());
-                                emit_person(events, ProtocolId::Signal, person);
+                                let user = User::named(id.clone(), id.as_str());
+                                emit_user(events, ProtocolId::Signal, user);
                             }
                             emit_message(events, message);
                         }
@@ -955,7 +955,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         }
     }
 

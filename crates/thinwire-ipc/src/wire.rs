@@ -37,9 +37,9 @@ use crate::SecretText;
 /// Version 18 adds calls: [`WireCommand::StartCall`] and the call commands
 /// after it, [`WireEvent::Call`], [`AppLine::CallMedia`], and
 /// [`HelperLine::CallMedia`]. An older peer cannot read those lines.
-/// Version 19 adds [`WireMessage::sender_id`] and [`WireEvent::Person`].
+/// Version 19 adds [`WireMessage::sender_id`] and [`WireEvent::User`].
 /// Version 20 moves the sender names from [`WireMessage`] and [`WireQuote`]
-/// to [`WirePerson::name`].
+/// to [`WireUser::name`].
 pub const PROTOCOL_VERSION: u32 = 20;
 
 /// One unreadable stretch on a history page.
@@ -461,17 +461,17 @@ pub struct WireMessage {
     /// it (version 15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_preview: Option<WireLinkPreview>,
-    /// The person who sent the message. [`WireEvent::Person`] has the name.
+    /// The account that sent the message. [`WireEvent::User`] has the name.
     /// Absent for a message of this account (version 19).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_id: Option<String>,
 }
 
-/// What the helper knows about a person who sends messages. `Debug` shows no
+/// An account that sends messages: a person or a bot. `Debug` shows no
 /// id, no name, and no phone number.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WirePerson {
+pub struct WireUser {
     /// The same id as [`WireMessage::sender_id`].
     pub id: String,
     /// The name to show (version 20).
@@ -487,9 +487,9 @@ pub struct WirePerson {
     pub photo: Option<WirePhoto>,
 }
 
-impl fmt::Debug for WirePerson {
+impl fmt::Debug for WireUser {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("WirePerson(<redacted>)")
+        f.write_str("WireUser(<redacted>)")
     }
 }
 
@@ -824,8 +824,8 @@ pub enum WireEvent {
     },
     /// A person who sends messages, or a change of that person. It comes
     /// before the first message of that person.
-    Person {
-        person: WirePerson,
+    User {
+        user: WireUser,
     },
     /// The reactions of one message now. An empty list has none.
     Reactions {
@@ -954,7 +954,7 @@ impl WireEvent {
             Self::FileReady { .. } => "file_ready",
             Self::FileFailed { .. } => "file_failed",
             Self::Avatar { .. } => "avatar",
-            Self::Person { .. } => "person",
+            Self::User { .. } => "person",
             Self::Reactions { .. } => "reactions",
             Self::Call { .. } => "call",
         }

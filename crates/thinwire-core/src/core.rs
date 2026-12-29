@@ -1258,11 +1258,11 @@ impl Core {
                 conversation_id,
                 file_id,
             } => self.state.load_avatar(protocol, &conversation_id, file_id),
-            Intent::LoadPersonAvatar {
+            Intent::LoadUserAvatar {
                 protocol,
-                person,
+                user,
                 file_id,
-            } => self.state.load_person_avatar(protocol, person, file_id),
+            } => self.state.load_user_avatar(protocol, user, file_id),
             Intent::PlayAudio {
                 protocol,
                 conversation_id,
@@ -3537,7 +3537,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Bob")),
+            sender_id: Some(thinwire_protocol::UserId::new("Bob")),
         });
         assert!(
             matches!(&core.take_notify()[..], [NotifyCommand::Show(note)] if note.title == "Bob"),
@@ -3582,7 +3582,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Bob")),
+            sender_id: Some(thinwire_protocol::UserId::new("Bob")),
         };
         core.notify_message(&live);
         assert!(
@@ -3642,7 +3642,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Bob")),
+            sender_id: Some(thinwire_protocol::UserId::new("Bob")),
         };
         // Chat 1 is open and the window has focus: nothing.
         core.notify_message(&live(1, "seen"));
@@ -3737,7 +3737,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         core.notify_message(&live(1, 3, "secret"));
         assert!(
@@ -3827,7 +3827,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         let pump = |core: &mut Core, events: Vec<AdapterEvent>| {
             for event in events {
@@ -3948,7 +3948,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         let pump = |core: &mut Core, events: Vec<AdapterEvent>| {
             for event in events {
@@ -4103,7 +4103,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         let general = |muted: bool| ChatTopic {
             protocol: ProtocolId::Telegram,
@@ -4396,7 +4396,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Bob")),
+            sender_id: Some(thinwire_protocol::UserId::new("Bob")),
         };
         let key = NotifyKey {
             protocol: ProtocolId::Telegram,
@@ -4728,7 +4728,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Bob")),
+            sender_id: Some(thinwire_protocol::UserId::new("Bob")),
         };
         core.notify_message(&live(2));
         assert_eq!(core.take_notify().len(), 1);
@@ -4802,7 +4802,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         });
         assert_eq!(
             core.take_notify().len(),
@@ -4854,7 +4854,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         for id in [90, 91] {
             core.apply_event(AdapterEvent::MessageReceived { message: live(id) });

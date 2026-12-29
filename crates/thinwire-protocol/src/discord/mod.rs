@@ -1555,7 +1555,7 @@ mod tests {
         );
         assert!(rows.iter().all(|row| row.conversation_id == id));
         let alice = events.iter().find_map(|event| match event {
-            AdapterEvent::Person { person, .. } => Some(person),
+            AdapterEvent::User { user, .. } => Some(user),
             _ => None,
         });
         let alice = alice.expect("the author comes before the row");

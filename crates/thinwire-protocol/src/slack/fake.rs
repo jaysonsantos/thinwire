@@ -495,7 +495,7 @@ impl Harness {
         self.seen
             .iter()
             .find_map(|event| match event {
-                AdapterEvent::Person { person, .. } if person.id == *id => Some(&*person.name),
+                AdapterEvent::User { user, .. } if user.id == *id => Some(&*user.name),
                 _ => None,
             })
             .expect("the person comes before the message")

@@ -16,7 +16,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Margin,
     Stroke, TextStyle, Theme, Vec2,
 };
-use thinwire_protocol::{PersonId, ProtocolKind};
+use thinwire_protocol::{ProtocolKind, UserId};
 
 /// Semantic colors for one theme. UI code reads colors only from here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,7 +278,7 @@ pub(crate) const fn avatar_ink(accent: u8, dark: bool) -> AvatarInk {
 /// people with one name have two colors, and a new name keeps the color. It is the initials color of an [`avatar_ink`] pair, so it keeps
 /// 4.5:1 on the inbound bubble in both themes.
 #[must_use]
-pub(crate) fn sender_ink(sender: &PersonId, dark: bool) -> Color32 {
+pub(crate) fn sender_ink(sender: &UserId, dark: bool) -> Color32 {
     avatar_ink(sender_index(sender) as u8, dark).text
 }
 
@@ -309,7 +309,7 @@ const DARK_PERSON: [Color32; 7] = [
 /// Palette index of a sender. The same id always gives the same index, in
 /// each chat and after a restart. The hash is FNV-1a: it spreads short ids
 /// better than a sum, so fewer people of one chat share a color.
-pub(crate) fn sender_index(sender: &PersonId) -> usize {
+pub(crate) fn sender_index(sender: &UserId) -> usize {
     let hash = sender.as_str().bytes().fold(0x811C_9DC5_u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
     });
@@ -319,7 +319,7 @@ pub(crate) fn sender_index(sender: &PersonId) -> usize {
 /// Bubble fill of a sender when each person has a color (#581). It goes
 /// with [`sender_ink`]: the same sender has the same hue in both.
 #[must_use]
-pub(crate) fn person_fill(sender: &PersonId, dark: bool) -> Color32 {
+pub(crate) fn person_fill(sender: &UserId, dark: bool) -> Color32 {
     let index = sender_index(sender);
     if dark {
         DARK_PERSON[index]
@@ -1038,7 +1038,7 @@ mod tests {
             ("dark", true, Palette::DARK),
             ("light", false, Palette::LIGHT),
         ] {
-            let nora = PersonId::new("Nora");
+            let nora = UserId::new("Nora");
             assert_eq!(person_fill(&nora, dark), person_fill(&nora, dark));
             let fills = if dark { DARK_PERSON } else { LIGHT_PERSON };
             for (index, fill) in fills.into_iter().enumerate() {
@@ -1059,7 +1059,7 @@ mod tests {
                     );
                 }
             }
-            let senders = ["Nora", "Milo", "Ada"].map(|id| person_fill(&PersonId::new(id), dark));
+            let senders = ["Nora", "Milo", "Ada"].map(|id| person_fill(&UserId::new(id), dark));
             assert_ne!(senders[0], senders[1], "{theme}");
             assert_ne!(senders[1], senders[2], "{theme}");
             assert_ne!(senders[0], senders[2], "{theme}");
@@ -1263,7 +1263,7 @@ mod tests {
     fn a_sender_keeps_one_color_and_it_is_readable_on_the_inbound_bubble() {
         for (dark, palette) in [(true, Palette::DARK), (false, Palette::LIGHT)] {
             for sender in ["Ada", "Nora", "Milo", "Ada Park", ""] {
-                let id = PersonId::new(sender);
+                let id = UserId::new(sender);
                 let ink = sender_ink(&id, dark);
                 assert_eq!(ink, sender_ink(&id, dark));
                 let ratio = contrast(ink, palette.surface);

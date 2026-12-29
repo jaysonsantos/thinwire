@@ -21,8 +21,8 @@ use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::adapter::{
-    AccountState, AdapterCommand, AdapterEvent, AdapterStatus, EventTx, PersonId, ProtocolAdapter,
-    ProtocolCapabilities, ProtocolId,
+    AccountState, AdapterCommand, AdapterEvent, AdapterStatus, EventTx, ProtocolAdapter,
+    ProtocolCapabilities, ProtocolId, UserId,
 };
 use crate::host::dispatch_adapters;
 
@@ -460,7 +460,7 @@ fn fails_load(event: &AdapterEvent, protocol: ProtocolId, chat: Option<&str>) ->
 }
 
 /// The people that an event names by id.
-fn named_people(event: &AdapterEvent) -> Vec<&PersonId> {
+fn named_users(event: &AdapterEvent) -> Vec<&UserId> {
     match event {
         AdapterEvent::MessageReceived { message }
         | AdapterEvent::MessageReplaced { message, .. } => {
@@ -501,7 +501,7 @@ fn event_protocol(event: &AdapterEvent) -> Option<ProtocolId> {
 ///   its chat, and each request gets one answer at most.
 /// - Rule 8: each pairing payload (WhatsApp and Signal) carries a
 ///   generation that was sent.
-/// - Rule 11: a [`AdapterEvent::Person`] comes before the first event that
+/// - Rule 11: a [`AdapterEvent::User`] comes before the first event that
 ///   has the id of that person.
 #[must_use]
 pub fn violations(
@@ -514,7 +514,7 @@ pub fn violations(
     let mut found = Vec::new();
     let mut session = false;
     let mut answers: HashMap<u64, usize> = HashMap::new();
-    let mut people: HashSet<&PersonId> = HashSet::new();
+    let mut users: HashSet<&UserId> = HashSet::new();
     for (index, event) in events.iter().enumerate() {
         if let Some(named) = event_protocol(event)
             && named != protocol
@@ -528,7 +528,7 @@ pub fn violations(
                 AccountState::Linked => session = true,
                 AccountState::Unlinked => {
                     session = false;
-                    people.clear();
+                    users.clear();
                 }
                 AccountState::Linking => {}
             }
@@ -552,10 +552,10 @@ pub fn violations(
                 ));
             }
         }
-        if let AdapterEvent::Person { person, .. } = event {
-            people.insert(&person.id);
+        if let AdapterEvent::User { user, .. } = event {
+            users.insert(&user.id);
         }
-        if named_people(event).iter().any(|id| !people.contains(id)) {
+        if named_users(event).iter().any(|id| !users.contains(id)) {
             found.push(format!("#{index}: rule 11: a person with no name yet"));
         }
         if let Some((request, chat)) = answer_of(event) {
@@ -714,7 +714,7 @@ mod tests {
     /// unlink forgets it.
     #[test]
     fn a_message_of_an_unknown_person_is_found() {
-        let id = PersonId::new("p1");
+        let id = UserId::new("p1");
         let typing = AdapterEvent::Typing {
             protocol: ProtocolId::Telegram,
             conversation_id: "c1".into(),
@@ -722,14 +722,14 @@ mod tests {
             sender_id: id.clone(),
             typing: true,
         };
-        let person = AdapterEvent::Person {
+        let user = AdapterEvent::User {
             protocol: ProtocolId::Telegram,
-            person: crate::Person::named(id, "Ada"),
+            user: crate::User::named(id, "Ada"),
         };
         let found = check(&[
             linked(AccountState::Linked),
             typing.clone(),
-            person,
+            user,
             typing.clone(),
             linked(AccountState::Unlinked),
             linked(AccountState::Linked),

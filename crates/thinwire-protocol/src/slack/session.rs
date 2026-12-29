@@ -34,8 +34,8 @@ use crate::adapter::{
     EventTx, ProtocolAdapter, ProtocolCapabilities, ProtocolId, emit_account,
     emit_chat_list_loaded, emit_command_failed, emit_conversation, emit_conversation_removed,
     emit_flush_secrets, emit_history_loaded, emit_message, emit_message_body,
-    emit_messages_removed, emit_notice, emit_older_history_loaded, emit_person, emit_send_accepted,
-    emit_send_rejected, emit_status, emit_stopped,
+    emit_messages_removed, emit_notice, emit_older_history_loaded, emit_send_accepted,
+    emit_send_rejected, emit_status, emit_stopped, emit_user,
 };
 use crate::clip::{Clip, ClipKind};
 use crate::media::{AudioPath, VoiceStop};
@@ -1024,7 +1024,7 @@ where
 
     /// The person who wrote `post`. An integration writes with names of its
     /// own, so such a name is part of the id.
-    async fn sender(&mut self, token: &SlackBotToken, post: &SlackPost) -> crate::Person {
+    async fn sender(&mut self, token: &SlackBotToken, post: &SlackPost) -> crate::User {
         let user = post.user.as_deref();
         let shown = post.username.as_deref().map(str::trim);
         let (id, name) = match (user, shown.filter(|name| !name.is_empty())) {
@@ -1038,7 +1038,7 @@ where
             ),
             (None, None) => ("slack:app".to_owned(), "Slack".to_owned()),
         };
-        crate::Person::named(crate::PersonId::new(id), name)
+        crate::User::named(crate::UserId::new(id), name)
     }
 
     async fn open_channel(&mut self, conversation: &str) {
@@ -1769,7 +1769,7 @@ where
         } else {
             let sender = self.sender(token, &post).await;
             let id = sender.id.clone();
-            emit_person(&self.events, ProtocolId::Slack, sender);
+            emit_user(&self.events, ProtocolId::Slack, sender);
             Some(id)
         };
         let shown = audio::present(&post.text, &post.channel, &post.ts, &post.files);

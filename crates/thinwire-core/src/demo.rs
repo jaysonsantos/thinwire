@@ -22,8 +22,8 @@ use thinwire_protocol::demo::{
 use thinwire_protocol::{
     AdapterEvent, AdapterHost, AdapterStatus, CallPhase, CallUpdate, ChatMessage, ChatTopic,
     Conversation, Delivery, ImageBytes, MessageAudio, MessageLink, MessagePhoto, MessageTopic,
-    PersonId, PhotoSize, ProtocolAdapter, ProtocolCapabilities, ProtocolId, Reaction,
-    TelegramApiSource, TelegramAuthError, TelegramAuthPhase, TelegramAuthStep, WhatsAppPhoneVault,
+    PhotoSize, ProtocolAdapter, ProtocolCapabilities, ProtocolId, Reaction, TelegramApiSource,
+    TelegramAuthError, TelegramAuthPhase, TelegramAuthStep, UserId, WhatsAppPhoneVault,
     topic_mute_id,
 };
 use tokio::runtime::Handle;
@@ -406,7 +406,7 @@ impl Scenario {
                 telegram
                     .history
                     .insert(BOOK_CLUB.into(), unsaved_senders_chat());
-                telegram.people = unsaved_senders();
+                telegram.users = unsaved_senders();
                 setup.intents.push(select(BOOK_CLUB));
             }
             Self::LinkPreview => {
@@ -871,7 +871,7 @@ fn message(chat: &str, index: usize, sender: &str, body: &str, sent_at: i64) -> 
         keyboard: None,
         link_preview: None,
         // The id is the name, except for people of `DemoScript::people`.
-        sender_id: (sender != "You").then(|| PersonId::new(sender)),
+        sender_id: (sender != "You").then(|| UserId::new(sender)),
     }
 }
 
@@ -1135,7 +1135,7 @@ fn unsaved_senders_chat() -> Vec<ChatMessage> {
 }
 
 /// The people of [`unsaved_senders_chat`]. Two are not in the address book.
-fn unsaved_senders() -> Vec<thinwire_protocol::Person> {
+fn unsaved_senders() -> Vec<thinwire_protocol::User> {
     [
         ("nora", "Nora", None, None),
         ("nora-2", "Nora", Some("+1 212-555-0142"), Some(AVATAR_PNG)),
@@ -1144,11 +1144,11 @@ fn unsaved_senders() -> Vec<thinwire_protocol::Person> {
     ]
     .into_iter()
     .map(|(id, name, phone, picture)| {
-        let mut person = thinwire_protocol::Person::named(PersonId::new(id), name);
-        person.unsaved = phone.is_some();
-        person.phone = phone.map(str::to_owned);
-        person.avatar.bytes = picture.map(|png| thinwire_protocol::ImageBytes::new(png.to_vec()));
-        person
+        let mut user = thinwire_protocol::User::named(UserId::new(id), name);
+        user.unsaved = phone.is_some();
+        user.phone = phone.map(str::to_owned);
+        user.avatar.bytes = picture.map(|png| thinwire_protocol::ImageBytes::new(png.to_vec()));
+        user
     })
     .collect()
 }
@@ -1678,7 +1678,7 @@ mod tests {
                     assert_eq!(messages.len(), 5, "{name}");
                     let unsaved = messages
                         .iter()
-                        .filter(|row| view.person(row).is_some_and(|person| person.unsaved));
+                        .filter(|row| view.user(row).is_some_and(|user| user.unsaved));
                     assert_eq!(unsaved.count(), 3, "{name}");
                 }
                 Scenario::LinkPreview => {

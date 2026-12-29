@@ -30,8 +30,8 @@ use crate::adapter::{
     emit_conversation_removed, emit_history_loaded, emit_message, emit_message_delivery,
     emit_message_edited, emit_message_keyboard, emit_message_links, emit_message_media,
     emit_message_replaced, emit_messages_removed, emit_older_history_loaded, emit_outbox_read,
-    emit_person, emit_photo_failed, emit_photo_ready, emit_send_accepted, emit_send_rejected,
-    emit_status, emit_stopped, emit_telegram_session_ended, emit_topic, outgoing_delivery,
+    emit_photo_failed, emit_photo_ready, emit_send_accepted, emit_send_rejected, emit_status,
+    emit_stopped, emit_telegram_session_ended, emit_topic, emit_user, outgoing_delivery,
 };
 use crate::secrets::{TelegramSecretKey, TelegramSecretVault};
 
@@ -1666,10 +1666,10 @@ async fn apply_update(
             remember_user(&mut live.names, &update.user);
             // A new name or picture shows on the messages that the app has.
             if live.authorized && live.names.was_sent(update.user.id) {
-                emit_person(
+                emit_user(
                     events,
                     ProtocolId::Telegram,
-                    live.names.person(update.user.id),
+                    live.names.user(update.user.id),
                 );
             }
             let changes = live.presence.user(update.user.id, user_line(&update.user));
@@ -2724,12 +2724,12 @@ async fn search_messages(
             Vec::new()
         }
     };
-    let mut people: HashMap<crate::PersonId, crate::Person> = HashMap::new();
+    let mut people: HashMap<crate::UserId, crate::User> = HashMap::new();
     let mut results = Vec::new();
     for message in messages.iter().take(crate::FOUND_MESSAGES_LIMIT) {
         let party = party_of(&message.sender_id);
         if !message.is_outgoing && !people.contains_key(&party.id()) {
-            people.insert(party.id(), found_person(party, client_id).await);
+            people.insert(party.id(), found_user(party, client_id).await);
         }
         let media = super::media_map::map_content(&message.content);
         let body = if media.text.trim().is_empty() {
@@ -2756,13 +2756,13 @@ async fn search_messages(
         ));
     }
     for person in people.into_values() {
-        emit_person(&events, ProtocolId::Telegram, person);
+        emit_user(&events, ProtocolId::Telegram, person);
     }
     send_found(&events, request, results);
 }
 
 /// The sender of a found message, from the TDLib cache.
-async fn found_person(party: MessageParty, client_id: i32) -> crate::Person {
+async fn found_user(party: MessageParty, client_id: i32) -> crate::User {
     match party {
         MessageParty::User(user_id) => {
             let mut names = NameBook::new();
@@ -2771,7 +2771,7 @@ async fn found_person(party: MessageParty, client_id: i32) -> crate::Person {
             {
                 remember_user(&mut names, &user);
             }
-            names.person(user_id)
+            names.user(user_id)
         }
         MessageParty::Chat(chat_id) => {
             let title = match tdlib_rs::functions::get_chat(chat_id, client_id).await {
@@ -2831,13 +2831,13 @@ fn remember_user(names: &mut NameBook, user: &tdlib_rs::types::User) {
 /// A chat that sends: a channel, or an admin who sends as the group.
 /// `shown_in` is the title of the chat that has the message, for a chat that
 /// the directory does not know.
-fn chat_person(directory: &ChatDirectory, chat_id: i64, shown_in: Option<&str>) -> crate::Person {
+fn chat_person(directory: &ChatDirectory, chat_id: i64, shown_in: Option<&str>) -> crate::User {
     let name = [directory.title(chat_id), shown_in]
         .into_iter()
         .flatten()
         .find(|title| !title.is_empty())
         .unwrap_or("Telegram chat");
-    crate::Person::named(MessageParty::Chat(chat_id).id(), name)
+    crate::User::named(MessageParty::Chat(chat_id).id(), name)
 }
 
 /// Send the person of a message or of a typing state, before that event.
@@ -2845,14 +2845,14 @@ fn send_party(events: &EventTx, live: &LiveInbox, party: MessageParty, shown_in:
     let person = match party {
         MessageParty::User(user_id) => {
             live.names.mark_sent(user_id);
-            live.names.person(user_id)
+            live.names.user(user_id)
         }
         MessageParty::Chat(chat_id) => {
             let shown_in = shown_in.and_then(|chat| live.directory.title(chat));
             chat_person(&live.directory, chat_id, shown_in)
         }
     };
-    emit_person(events, ProtocolId::Telegram, person);
+    emit_user(events, ProtocolId::Telegram, person);
 }
 
 /// The `Typing` event of a TDLib chat action. Only "typing a message"
@@ -5400,7 +5400,7 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "telegram:42".into(),
                 topic: Some(MessageTopic::Forum(3)),
-                sender_id: crate::PersonId::new("telegram:7"),
+                sender_id: crate::UserId::new("telegram:7"),
                 typing: true,
             }
         );

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use thinwire_protocol::{MessageTopic, PersonId, ProtocolId};
+use thinwire_protocol::{MessageTopic, ProtocolId, UserId};
 
 /// The shortest time between two "typing" states for the same thread.
 pub(crate) const SEND_EVERY: Duration = Duration::from_secs(5);
@@ -25,7 +25,7 @@ pub(crate) type Thread = (ProtocolId, String, Option<MessageTopic>);
 
 /// One person who types, and the time of the last event.
 struct Typist {
-    id: PersonId,
+    id: UserId,
     at: Instant,
 }
 
@@ -93,13 +93,7 @@ impl Typing {
 
     /// A person of `thread` started or stopped typing. `true` when the
     /// people of that thread changed.
-    pub(crate) fn note(
-        &mut self,
-        thread: Thread,
-        id: PersonId,
-        typing: bool,
-        now: Instant,
-    ) -> bool {
+    pub(crate) fn note(&mut self, thread: Thread, id: UserId, typing: bool, now: Instant) -> bool {
         let people = self.people.entry(thread.clone()).or_default();
         let found = people.iter().position(|typist| typist.id == id);
         let changed = match (typing, found) {
@@ -125,7 +119,7 @@ impl Typing {
 
     /// A message of the person `id` came in `thread`: the message ends the
     /// typing state of that person.
-    pub(crate) fn message_from(&mut self, thread: &Thread, id: &PersonId) {
+    pub(crate) fn message_from(&mut self, thread: &Thread, id: &UserId) {
         if let Some(people) = self.people.get_mut(thread) {
             people.retain(|typist| typist.id != *id);
             if people.is_empty() {
@@ -148,7 +142,7 @@ impl Typing {
     }
 
     /// The people who type in `thread`, in the order they started.
-    pub(crate) fn people(&self, thread: &Thread) -> Vec<&PersonId> {
+    pub(crate) fn people(&self, thread: &Thread) -> Vec<&UserId> {
         self.people.get(thread).map_or_else(Vec::new, |people| {
             people.iter().map(|typist| &typist.id).collect()
         })
@@ -203,8 +197,8 @@ mod tests {
         assert_eq!(typing.draft_changed(thread("a"), false, later), Some(true));
     }
 
-    fn person(id: &str) -> PersonId {
-        PersonId::new(id)
+    fn person(id: &str) -> UserId {
+        UserId::new(id)
     }
 
     #[test]

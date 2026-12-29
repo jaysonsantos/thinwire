@@ -6,7 +6,7 @@
 
 use eframe::egui::{self, RichText};
 use thinwire_core::{Intent, View};
-use thinwire_protocol::{ChatMessage, MessageActions, PersonId, ProtocolId, Reaction};
+use thinwire_protocol::{ChatMessage, MessageActions, ProtocolId, Reaction, UserId};
 
 use super::theme::{self, radius, space};
 
@@ -245,7 +245,7 @@ pub(crate) fn quote(
     ui: &mut egui::Ui,
     replied: Option<&ChatMessage>,
     carried: Option<&thinwire_protocol::ReplyQuote>,
-    person: Option<(&PersonId, &str)>,
+    person: Option<(&UserId, &str)>,
     outbound: bool,
     group: bool,
 ) -> Quote {

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::adapter::{
-    ChatMessage, ChatTopic, Conversation, Delivery, MessageTopic, Person, PersonId, ProtocolId,
+    ChatMessage, ChatTopic, Conversation, Delivery, MessageTopic, ProtocolId, User, UserId,
 };
 
 /// Page size passed to TDLib `loadChats` for the main list.
@@ -59,9 +59,9 @@ impl MessageParty {
     /// The id of the person: the id of the chat with that user, or of the
     /// chat that sends. A private chat has the id of its user in TDLib.
     #[must_use]
-    pub(super) fn id(self) -> PersonId {
+    pub(super) fn id(self) -> UserId {
         let (Self::User(id) | Self::Chat(id)) = self;
-        PersonId::new(conversation_id(id))
+        UserId::new(conversation_id(id))
     }
 }
 
@@ -465,7 +465,7 @@ pub(super) struct NameBook {
     /// The small profile photo (file id) and the accent of each user, for
     /// the picture beside the messages of a group (2026-12-10).
     pictures: HashMap<i64, (Option<i32>, u8)>,
-    /// The users that the app got as an [`AdapterEvent::Person`].
+    /// The users that the app got as an [`AdapterEvent::User`].
     /// Shared: a mapped message reads the book and marks its user.
     sent: Mutex<HashSet<i64>>,
 }
@@ -486,13 +486,13 @@ impl NameBook {
 
     /// What the app shows about a user: the name and the picture, with no
     /// download state.
-    pub(super) fn person(&self, user_id: i64) -> Person {
-        let mut person = Person::named(MessageParty::User(user_id).id(), self.user_label(user_id));
+    pub(super) fn user(&self, user_id: i64) -> User {
+        let mut user = User::named(MessageParty::User(user_id).id(), self.user_label(user_id));
         if let Some((file_id, accent)) = self.pictures.get(&user_id) {
-            person.avatar.file_id = *file_id;
-            person.avatar.accent = *accent;
+            user.avatar.file_id = *file_id;
+            user.avatar.accent = *accent;
         }
-        person
+        user
     }
 
     /// The app gets this user now.
@@ -1714,9 +1714,9 @@ mod tests {
             topic: None,
         };
         let mapped = to_chat_message(&message);
-        assert_eq!(mapped.sender_id, Some(names.person(7).id));
-        assert_eq!(names.person(7).name, "Ada Lovelace");
-        assert_eq!(names.person(7).id.as_str(), conversation_id(7));
+        assert_eq!(mapped.sender_id, Some(names.user(7).id));
+        assert_eq!(names.user(7).name, "Ada Lovelace");
+        assert_eq!(names.user(7).id.as_str(), conversation_id(7));
         assert_eq!(mapped.sent_at, 1_700_000_000);
         assert!(!mapped.outbound);
         assert_eq!(mapped.id, "telegram:9:3");

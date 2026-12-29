@@ -2,9 +2,9 @@
 
 use super::adapter::{
     AccountState, AdapterCommand, AdapterError, AdapterEvent, AdapterStatus, ChatMessage,
-    Conversation, Delivery, EventTx, Person, PersonId, ProtocolAdapter, ProtocolCapabilities,
-    ProtocolId, SupportClass, emit_account, emit_conversation, emit_message, emit_person,
-    emit_status,
+    Conversation, Delivery, EventTx, ProtocolAdapter, ProtocolCapabilities, ProtocolId,
+    SupportClass, User, UserId, emit_account, emit_conversation, emit_message, emit_status,
+    emit_user,
 };
 
 /// The one chat of the fake adapter.
@@ -95,8 +95,8 @@ impl ProtocolAdapter for FakeAdapter {
                         avatar: Default::default(),
                     },
                 );
-                let sender = Person::named(PersonId::new("worker"), "worker");
-                emit_person(events, ProtocolId::Telegram, sender.clone());
+                let sender = User::named(UserId::new("worker"), "worker");
+                emit_user(events, ProtocolId::Telegram, sender.clone());
                 emit_message(
                     events,
                     ChatMessage {

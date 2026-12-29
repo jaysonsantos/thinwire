@@ -38,10 +38,10 @@ use super::wake::AttemptCancel;
 use thinwire_protocol::clip::{Clip, ClipKind};
 use thinwire_protocol::{
     AccountState, AdapterEvent, AdapterStatus, ChatMessage, Conversation, Delivery, EventTx,
-    HistorySkipRun, HistoryStoreCursor, Person, PersonId, ProtocolId, RedactedPairingSecret,
-    SIGNAL_PREVIOUS_ACCOUNT, SIGNAL_RETAINED_RESET, SIGNAL_RETAINED_SETTLED, emit_account,
-    emit_conversation, emit_message, emit_person, emit_status, signal_retained_chat,
-    signal_retained_chat_id, signal_retained_slot, signal_retained_unreadable_detail,
+    HistorySkipRun, HistoryStoreCursor, ProtocolId, RedactedPairingSecret, SIGNAL_PREVIOUS_ACCOUNT,
+    SIGNAL_RETAINED_RESET, SIGNAL_RETAINED_SETTLED, User, UserId, emit_account, emit_conversation,
+    emit_message, emit_status, emit_user, signal_retained_chat, signal_retained_chat_id,
+    signal_retained_slot, signal_retained_unreadable_detail,
 };
 
 const DATA_DIR_MISSING: &str =
@@ -2803,9 +2803,9 @@ fn emit_retained_content(
     if message.sender_id.is_some() {
         // The people of a previous number are not the people of the live one.
         let mut person = sender_of(content, names);
-        person.id = PersonId::new(signal_retained_chat_id(slot, person.id.as_str()));
+        person.id = UserId::new(signal_retained_chat_id(slot, person.id.as_str()));
         message.sender_id = Some(person.id.clone());
-        emit_person(events, ProtocolId::Signal, person);
+        emit_user(events, ProtocolId::Signal, person);
     }
     emit_message(events, message);
 }
@@ -3947,14 +3947,14 @@ fn emit_with_sender(
     message: ChatMessage,
 ) {
     if message.sender_id.is_some() {
-        emit_person(events, ProtocolId::Signal, sender_of(content, names));
+        emit_user(events, ProtocolId::Signal, sender_of(content, names));
     }
     emit_message(events, message);
 }
 
 /// The person who sent `content`. The id is the id of the one-to-one chat
 /// with that person, so the picture of that chat is the picture of the person.
-fn sender_of(content: &Content, names: &HashMap<String, String>) -> Person {
+fn sender_of(content: &Content, names: &HashMap<String, String>) -> User {
     let id = contact_id(&content.metadata.sender);
     let name = names
         .get(&id)
@@ -3964,7 +3964,7 @@ fn sender_of(content: &Content, names: &HashMap<String, String>) -> Person {
             let uuid = content.metadata.sender.raw_uuid().to_string();
             super::group::sender_name(&uuid, names)
         });
-    Person::named(PersonId::new(id), name)
+    User::named(UserId::new(id), name)
 }
 
 fn emit_content(
@@ -4080,7 +4080,7 @@ fn row_and_message(
         edited: false,
         keyboard: None,
         link_preview: None,
-        sender_id: (!shown.outbound).then(|| PersonId::new(contact_id(&content.metadata.sender))),
+        sender_id: (!shown.outbound).then(|| UserId::new(contact_id(&content.metadata.sender))),
     };
     if let Some(media) = media
         && !view_once
@@ -9988,7 +9988,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
                     && !conversation.is_group
                     && !conversation.placeholder
         ));
-        assert!(matches!(events.get(1), Some(AdapterEvent::Person { .. })));
+        assert!(matches!(events.get(1), Some(AdapterEvent::User { .. })));
         assert!(matches!(
             events.get(2),
             Some(AdapterEvent::MessageReceived { message })
@@ -10019,7 +10019,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             Some(AdapterEvent::ConversationUpsert { conversation })
                 if conversation.id == id && conversation.is_group && !conversation.placeholder
         ));
-        assert!(matches!(events.get(1), Some(AdapterEvent::Person { .. })));
+        assert!(matches!(events.get(1), Some(AdapterEvent::User { .. })));
         assert!(matches!(
             events.get(2),
             Some(AdapterEvent::MessageReceived { message })
@@ -10065,7 +10065,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
                     && conversation.last_at == conversation.order
                     && conversation.order > 0
         ));
-        assert!(matches!(events.get(1), Some(AdapterEvent::Person { .. })));
+        assert!(matches!(events.get(1), Some(AdapterEvent::User { .. })));
         assert!(matches!(
             events.get(2),
             Some(AdapterEvent::MessageReceived { message })

@@ -45,7 +45,7 @@ use crate::adapter::{
     Delivery, EventTx, ProtocolId, emit_account, emit_chat_list_loaded, emit_command_failed,
     emit_conversation, emit_conversation_removed, emit_history_loaded, emit_message,
     emit_message_delivery, emit_message_replaced, emit_notice, emit_older_history_loaded,
-    emit_person, emit_send_accepted, emit_send_rejected, emit_status, emit_stopped,
+    emit_send_accepted, emit_send_rejected, emit_status, emit_stopped, emit_user,
 };
 use crate::clip::{Clip, ClipKind};
 
@@ -991,7 +991,7 @@ impl Owner {
             }
         }
         for message in messages.iter().filter(|row| row.author_id != bot_id) {
-            emit_person(
+            emit_user(
                 &self.events,
                 ProtocolId::Discord,
                 super::inbox::author(message),

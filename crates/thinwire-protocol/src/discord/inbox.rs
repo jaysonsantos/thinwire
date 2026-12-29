@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::api::{ChannelKind, DiscordApi, DiscordApiError, MessageSummary};
 use super::permissions::{MemberBase, can_read, can_send, channel_permissions};
-use crate::adapter::{ChatMessage, Conversation, Delivery, Person, PersonId, ProtocolId};
+use crate::adapter::{ChatMessage, Conversation, Delivery, ProtocolId, User, UserId};
 
 /// Messages loaded when a channel opens. Discord allows 1..=100.
 pub(crate) const HISTORY_LIMIT: u16 = 50;
@@ -258,13 +258,13 @@ pub(crate) fn message_body(message: &MessageSummary) -> String {
 /// The author of a message. A webhook writes for many people, each with a name
 /// of its own, so its name is part of the id.
 #[must_use]
-pub(crate) fn author(message: &MessageSummary) -> Person {
+pub(crate) fn author(message: &MessageSummary) -> User {
     let id = if message.webhook {
         format!("discord:webhook:{}:{}", message.author_id, message.author)
     } else {
         format!("discord:user:{}", message.author_id)
     };
-    Person::named(PersonId::new(id), message.author.clone())
+    User::named(UserId::new(id), message.author.clone())
 }
 
 /// Message row for the right pane. `outbound` marks the bot's own messages.

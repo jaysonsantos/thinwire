@@ -369,7 +369,7 @@ impl Reaction {
 pub struct ReplyQuote {
     /// The person who wrote the replied message. `None` when the protocol
     /// gave no sender.
-    pub sender_id: Option<PersonId>,
+    pub sender_id: Option<UserId>,
     pub text: String,
 }
 
@@ -1276,9 +1276,9 @@ pub enum AdapterEvent {
     /// before for the same id. It comes before the first event that has the
     /// id of that person (a message, a quote, a search result, or a typing
     /// state), so the shell always knows the name.
-    Person {
+    User {
         protocol: ProtocolId,
-        person: Person,
+        user: User,
     },
     /// The small picture of a chat, as image bytes: a contact or a group
     /// picture. It changes only the picture of that row. No bytes: the chat
@@ -1379,7 +1379,7 @@ pub enum AdapterEvent {
         protocol: ProtocolId,
         conversation_id: String,
         topic: Option<MessageTopic>,
-        sender_id: PersonId,
+        sender_id: UserId,
         typing: bool,
     },
     /// The state of a call now (ADR 0019).
@@ -1537,7 +1537,7 @@ impl AdapterEvent {
             | Self::ChatStatus { protocol, .. }
             | Self::Call { protocol, .. }
             | Self::ChatMembers { protocol, .. }
-            | Self::Person { protocol, .. }
+            | Self::User { protocol, .. }
             | Self::MessagesFound { protocol, .. }
             | Self::OlderHistoryLoaded { protocol, .. }
             | Self::HistoryLoaded { protocol, .. }
@@ -1623,7 +1623,7 @@ impl AdapterEvent {
             | Self::ChatStatus { protocol, .. }
             | Self::Call { protocol, .. }
             | Self::ChatMembers { protocol, .. }
-            | Self::Person { protocol, .. }
+            | Self::User { protocol, .. }
             | Self::MessagesFound { protocol, .. }
             | Self::HistoryLoaded { protocol, .. }
             | Self::OlderHistoryLoaded { protocol, .. } => Some(*protocol),
@@ -1815,7 +1815,7 @@ pub struct FoundMessage {
     /// The forum topic or bot thread of the message, as on a `ChatMessage`.
     pub topic: Option<MessageTopic>,
     /// The sender, as on a `ChatMessage`.
-    pub sender_id: Option<PersonId>,
+    pub sender_id: Option<UserId>,
     pub outbound: bool,
     /// Unix seconds when the message was sent. Zero when unknown.
     pub sent_at: i64,
@@ -2091,19 +2091,21 @@ pub struct ChatMessage {
     pub keyboard: Option<crate::keyboard::MessageKeyboard>,
     /// The preview card of a web link, as the protocol sent it.
     pub link_preview: Option<crate::link_preview::LinkPreview>,
-    /// The person who sent the message. [`AdapterEvent::Person`] has the name
+    /// The account that sent the message. [`AdapterEvent::User`] has the name
     /// and the picture. `None` for a message of this account.
-    pub sender_id: Option<PersonId>,
+    pub sender_id: Option<UserId>,
 }
 
-/// The id of a person in the protocol. Two people with one name have two ids.
-/// When a one-to-one chat with a person has a known id, the person has the
-/// id of that chat (Telegram, Signal). WhatsApp has the LID. `Debug` does not
-/// show it.
+/// The id of an account of a person or a bot: the id that the protocol itself
+/// uses, in the form of the conversation id of the one-to-one chat with that
+/// account. Telegram has `telegram:` and the user id. WhatsApp has `whatsapp:`
+/// and the LID, or the phone JID while the LID is not known. Signal has the
+/// ACI. Discord has `discord:user:`, and Slack has `slack:user:`. `Debug`
+/// does not show it.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct PersonId(String);
+pub struct UserId(String);
 
-impl PersonId {
+impl UserId {
     #[must_use]
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
@@ -2115,33 +2117,33 @@ impl PersonId {
     }
 }
 
-impl fmt::Debug for PersonId {
+impl fmt::Debug for UserId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PersonId(<redacted>)")
+        f.write_str("UserId(<redacted>)")
     }
 }
 
-/// What the protocol knows about a person who sends messages. A bot, a
-/// webhook, and a channel that sends in a group are people here too. `Debug`
-/// shows no id, no name, and no phone number.
+/// An account of the protocol that sends messages: a person or a bot, and also
+/// a webhook or a channel that sends in a group. It is never the user of this
+/// app. `Debug` shows no id, no name, and no phone number.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Person {
+pub struct User {
     /// The same id as [`ChatMessage::sender_id`].
-    pub id: PersonId,
+    pub id: UserId,
     /// The name to show.
     pub name: String,
-    /// The person is not in the address book of the user: the name is their
-    /// own choice, so the shell marks it.
+    /// Not in the address book of this account: the name is their own choice,
+    /// so the shell marks it.
     pub unsaved: bool,
     /// The phone number, ready to show.
     pub phone: Option<String>,
     pub avatar: crate::media::ChatAvatar,
 }
 
-impl Person {
-    /// A person with a name, and nothing else.
+impl User {
+    /// A user with a name, and nothing else.
     #[must_use]
-    pub fn named(id: PersonId, name: impl Into<String>) -> Self {
+    pub fn named(id: UserId, name: impl Into<String>) -> Self {
         Self {
             id,
             name: name.into(),
@@ -2152,9 +2154,9 @@ impl Person {
     }
 }
 
-impl fmt::Debug for Person {
+impl fmt::Debug for User {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Person")
+        f.debug_struct("User")
             .field("unsaved", &self.unsaved)
             .finish_non_exhaustive()
     }
@@ -2248,8 +2250,8 @@ pub(crate) fn emit_topic(events: &EventTx, topic: ChatTopic) {
     let _ = events.send(AdapterEvent::TopicUpsert { topic });
 }
 
-pub fn emit_person(events: &EventTx, protocol: ProtocolId, person: Person) {
-    let _ = events.send(AdapterEvent::Person { protocol, person });
+pub fn emit_user(events: &EventTx, protocol: ProtocolId, user: User) {
+    let _ = events.send(AdapterEvent::User { protocol, user });
 }
 
 pub fn emit_message(events: &EventTx, message: ChatMessage) {
@@ -2787,7 +2789,7 @@ mod account_tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(crate::PersonId::new("Ana")),
+            sender_id: Some(crate::UserId::new("Ana")),
         };
         let AdapterEvent::MessageReplaced {
             protocol, message, ..
@@ -2825,7 +2827,7 @@ mod search_tests {
 
     fn found(text: &str) -> FoundMessage {
         FoundMessage {
-            sender_id: Some(crate::PersonId::new("sender-fixture-d1")),
+            sender_id: Some(crate::UserId::new("sender-fixture-d1")),
             conversation_id: "chat-fixture-5c2".into(),
             message_id: "message-fixture-88a".into(),
             topic: None,

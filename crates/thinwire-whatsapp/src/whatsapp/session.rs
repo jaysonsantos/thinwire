@@ -441,7 +441,7 @@ struct State {
     faces: HashMap<String, Face>,
     /// What the app has about each person, by the id on the messages, with the
     /// version of the picture. A connection sends it again.
-    people_sent: HashMap<String, (inbox::KnownPerson, Option<u64>)>,
+    users_sent: HashMap<String, (inbox::KnownUser, Option<u64>)>,
     /// Groups this link already asked for the phone numbers of the members.
     members_asked: HashSet<String>,
     subjects_listed: bool,
@@ -595,7 +595,7 @@ impl Session {
         state.avatars_asked.clear();
         state.avatars_sent.clear();
         state.faces.clear();
-        state.people_sent.clear();
+        state.users_sent.clear();
         state.members_asked.clear();
         state.subjects_listed = false;
         state.subjects_asked.clear();
@@ -1133,8 +1133,8 @@ impl Session {
         if state.closed || !state.connected || !state.announced {
             return;
         }
-        let people = state.inbox.open_group_people();
-        Self::send_people(state, &people, events);
+        let users = state.inbox.open_group_users();
+        Self::send_users(state, &users, events);
         let (Some(sender), Ok(runtime)) =
             (state.sender.clone(), tokio::runtime::Handle::try_current())
         else {
@@ -1142,21 +1142,21 @@ impl Session {
         };
         let now = inbox::now_ms();
         let mut asks: Vec<PictureAsk> = Vec::new();
-        for person in people {
-            if !state.inbox.picture_due(&person.id, now) {
+        for user in users {
+            if !state.inbox.picture_due(&user.id, now) {
                 continue;
             }
             // A miss tries again when the phone JID came later.
-            let again = match state.faces.get(&person.id) {
+            let again = match state.faces.get(&user.id) {
                 None => state.faces.len() < FACES,
-                Some(Face::Missing(both)) => !both && person.other.is_some(),
+                Some(Face::Missing(both)) => !both && user.other.is_some(),
                 Some(Face::Asked | Face::Ready) => false,
             };
             if !again {
                 continue;
             }
-            state.faces.insert(person.id.clone(), Face::Asked);
-            asks.push(PictureAsk::new(&state.inbox, person.id));
+            state.faces.insert(user.id.clone(), Face::Asked);
+            asks.push(PictureAsk::new(&state.inbox, user.id));
             if asks.len() >= FACE_ASKS {
                 break;
             }
@@ -1207,26 +1207,26 @@ impl Session {
             Self::show_avatars(&mut state, &ask.jid, events);
         }
         state.faces.insert(ask.jid, face);
-        let people = state.inbox.open_group_people();
-        Self::send_people(&mut state, &people, events);
+        let users = state.inbox.open_group_users();
+        Self::send_users(&mut state, &users, events);
     }
 
     /// Send each person whose name, mark, phone number, or picture changed.
-    fn send_people(state: &mut State, people: &[inbox::KnownPerson], events: &EventTx) {
-        for person in people {
-            let face = state.inbox.picture(&person.id);
+    fn send_users(state: &mut State, users: &[inbox::KnownUser], events: &EventTx) {
+        for user in users {
+            let face = state.inbox.picture(&user.id);
             let version = face.map(|(version, _)| version);
-            let now = (person.clone(), version);
-            if state.people_sent.get(&person.id) == Some(&now) {
+            let now = (user.clone(), version);
+            if state.users_sent.get(&user.id) == Some(&now) {
                 continue;
             }
-            let _ = events.send(AdapterEvent::Person {
+            let _ = events.send(AdapterEvent::User {
                 protocol: ProtocolId::WhatsApp,
-                person: thinwire_protocol::Person {
-                    id: thinwire_protocol::PersonId::new(person.id.clone()),
-                    name: person.name.clone(),
-                    unsaved: person.unsaved,
-                    phone: person.phone.clone(),
+                user: thinwire_protocol::User {
+                    id: inbox::user_id(&user.id),
+                    name: user.name.clone(),
+                    unsaved: user.unsaved,
+                    phone: user.phone.clone(),
                     avatar: thinwire_protocol::ChatAvatar {
                         bytes: face.map(|(_, picture)| {
                             thinwire_protocol::ImageBytes::new(picture.bytes.clone())
@@ -1235,7 +1235,7 @@ impl Session {
                     },
                 },
             });
-            state.people_sent.insert(person.id.clone(), now);
+            state.users_sent.insert(user.id.clone(), now);
         }
     }
 
@@ -1336,8 +1336,8 @@ impl Session {
         Self::keep_answer(&mut state, jid, answer);
         Self::show_avatar(&mut state, jid, events);
         // The same person can be a sender of the open group.
-        let people = state.inbox.open_group_people();
-        Self::send_people(&mut state, &people, events);
+        let users = state.inbox.open_group_users();
+        Self::send_users(&mut state, &users, events);
     }
 
     /// Put an answer of WhatsApp into the inbox. The cache writer saves it.
@@ -1386,7 +1386,7 @@ impl Session {
 
     /// The people that a message names: its sender and the sender of its
     /// quote.
-    fn people_of(inbox: &inbox::Inbox, row: &AdapterEvent) -> Vec<inbox::KnownPerson> {
+    fn people_of(inbox: &inbox::Inbox, row: &AdapterEvent) -> Vec<inbox::KnownUser> {
         let (AdapterEvent::MessageReceived { message }
         | AdapterEvent::MessageReplaced { message, .. }) = row
         else {
@@ -1399,18 +1399,18 @@ impl Session {
         ]
         .into_iter()
         .flatten()
-        .map(|id| inbox.person(id.as_str()))
+        .map(|id| inbox.user(id.as_str()))
         .collect()
     }
 
     /// Each person that the app has and that changed.
     fn refresh_people(state: &mut State, events: &EventTx) {
-        let people: Vec<inbox::KnownPerson> = state
-            .people_sent
+        let users: Vec<inbox::KnownUser> = state
+            .users_sent
             .keys()
-            .map(|id| state.inbox.person(id))
+            .map(|id| state.inbox.user(id))
             .collect();
-        Self::send_people(state, &people, events);
+        Self::send_users(state, &users, events);
     }
 
     /// Send `rows`. A message goes after the people that it names (ADR 0010,
@@ -1430,8 +1430,8 @@ impl Session {
                 }
                 _ => None,
             };
-            let people = Self::people_of(&state.inbox, &row);
-            Self::send_people(state, &people, events);
+            let users = Self::people_of(&state.inbox, &row);
+            Self::send_users(state, &users, events);
             let _ = events.send(row);
             if let Some(jid) = jid {
                 Self::show_avatar(state, &jid, events);
@@ -1691,7 +1691,7 @@ impl Session {
         }
         if connected_now {
             // The app can have dropped the people of the account.
-            state.people_sent.clear();
+            state.users_sent.clear();
         }
         if contacts_now {
             Self::refresh_people(&mut state, events);
@@ -2626,12 +2626,12 @@ mod tests {
         ) {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if let Some(AdapterEvent::Person { person, .. }) = rx.recv().await
-                        && person.id.as_str() == id
-                        && person.phone.as_deref() == phone
-                        && person.avatar.ready()
+                    if let Some(AdapterEvent::User { user, .. }) = rx.recv().await
+                        && user.id == inbox::user_id(id)
+                        && user.phone.as_deref() == phone
+                        && user.avatar.ready()
                     {
-                        assert!(person.unsaved);
+                        assert!(user.unsaved);
                         return;
                     }
                 }
@@ -2672,7 +2672,7 @@ mod tests {
         let faces = asked.iter().filter(|jid| *jid != GROUP).count();
         assert_eq!(faces, 2, "one lookup for each person: {asked:?}");
         while let Ok(event) = rx.try_recv() {
-            assert!(!matches!(event, AdapterEvent::Person { .. }), "no repeat");
+            assert!(!matches!(event, AdapterEvent::User { .. }), "no repeat");
         }
     }
 
@@ -2701,14 +2701,14 @@ mod tests {
         let mut messages = 0;
         while let Ok(event) = rx.try_recv() {
             match event {
-                AdapterEvent::Person { person, .. } => {
+                AdapterEvent::User { user, .. } => {
                     assert_eq!(messages, 0, "the people go first");
-                    named.push((person.id.as_str().to_owned(), person.name));
+                    named.push((user.id, user.name));
                 }
                 AdapterEvent::MessageReceived { message } => {
                     messages += 1;
                     let sender = message.sender_id.expect("another person");
-                    assert_eq!(sender.as_str(), FRIEND);
+                    assert_eq!(sender, inbox::user_id(FRIEND));
                 }
                 _ => {}
             }
@@ -2717,8 +2717,8 @@ mod tests {
         assert_eq!(
             named,
             [
-                (FRIEND.to_owned(), "Lena".to_owned()),
-                (QUOTED.to_owned(), "+1 212-555-0143".to_owned()),
+                (inbox::user_id(FRIEND), "Lena".to_owned()),
+                (inbox::user_id(QUOTED), "+1 212-555-0143".to_owned()),
             ]
         );
 
@@ -2734,7 +2734,7 @@ mod tests {
         session.apply(contact("Lena Example"), 1, &tx);
         let names: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|event| match event {
-                AdapterEvent::Person { person, .. } => Some(person.name),
+                AdapterEvent::User { user, .. } => Some(user.name),
                 _ => None,
             })
             .collect();
@@ -2905,8 +2905,8 @@ mod tests {
         session.chat_opened(&tx);
         let mut shown = false;
         while let Ok(event) = rx.try_recv() {
-            if let AdapterEvent::Person { person, .. } = event {
-                shown |= person.avatar.bytes.is_some();
+            if let AdapterEvent::User { user, .. } = event {
+                shown |= user.avatar.bytes.is_some();
             }
         }
         assert!(shown);

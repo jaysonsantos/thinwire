@@ -9,8 +9,8 @@ use thinwire_core::mutes::ChatMute;
 use thinwire_protocol::ProtocolKind;
 use thinwire_protocol::{
     AccountState, AdapterStatus, ChatAvatar, ChatMessage, Delivery, MessageLink, MessagePhoto,
-    MessageTopic, PersonId, ProtocolId, SIGNAL_DEVICE_REMOVED, SIGNAL_LINK_CHECK,
-    StoreAccessReason, topic_mute_id,
+    MessageTopic, ProtocolId, SIGNAL_DEVICE_REMOVED, SIGNAL_LINK_CHECK, StoreAccessReason, UserId,
+    topic_mute_id,
 };
 
 use super::audio::Player;
@@ -3148,7 +3148,7 @@ fn thread(
             person_colors,
             sender: snapshot.sender_name(message),
             sender_id: message.sender_id.as_ref(),
-            person: snapshot.person(message),
+            user: snapshot.user(message),
             body: shown_body(message),
             links: &message.links,
             photo: message.photo.as_ref(),
@@ -3746,9 +3746,9 @@ struct Bubble<'a> {
     person_colors: bool,
     sender: &'a str,
     /// `None` for an own message.
-    sender_id: Option<&'a PersonId>,
+    sender_id: Option<&'a UserId>,
     /// What the protocol knows about the sender. `None` for an own message.
-    person: Option<&'a thinwire_protocol::Person>,
+    user: Option<&'a thinwire_protocol::User>,
     body: &'a str,
     links: &'a [MessageLink],
     photo: Option<&'a MessagePhoto>,
@@ -3762,7 +3762,7 @@ struct Bubble<'a> {
     /// in the thread.
     reply_quote: Option<&'a thinwire_protocol::ReplyQuote>,
     /// The other person who wrote the replied message.
-    quoted: Option<(&'a PersonId, &'a str)>,
+    quoted: Option<(&'a UserId, &'a str)>,
     /// The id of the message that this one replies to. A click on the quote
     /// scrolls to it.
     reply_id: Option<&'a str>,
@@ -4550,7 +4550,7 @@ fn bubble(
     // tail of the bubble does.
     if gutter > 0.0
         && message.layout.run_end
-        && let Some(person) = message.person
+        && let Some(user) = message.user
         && let Some(rect) = bubble_rect
     {
         let left = rect.left() - gutter;
@@ -4558,7 +4558,7 @@ fn bubble(
             egui::pos2(left, rect.bottom() - SENDER_PIC),
             egui::vec2(SENDER_PIC, SENDER_PIC),
         );
-        super::photos::paint_person(ui, pic, message.protocol, person, message.picture, out);
+        super::photos::paint_person(ui, pic, message.protocol, user, message.picture, out);
     }
 }
 
@@ -4569,7 +4569,7 @@ fn quoted_person<'a>(
     snapshot: &'a View<'_>,
     message: &'a ChatMessage,
     replied: Option<&'a ChatMessage>,
-) -> Option<(&'a PersonId, &'a str)> {
+) -> Option<(&'a UserId, &'a str)> {
     let id = match replied {
         Some(found) => found.sender_id.as_ref(),
         None => message.reply_quote.as_ref()?.sender_id.as_ref(),
@@ -4580,9 +4580,9 @@ fn quoted_person<'a>(
 /// The phone number of a sender who is not in the address book.
 fn unsaved_phone<'a>(message: &Bubble<'a>) -> Option<&'a str> {
     message
-        .person
-        .filter(|person| message.group && person.unsaved)
-        .and_then(|person| person.phone.as_deref())
+        .user
+        .filter(|user| message.group && user.unsaved)
+        .and_then(|user| user.phone.as_deref())
 }
 
 /// The name over the first bubble of a run. A person who is not in the
@@ -4592,7 +4592,7 @@ fn sender_line(ui: &mut egui::Ui, message: &Bubble<'_>, meta: egui::Color32, rig
     let ink = message
         .sender_id
         .map_or(meta, |id| theme::sender_ink(id, ui.visuals().dark_mode));
-    let name = if message.person.is_some_and(|person| person.unsaved) {
+    let name = if message.user.is_some_and(|user| user.unsaved) {
         format!("~ {}", message.sender)
     } else {
         message.sender.to_owned()
@@ -5454,7 +5454,7 @@ mod tests {
         use super::{bubble_ink, egui, theme};
 
         for palette in [&theme::Palette::LIGHT, &theme::Palette::DARK] {
-            let person = theme::person_fill(&super::PersonId::new("Ada"), false);
+            let person = theme::person_fill(&super::UserId::new("Ada"), false);
             // Only emoji: no fill, and the marks have the inks of the thread.
             let emoji = bubble_ink(palette, true, true, Some(person));
             assert_eq!(emoji.fill, egui::Color32::TRANSPARENT);

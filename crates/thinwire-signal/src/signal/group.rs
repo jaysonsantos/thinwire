@@ -167,7 +167,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         let commands = [
             AdapterCommand::Connect { protocol },

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use thinwire_protocol::{
-    AdapterCommand, AdapterEvent, AdapterStatus, FakeAdapter, PersonId, ProtocolAdapter, ProtocolId,
+    AdapterCommand, AdapterEvent, AdapterStatus, FakeAdapter, ProtocolAdapter, ProtocolId, UserId,
 };
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::timeout;
@@ -70,12 +70,12 @@ async fn fake_adapter_pushes_events_from_worker_without_ui_apis() {
         other => panic!("expected conversation, got {other:?}"),
     }
 
-    let person = timeout(Duration::from_secs(1), rx.recv())
+    let user = timeout(Duration::from_secs(1), rx.recv())
         .await
         .expect("person event should arrive")
         .expect("channel open");
-    match person {
-        AdapterEvent::Person { person, .. } => assert_eq!(person.id.as_str(), "worker"),
+    match user {
+        AdapterEvent::User { user, .. } => assert_eq!(user.id.as_str(), "worker"),
         other => panic!("expected the sender before the message, got {other:?}"),
     }
 
@@ -87,7 +87,7 @@ async fn fake_adapter_pushes_events_from_worker_without_ui_apis() {
         AdapterEvent::MessageReceived { message } => {
             assert_eq!(message.body, "event from tokio worker");
             assert_eq!(
-                message.sender_id.as_ref().map(PersonId::as_str),
+                message.sender_id.as_ref().map(UserId::as_str),
                 Some("worker")
             );
             assert!(message.sent_at > 0, "the fake fills the send time");

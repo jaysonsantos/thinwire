@@ -867,8 +867,8 @@ pub struct Snapshot {
     /// completion after "@" in the compose field.
     chat_members: HashMap<(ProtocolId, String), Vec<thinwire_protocol::ChatMember>>,
     /// The people who send messages, by their id in the protocol
-    /// (`AdapterEvent::Person`).
-    people: HashMap<(ProtocolId, thinwire_protocol::PersonId), thinwire_protocol::Person>,
+    /// (`AdapterEvent::User`).
+    users: HashMap<(ProtocolId, thinwire_protocol::UserId), thinwire_protocol::User>,
     /// The chats whose people this session already asked for.
     members_asked: HashSet<(ProtocolId, String)>,
     /// Photos and videos attached to a thread and not sent yet, in order.
@@ -1265,7 +1265,7 @@ impl std::fmt::Debug for ChatFindHit {
     }
 }
 
-/// The name of a sender that no [`AdapterEvent::Person`] named.
+/// The name of a sender that no [`AdapterEvent::User`] named.
 pub const UNKNOWN_SENDER: &str = "Unknown sender";
 
 /// One found message and its chat.
@@ -1396,7 +1396,7 @@ impl Snapshot {
             typing: crate::typing::Typing::default(),
             chat_status: HashMap::new(),
             chat_members: HashMap::new(),
-            people: HashMap::new(),
+            users: HashMap::new(),
             members_asked: HashSet::new(),
             attachments: HashMap::new(),
             attachment_note: None,
@@ -2035,7 +2035,7 @@ impl Snapshot {
                 self.auth_rejection = Some(error);
             }
             AdapterEvent::TelegramSessionEnded => self.end_telegram_session(),
-            AdapterEvent::Person { protocol, person } => self.note_person(protocol, person),
+            AdapterEvent::User { protocol, user } => self.note_user(protocol, user),
             AdapterEvent::AccountEnded { protocol } => {
                 self.ended_accounts.push(protocol);
                 if protocol == ProtocolId::Signal {
@@ -3407,8 +3407,8 @@ impl Snapshot {
 
     /// The person who sent `message`. `None` for a message of this account.
     #[must_use]
-    pub fn person(&self, message: &ChatMessage) -> Option<&thinwire_protocol::Person> {
-        self.people
+    pub fn user(&self, message: &ChatMessage) -> Option<&thinwire_protocol::User> {
+        self.users
             .get(&(message.protocol, message.sender_id.clone()?))
     }
 
@@ -3416,10 +3416,10 @@ impl Snapshot {
     /// message (ADR 0010, rule 11), so [`UNKNOWN_SENDER`] is a safety net: an
     /// id never shows.
     #[must_use]
-    pub fn person_name(&self, protocol: ProtocolId, id: &thinwire_protocol::PersonId) -> &str {
-        self.people
+    pub fn person_name(&self, protocol: ProtocolId, id: &thinwire_protocol::UserId) -> &str {
+        self.users
             .get(&(protocol, id.clone()))
-            .map_or(UNKNOWN_SENDER, |person| person.name.as_str())
+            .map_or(UNKNOWN_SENDER, |user| user.name.as_str())
     }
 
     /// The name of the sender of a message, or "You".
@@ -3435,7 +3435,7 @@ impl Snapshot {
     fn name_or_you(
         &self,
         protocol: ProtocolId,
-        id: Option<&thinwire_protocol::PersonId>,
+        id: Option<&thinwire_protocol::UserId>,
         outbound: bool,
     ) -> &str {
         match id {
@@ -7573,9 +7573,9 @@ impl Snapshot {
                 message.protocol == ProtocolId::Signal
                     && thinwire_protocol::signal_retained_slot(&message.conversation_id).is_some()
             }
-            AdapterEvent::Person { protocol, person } => {
+            AdapterEvent::User { protocol, user } => {
                 *protocol == ProtocolId::Signal
-                    && thinwire_protocol::signal_retained_slot(person.id.as_str()).is_some()
+                    && thinwire_protocol::signal_retained_slot(user.id.as_str()).is_some()
             }
             AdapterEvent::OlderHistoryLoaded {
                 protocol,
@@ -7890,7 +7890,7 @@ impl Snapshot {
         // A new session asks for the people of a chat again.
         self.chat_members.retain(|(owner, _), _| *owner != protocol);
         // The history of a previous Signal number stays, with its people.
-        self.people.retain(|(owner, id), _| {
+        self.users.retain(|(owner, id), _| {
             *owner != protocol || thinwire_protocol::signal_retained_slot(id.as_str()).is_some()
         });
         self.chat_keyboards
@@ -8701,17 +8701,17 @@ impl Snapshot {
     }
 
     /// Keep a person. The same picture file keeps its download state.
-    fn note_person(&mut self, protocol: ProtocolId, mut person: thinwire_protocol::Person) {
-        let key = (protocol, person.id.clone());
-        if let Some(known) = self.people.get(&key)
-            && person.avatar.file_id.is_some()
-            && known.avatar.file_id == person.avatar.file_id
+    fn note_user(&mut self, protocol: ProtocolId, mut user: thinwire_protocol::User) {
+        let key = (protocol, user.id.clone());
+        if let Some(known) = self.users.get(&key)
+            && user.avatar.file_id.is_some()
+            && known.avatar.file_id == user.avatar.file_id
         {
-            let accent = person.avatar.accent;
-            person.avatar.clone_from(&known.avatar);
-            person.avatar.accent = accent;
+            let accent = user.avatar.accent;
+            user.avatar.clone_from(&known.avatar);
+            user.avatar.accent = accent;
         }
-        self.people.insert(key, person);
+        self.users.insert(key, user);
     }
 
     /// The picture of the sender of a message. The picture of the person goes
@@ -8720,30 +8720,30 @@ impl Snapshot {
     /// name never finds a picture, because two people can have one name.
     #[must_use]
     pub fn sender_avatar(&self, message: &ChatMessage) -> Option<&thinwire_protocol::ChatAvatar> {
-        let person = self.person(message)?;
-        if person.avatar.ready() || person.avatar.file_id.is_some() {
-            return Some(&person.avatar);
+        let user = self.user(message)?;
+        if user.avatar.ready() || user.avatar.file_id.is_some() {
+            return Some(&user.avatar);
         }
-        self.conversation(message.protocol, person.id.as_str())
+        self.conversation(message.protocol, user.id.as_str())
             .map(|row| &row.avatar)
             .filter(|avatar| avatar.ready())
-            .or(Some(&person.avatar))
+            .or(Some(&user.avatar))
     }
 
     /// Download the photo of one person. One request for each file.
-    pub(crate) fn load_person_avatar(
+    pub(crate) fn load_user_avatar(
         &mut self,
         protocol: ProtocolId,
-        person: thinwire_protocol::PersonId,
+        user: thinwire_protocol::UserId,
         file_id: i32,
     ) {
         if !protocol.downloads_avatar() {
             return;
         }
-        let Some(person) = self.people.get_mut(&(protocol, person)) else {
+        let Some(user) = self.users.get_mut(&(protocol, user)) else {
             return;
         };
-        let avatar = &mut person.avatar;
+        let avatar = &mut user.avatar;
         if avatar.file_id != Some(file_id) || avatar.ready() || avatar.failed {
             return;
         }
@@ -8773,8 +8773,8 @@ impl Snapshot {
         );
         self.background_media.remove(&(protocol, file_id));
         self.photo_downloads.remove(&(protocol, file_id));
-        for ((owner, _), person) in &mut self.people {
-            let avatar = &mut person.avatar;
+        for ((owner, _), user) in &mut self.users {
+            let avatar = &mut user.avatar;
             if *owner != protocol || avatar.file_id != Some(file_id) {
                 continue;
             }
@@ -8882,8 +8882,8 @@ impl Snapshot {
 
     fn photo_failed(&mut self, protocol: ProtocolId, file_id: i32) {
         self.photo_downloads.remove(&(protocol, file_id));
-        for ((owner, _), person) in &mut self.people {
-            let avatar = &mut person.avatar;
+        for ((owner, _), user) in &mut self.users {
+            let avatar = &mut user.avatar;
             if *owner == protocol && avatar.file_id == Some(file_id) {
                 avatar.failed = true;
             }
@@ -11496,7 +11496,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         }
     }
 
@@ -12739,10 +12739,10 @@ mod tests {
     }
 
     /// A person whose name is the id.
-    fn person(protocol: ProtocolId, name: &str) -> AdapterEvent {
-        AdapterEvent::Person {
+    fn user(protocol: ProtocolId, name: &str) -> AdapterEvent {
+        AdapterEvent::User {
             protocol,
-            person: thinwire_protocol::Person::named(thinwire_protocol::PersonId::new(name), name),
+            user: thinwire_protocol::User::named(thinwire_protocol::UserId::new(name), name),
         }
     }
 
@@ -12751,7 +12751,7 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: chat.into(),
             topic,
-            sender_id: thinwire_protocol::PersonId::new(who),
+            sender_id: thinwire_protocol::UserId::new(who),
             typing: on,
         }
     }
@@ -12764,7 +12764,7 @@ mod tests {
         let mut snapshot = telegram_chat_with_rows(&[(5, false)]);
         let forum = Some(MessageTopic::Forum(3));
         for name in ["Ada", "Bob", "Cy", "Di"] {
-            snapshot.apply(person(ProtocolId::Telegram, name));
+            snapshot.apply(user(ProtocolId::Telegram, name));
         }
         snapshot.apply(typing_event("telegram:2", None, "Bob", true));
         snapshot.apply(typing_event("telegram:1", forum, "Cy", true));
@@ -12780,7 +12780,7 @@ mod tests {
         assert_eq!(snapshot.typing_line().as_deref(), Some("Di is typing…"));
 
         let mut message = telegram_text(1, 6, "Hello");
-        message.sender_id = Some(thinwire_protocol::PersonId::new("Di"));
+        message.sender_id = Some(thinwire_protocol::UserId::new("Di"));
         message.arrival = thinwire_protocol::Arrival::Live;
         snapshot.apply(typing_event("telegram:1", None, "Ada", true));
         snapshot.apply(AdapterEvent::MessageReceived { message });
@@ -14240,10 +14240,10 @@ mod tests {
         bibi.avatar.bytes = Some(ImageBytes::new(vec![1, 2, 3]));
         snapshot.apply(AdapterEvent::ConversationUpsert { conversation: bibi });
         let mut ready = |id: &str| {
-            let id = thinwire_protocol::PersonId::new(id);
-            snapshot.apply(AdapterEvent::Person {
+            let id = thinwire_protocol::UserId::new(id);
+            snapshot.apply(AdapterEvent::User {
                 protocol: ProtocolId::Telegram,
-                person: thinwire_protocol::Person::named(id.clone(), "Bibi Paulino"),
+                user: thinwire_protocol::User::named(id.clone(), "Bibi Paulino"),
             });
             let mut row = telegram_text(-5, 1, "hi");
             row.sender_id = Some(id);
@@ -14259,10 +14259,10 @@ mod tests {
     fn a_person_is_found_by_the_sender_id() {
         let store = SecretStore::memory();
         let mut snapshot = ready_with_chats(&store);
-        let id = thinwire_protocol::PersonId::new("1@lid");
-        let person = |phone: &str| AdapterEvent::Person {
+        let id = thinwire_protocol::UserId::new("1@lid");
+        let user = |phone: &str| AdapterEvent::User {
             protocol: ProtocolId::Telegram,
-            person: thinwire_protocol::Person {
+            user: thinwire_protocol::User {
                 id: id.clone(),
                 name: "Lena".into(),
                 unsaved: true,
@@ -14273,36 +14273,36 @@ mod tests {
         let mut row = telegram_text(-5, 1, "hi");
         row.sender_id = Some(id.clone());
         assert_eq!(snapshot.sender_name(&row), UNKNOWN_SENDER, "no raw id");
-        snapshot.apply(person("1"));
-        snapshot.apply(person("2"));
-        let found = snapshot.person(&row).expect("the person");
+        snapshot.apply(user("1"));
+        snapshot.apply(user("2"));
+        let found = snapshot.user(&row).expect("the person");
         assert_eq!(found.phone.as_deref(), Some("2"));
         assert_eq!(snapshot.sender_name(&row), "Lena");
         row.outbound = true;
         assert_eq!(snapshot.sender_name(&row), "You");
         row.outbound = false;
         row.protocol = ProtocolId::Signal;
-        assert!(snapshot.person(&row).is_none(), "another account");
+        assert!(snapshot.user(&row).is_none(), "another account");
         row.protocol = ProtocolId::Telegram;
         snapshot.end_session(ProtocolId::Telegram);
-        assert!(snapshot.person(&row).is_none());
+        assert!(snapshot.user(&row).is_none());
     }
 
     #[test]
     fn a_sender_picture_downloads_once_and_fills_from_the_file() {
-        use thinwire_protocol::{ChatAvatar, Person, PersonId};
+        use thinwire_protocol::{ChatAvatar, User, UserId};
 
         let store = SecretStore::memory();
         let mut snapshot = ready_with_chats(&store);
         snapshot.take_commands();
-        let id = PersonId::new("telegram:7");
+        let id = UserId::new("telegram:7");
         let ada = |accent| {
-            let mut person = Person::named(id.clone(), "Ada");
-            person.avatar.file_id = Some(70);
-            person.avatar.accent = accent;
-            AdapterEvent::Person {
+            let mut user = User::named(id.clone(), "Ada");
+            user.avatar.file_id = Some(70);
+            user.avatar.accent = accent;
+            AdapterEvent::User {
                 protocol: ProtocolId::Telegram,
-                person,
+                user,
             }
         };
         let mut row = telegram_text(-5, 1, "hi");
@@ -14312,7 +14312,7 @@ mod tests {
         let avatar = snapshot.sender_avatar(&row).expect("picture");
         assert_eq!(avatar.file_id, Some(70));
         for _ in 0..2 {
-            snapshot.load_person_avatar(ProtocolId::Telegram, id.clone(), 70);
+            snapshot.load_user_avatar(ProtocolId::Telegram, id.clone(), 70);
         }
         let downloads = snapshot
             .take_commands()
@@ -14342,10 +14342,10 @@ mod tests {
     /// and they come with no session, as its messages do.
     #[test]
     fn a_retained_person_needs_no_session() {
-        let id = |id: &str| thinwire_protocol::PersonId::new(id);
+        let id = |id: &str| thinwire_protocol::UserId::new(id);
         let mut snapshot = Snapshot::new();
         for who in ["retained:1:aa", "bb"] {
-            snapshot.apply(person(ProtocolId::Signal, who));
+            snapshot.apply(user(ProtocolId::Signal, who));
         }
         let name = |snapshot: &Snapshot, who: &str| {
             snapshot
@@ -15048,7 +15048,7 @@ mod tests {
 
     fn found(chat: i64, id: i64, sent_at: i64, text: &str) -> FoundMessage {
         FoundMessage {
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             conversation_id: format!("telegram:{chat}"),
             message_id: format!("telegram:{chat}:{id}"),
             topic: None,
@@ -15622,7 +15622,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         snapshot.apply(AdapterEvent::OlderHistoryLoaded {
@@ -15666,7 +15666,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         assert_eq!(snapshot.older_state(), OlderState::Idle);
@@ -17028,7 +17028,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         snapshot.select_conversation("ada".into());
@@ -17151,7 +17151,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         snapshot.select_conversation("ada".into());
@@ -17255,7 +17255,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         snapshot.apply(AdapterEvent::ConversationUpsert {
             conversation: conversation.clone(),
@@ -17363,7 +17363,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         snapshot.apply(AdapterEvent::ConversationUpsert {
             conversation: previous,
@@ -17430,7 +17430,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Bea")),
+                sender_id: Some(thinwire_protocol::UserId::new("Bea")),
             },
         });
 
@@ -17630,7 +17630,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         snapshot.pane.protocol = ProtocolId::Signal;
@@ -17688,7 +17688,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         let pages = [
             [(base + 4, "e"), (base + 5, "f")],
@@ -17810,7 +17810,7 @@ mod tests {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
-                    sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                    sender_id: Some(thinwire_protocol::UserId::new("Ada")),
                 },
             });
         }
@@ -17861,7 +17861,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         snapshot.pane.protocol = ProtocolId::Signal;
@@ -17949,7 +17949,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         snapshot.select_retained_signal(1);
@@ -18095,7 +18095,7 @@ mod tests {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
-                    sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                    sender_id: Some(thinwire_protocol::UserId::new("Ada")),
                 },
             });
             snapshot.apply(AdapterEvent::Status {
@@ -18217,7 +18217,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         snapshot.select_retained_signal(1);
@@ -18403,7 +18403,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         snapshot.select_retained_signal(1);
@@ -19325,7 +19325,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("worker")),
+                sender_id: Some(thinwire_protocol::UserId::new("worker")),
             },
         });
         assert_eq!(
@@ -19649,7 +19649,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         snapshot.apply(AdapterEvent::MessageReceived {
@@ -19674,7 +19674,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         snapshot.apply(AdapterEvent::MessageReceived {
@@ -19699,7 +19699,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         let bodies: Vec<_> = snapshot
@@ -19782,7 +19782,7 @@ mod tests {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
-                    sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                    sender_id: Some(thinwire_protocol::UserId::new("Ada")),
                 },
             });
         }
@@ -19849,7 +19849,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         let _ = snapshot.take_commands();
@@ -20045,7 +20045,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
-                sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         snapshot.apply(AdapterEvent::ChatListLoaded {
@@ -20333,7 +20333,7 @@ mod tests {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
-                    sender_id: Some(thinwire_protocol::PersonId::new("Ana")),
+                    sender_id: Some(thinwire_protocol::UserId::new("Ana")),
                 },
             });
             snapshot.apply(AdapterEvent::HistoryLoaded {
@@ -23324,7 +23324,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(thinwire_protocol::PersonId::new("Ada")),
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         }
     }
 

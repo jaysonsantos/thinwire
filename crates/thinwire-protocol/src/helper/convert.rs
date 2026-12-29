@@ -8,7 +8,7 @@ use thinwire_ipc::{
     SecretText, WireAccountState, WireArrival, WireAudio, WireCall, WireCallMedia, WireCallPhase,
     WireCommand, WireConversation, WireDelivery, WireDocument, WireEvent, WireFile,
     WireHistoryCursor, WireHistorySkip, WireLinkPreview, WireMediaKind, WireMention, WireMessage,
-    WirePerson, WirePhoto, WireProtocol, WireQuote, WireStatus, WireStoreAccess, WireVideo,
+    WirePhoto, WireProtocol, WireQuote, WireStatus, WireStoreAccess, WireUser, WireVideo,
 };
 
 use crate::media::{
@@ -655,17 +655,17 @@ pub(crate) fn event_to_wire(protocol: ProtocolId, event: AdapterEvent) -> Option
             protocol: seen,
             file_id,
         } if own(seen) => WireEvent::FileFailed { file_id },
-        AdapterEvent::Person {
+        AdapterEvent::User {
             protocol: seen,
-            person,
-        } if own(seen) => WireEvent::Person {
-            person: WirePerson {
-                id: person.id.as_str().to_owned(),
-                name: person.name,
-                unsaved: person.unsaved,
-                phone: person.phone,
+            user,
+        } if own(seen) => WireEvent::User {
+            user: WireUser {
+                id: user.id.as_str().to_owned(),
+                name: user.name,
+                unsaved: user.unsaved,
+                phone: user.phone,
                 // A picture that does not fit one line does not cross.
-                photo: person
+                photo: user
                     .avatar
                     .bytes
                     .filter(|bytes| {
@@ -932,15 +932,15 @@ pub(crate) fn event_from_wire(protocol: ProtocolId, event: WireEvent) -> Option<
             conversation_id,
             bytes: ImageBytes::new(photo.bytes),
         },
-        WireEvent::Person { person } => AdapterEvent::Person {
+        WireEvent::User { user } => AdapterEvent::User {
             protocol,
-            person: crate::Person {
-                id: crate::PersonId::new(person.id),
-                name: person.name,
-                unsaved: person.unsaved,
-                phone: person.phone,
+            user: crate::User {
+                id: crate::UserId::new(user.id),
+                name: user.name,
+                unsaved: user.unsaved,
+                phone: user.phone,
                 avatar: crate::ChatAvatar {
-                    bytes: person
+                    bytes: user
                         .photo
                         .filter(|photo| !photo.bytes.is_empty())
                         .map(|photo| ImageBytes::new(photo.bytes)),
@@ -1362,13 +1362,13 @@ fn message_from_wire(protocol: ProtocolId, message: Box<WireMessage>) -> ChatMes
         reactions: reactions_from_wire(message.reactions),
         reply_to: message.reply_to,
         reply_quote: message.reply_quote.map(|quote| crate::ReplyQuote {
-            sender_id: quote.sender_id.map(crate::PersonId::new),
+            sender_id: quote.sender_id.map(crate::UserId::new),
             text: quote.text,
         }),
         edited: false,
         keyboard: None,
         link_preview: message.link_preview.and_then(link_preview_from_wire),
-        sender_id: message.sender_id.map(crate::PersonId::new),
+        sender_id: message.sender_id.map(crate::UserId::new),
     }
 }
 
@@ -1521,7 +1521,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
-            sender_id: Some(crate::PersonId::new("ana")),
+            sender_id: Some(crate::UserId::new("ana")),
         }
     }
 
@@ -1875,11 +1875,11 @@ mod tests {
     /// and a message keeps the id of its sender. `Debug` shows neither.
     #[test]
     fn a_person_and_the_sender_id_cross_the_pipe() {
-        let id = crate::PersonId::new("223853863252019@lid");
+        let id = crate::UserId::new("whatsapp:223853863252019@lid");
         for bytes in [Some(ImageBytes::new(vec![0xFF, 0xD8, 1])), None] {
-            let event = AdapterEvent::Person {
+            let event = AdapterEvent::User {
                 protocol: ProtocolId::WhatsApp,
-                person: crate::Person {
+                user: crate::User {
                     id: id.clone(),
                     name: "Lena".into(),
                     unsaved: true,
