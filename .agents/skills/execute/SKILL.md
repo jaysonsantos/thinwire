@@ -63,6 +63,10 @@ nix develop --command scripts/test-release-features.sh
 nix develop --command cargo test -p thinwire --features ui-snapshots ui_snapshots -- --test-threads=1
 ```
 
+- In a Noodle session, do not end your turn before the commit exists: the end of the turn ends the
+  session, and no signal of a background command comes back. The gate takes longer than one
+  foreground command can run. So start it in the background, write each exit code to a new file, and
+  wait with foreground commands of less than 10 minutes that read that file.
 - A change of only documents or skills needs only `scripts/lint.sh`.
 - When the UI changes on purpose, run `nix develop --command scripts/update-snapshots.sh`. Look at each
   changed image and commit it. An image that you did not expect to change is a bug.
