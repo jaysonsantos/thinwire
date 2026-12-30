@@ -822,6 +822,10 @@ if [[ -f dist/thinwire.exe ]]; then
   fi
 fi
 
+if [[ "$(uname -s)" == "Linux" ]]; then
+  "${script_dir}/linux-desktop-files.sh" stage dist
+fi
+
 if [[ -f dist/thinwire ]]; then
   chmod 755 dist/thinwire
 fi
@@ -972,6 +976,9 @@ PY
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
   "${script_dir}/notarize-macos-app.sh" validate-archive "$archive"
+fi
+if [[ "$(uname -s)" == "Linux" ]]; then
+  "${script_dir}/linux-desktop-files.sh" validate-archive "$archive"
 fi
 
 echo "Staged payload:"

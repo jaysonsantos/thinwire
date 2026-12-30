@@ -38,6 +38,9 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(startup.window_size())
             .with_title("thinwire")
+            // Linux finds the desktop file and its icon by this id (#485).
+            // eframe has no `persistence` feature here, so no folder has it.
+            .with_app_id(thinwire_notify::APP_ID)
             .with_icon(window_icon()),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
@@ -218,5 +221,48 @@ mod icon_tests {
     fn the_macos_bundle_icon_is_an_icns_file() {
         let icns = include_bytes!("../assets/AppIcon.icns");
         assert_eq!(&icns[..4], b"icns");
+    }
+
+    #[test]
+    fn the_windows_icon_has_each_size_of_the_shell() {
+        let ico = include_bytes!("../assets/thinwire.ico");
+        // Header: reserved 0, type 1 (icon), count. Then 16 bytes for each
+        // image, with the width in the first byte (0 is 256 px).
+        assert_eq!(&ico[..4], &[0, 0, 1, 0]);
+        let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+        let widths: Vec<u8> = (0..count).map(|image| ico[6 + image * 16]).collect();
+        assert_eq!(widths, [16, 20, 24, 32, 40, 48, 64, 0]);
+    }
+
+    /// A Linux desktop joins the window, the desktop file, and the icon by
+    /// one name. `scripts/linux-desktop-files.sh` puts these files in the
+    /// Linux archive.
+    #[test]
+    fn the_linux_desktop_file_and_its_icons_have_the_app_id() {
+        let id = thinwire_notify::APP_ID;
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let share = assets.join("linux/share");
+        let entry = share.join(format!("applications/{id}.desktop"));
+        let entry = std::fs::read_to_string(entry).expect("desktop file with the app id");
+        for line in [
+            format!("Icon={id}"),
+            format!("StartupWMClass={id}"),
+            "Exec=thinwire".to_owned(),
+        ] {
+            assert!(entry.lines().any(|have| have == line), "missing {line}");
+        }
+        let icons = share.join("icons/hicolor");
+        for size in [16, 22, 24, 32, 48, 64, 128, 256, 512] {
+            let png = icons.join(format!("{size}x{size}/apps/{id}.png"));
+            let png = std::fs::read(png).expect("icon with the app id");
+            let icon = eframe::icon_data::from_png_bytes(&png).expect("icon PNG decodes");
+            assert_eq!((icon.width, icon.height), (size, size));
+        }
+        let svg = std::fs::read(icons.join(format!("scalable/apps/{id}.svg")));
+        assert_eq!(
+            svg.expect("scalable icon with the app id"),
+            std::fs::read(assets.join("icon.svg")).expect("icon source"),
+            "run scripts/make-icons.sh"
+        );
     }
 }

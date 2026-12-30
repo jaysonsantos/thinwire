@@ -570,7 +570,7 @@ impl CallWindow {
         // in the menu of the window manager.
         let window = egui::ViewportBuilder::default()
             .with_title("Thinwire call")
-            .with_app_id("thinwire")
+            .with_app_id(thinwire_notify::APP_ID)
             .with_inner_size(FLOAT_SIZE)
             .with_min_inner_size(FLOAT_MIN)
             .with_always_on_top();
