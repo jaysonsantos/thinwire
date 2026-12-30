@@ -868,7 +868,7 @@ impl StripContent {
         let line = snapshot.status_line();
         Self {
             line: strip_status(snapshot, &line)
-                .map(|text| (text.to_owned(), load_failure_text(&line).is_some())),
+                .map(|text| (text.to_owned(), is_load_failure(text))),
             notice,
             note: snapshot
                 .standing_notice(snapshot.pane.protocol)
@@ -936,38 +936,23 @@ fn error_block(ui: &mut egui::Ui, error: &thinwire_core::state::UserError, dismi
     ui.label(RichText::new(format!("What to do: {}", error.next)).color(palette.text2));
 }
 
-/// A line the strip may show.
-///
-/// A failed chat list, history load, or read mark stays on the strip. The
-/// library name and the code stay off it. Other lines that name the library
-/// stay in the log only.
+/// A line the strip may show: not empty, and not a failure that the error
+/// block or the message itself already shows.
 fn public_status(text: &str) -> Option<&str> {
     let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    if let Some(shown) = load_failure_text(text) {
-        return Some(shown);
-    }
-    if text.contains("TDLib") {
-        None
-    } else {
-        Some(text)
-    }
+    let hidden = text.is_empty() || thinwire_protocol::telegram_failure_shown_elsewhere(text);
+    (!hidden).then_some(text)
 }
 
-/// User-facing copy for a failed chat list, history load, or read mark.
-fn load_failure_text(text: &str) -> Option<&'static str> {
-    let text = text.trim();
-    if text.starts_with("Could not load Telegram chats (TDLib ") {
-        Some("Could not load chats.")
-    } else if text.starts_with("Could not load messages (TDLib ") {
-        Some("Could not load messages.")
-    } else if text.starts_with("Could not mark messages read (TDLib ") {
-        Some("Could not mark messages read.")
-    } else {
-        None
-    }
+/// A failed chat list, history load, or read mark. The strip shows it in the
+/// error color.
+fn is_load_failure(text: &str) -> bool {
+    [
+        thinwire_protocol::TELEGRAM_CHATS_NOT_LOADED,
+        thinwire_protocol::TELEGRAM_MESSAGES_NOT_LOADED,
+        thinwire_protocol::TELEGRAM_NOT_MARKED_READ,
+    ]
+    .contains(&text)
 }
 
 /// Quiet lines. The strip stays hidden when the status is one of these.
@@ -982,8 +967,8 @@ fn is_idle_status(text: &str) -> bool {
     }
 }
 
-/// The status line the window shows, if any: not idle, not a quiet line,
-/// and free of library names. A running load of any protocol comes first,
+/// The status line the window shows, if any: not idle and not a quiet line.
+/// A running load of any protocol comes first,
 /// never a finished Ready line while a load runs (#80).
 fn shown_status<'a>(snapshot: &Snapshot, line: &'a str) -> Option<&'a str> {
     if snapshot.status_is_idle() {
@@ -994,20 +979,20 @@ fn shown_status<'a>(snapshot: &Snapshot, line: &'a str) -> Option<&'a str> {
 
 /// A running load, a send, or a refresh. The chat list header shows it beside
 /// the title. A failed load is not busy: it stays on the strip.
-fn is_busy_status(snapshot: &Snapshot, line: &str, text: &str) -> bool {
-    load_failure_text(line).is_none() && (snapshot.status_line_loads() || text == "Refreshing…")
+fn is_busy_status(snapshot: &Snapshot, text: &str) -> bool {
+    snapshot.status_line_loads() || text == "Refreshing…"
 }
 
 /// The status line on the strip: shown, and not busy.
 fn strip_status<'a>(snapshot: &Snapshot, line: &'a str) -> Option<&'a str> {
-    shown_status(snapshot, line).filter(|text| !is_busy_status(snapshot, line, text))
+    shown_status(snapshot, line).filter(|text| !is_busy_status(snapshot, text))
 }
 
 /// The busy line beside the menu, if a load, a send, or a refresh runs.
 pub(super) fn busy_line(snapshot: &Snapshot) -> Option<String> {
     let line = snapshot.status_line();
     shown_status(snapshot, &line)
-        .filter(|text| is_busy_status(snapshot, &line, text))
+        .filter(|text| is_busy_status(snapshot, text))
         .map(str::to_owned)
 }
 
@@ -6296,8 +6281,8 @@ mod tests {
     }
 
     #[test]
-    fn idle_status_and_tdlib_lines_hide_the_strip() {
-        use super::{is_idle_status, public_status, status_strip_visible};
+    fn idle_status_hides_the_strip() {
+        use super::{is_idle_status, status_strip_visible};
         use thinwire_core::state::Snapshot;
 
         assert!(is_idle_status(""));
@@ -6306,10 +6291,6 @@ mod tests {
         assert!(is_idle_status("Recent messages loaded."));
         assert!(!is_idle_status("Sending…"));
         assert!(!is_idle_status("Refreshing…"));
-        assert_eq!(
-            public_status("TDLib unavailable in this build. No live session."),
-            None
-        );
 
         let mut snapshot = Snapshot::new();
         snapshot.telegram_authorized = true;
@@ -6371,38 +6352,29 @@ mod tests {
 
     #[test]
     fn load_failures_stay_on_the_status_strip() {
-        use super::{load_failure_text, public_status, status_strip_visible};
+        use super::{is_load_failure, public_status, status_strip_visible};
         use thinwire_core::state::Snapshot;
 
-        let cases = [
-            (
-                "Could not load Telegram chats (TDLib 500).",
-                "Could not load chats.",
-            ),
-            (
-                "Could not load messages (TDLib 500).",
-                "Could not load messages.",
-            ),
-            (
-                "Could not mark messages read (TDLib 401).",
-                "Could not mark messages read.",
-            ),
-        ];
         let mut snapshot = Snapshot::new();
         snapshot.telegram_authorized = true;
-        for (raw, shown) in cases {
-            assert_eq!(load_failure_text(raw), Some(shown));
-            assert_eq!(public_status(raw), Some(shown));
-            assert!(!shown.contains("TDLib"));
-            snapshot.status_text = raw.into();
+        for line in [
+            thinwire_protocol::TELEGRAM_CHATS_NOT_LOADED,
+            thinwire_protocol::TELEGRAM_MESSAGES_NOT_LOADED,
+            thinwire_protocol::TELEGRAM_NOT_MARKED_READ,
+        ] {
+            assert!(is_load_failure(line));
+            assert_eq!(public_status(line), Some(line));
+            snapshot.status_text = line.into();
             assert!(
                 status_strip_visible(&snapshot, None),
                 "a load failure stays on the strip"
             );
         }
+        assert!(!is_load_failure("Recent messages loaded."));
         assert_eq!(
-            public_status("Telegram did not send the message (TDLib 500)."),
-            None
+            public_status("Telegram did not send the message."),
+            None,
+            "the error block or the message shows it"
         );
     }
 

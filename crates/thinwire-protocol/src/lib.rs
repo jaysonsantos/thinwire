@@ -99,8 +99,10 @@ pub use store_protect::{
     whatsapp_key_wrong_kept, whatsapp_keychain_unavailable, whatsapp_session_kept,
 };
 pub use telegram::{
+    TELEGRAM_CHATS_NOT_LOADED, TELEGRAM_MESSAGES_NOT_LOADED, TELEGRAM_NOT_MARKED_READ,
     TelegramAdapter, TelegramApiOrigin, TelegramApiSource, parse_telegram_chat_id,
     resolve_telegram_api, telegram_api_available, telegram_database_exists,
+    telegram_failure_shown_elsewhere,
 };
 pub use whatsapp::{
     WHATSAPP_HELPER_PROGRAM, WHATSAPP_QR_EXHAUSTED, WhatsAppAdapter, WhatsAppPhoneVault,

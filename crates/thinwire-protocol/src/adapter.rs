@@ -559,7 +559,7 @@ impl TelegramAuthStep {
     }
 }
 
-/// Why Telegram refused a login step. Holds an error name or number only,
+/// Why Telegram refused a login step. Holds no error code and
 /// never a value the user typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelegramAuthError {
@@ -572,13 +572,9 @@ pub enum TelegramAuthError {
         seconds: u32,
     },
     /// TDLib refused `setTdlibParameters`, so no login step can run.
-    ClientSetup {
-        code: i32,
-    },
-    /// Any other error. Only the numeric code crosses the channel.
-    Other {
-        code: i32,
-    },
+    ClientSetup,
+    /// Any other error. Its code is in the log only.
+    Other,
 }
 
 /// How Telegram delivered the login code.

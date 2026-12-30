@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::status_text::OLDER_NOT_LOADED;
 use crate::adapter::{
     ChatMessage, ChatTopic, Conversation, Delivery, MessageTopic, ProtocolId, User, UserId,
 };
@@ -968,13 +969,10 @@ impl OlderHistory {
 /// A failed page is a note for the chat, not an account `Error` status, and
 /// it is not the start of the chat, so a later scroll can try again. A
 /// success sends no note, which clears an earlier one (#57).
-pub(super) fn older_end(result: Result<bool, i32>) -> (bool, Option<String>) {
+pub(super) fn older_end(result: Result<bool, ()>) -> (bool, Option<String>) {
     match result {
         Ok(more) => (more, None),
-        Err(code) => (
-            true,
-            Some(format!("Could not load older messages (TDLib {code}).")),
-        ),
+        Err(()) => (true, Some(OLDER_NOT_LOADED.into())),
     }
 }
 
@@ -1874,12 +1872,9 @@ mod tests {
 
     #[test]
     fn a_failed_older_page_is_a_chat_note_and_a_success_clears_it() {
-        let (more, note) = older_end(Err(500));
+        let (more, note) = older_end(Err(()));
         assert!(more, "a later scroll can try again");
-        assert_eq!(
-            note.as_deref(),
-            Some("Could not load older messages (TDLib 500).")
-        );
+        assert_eq!(note.as_deref(), Some(OLDER_NOT_LOADED));
         assert_eq!(older_end(Ok(true)), (true, None), "success clears the note");
         assert_eq!(older_end(Ok(false)), (false, None));
 
@@ -1890,7 +1885,7 @@ mod tests {
             !load.contains("emit_status("),
             "no account error for one page"
         );
-        assert!(load.contains("older_end(Err(error.code))"));
+        assert!(load.contains("older_end(Err(()))"));
         assert!(load.contains("older_end(Ok(more))"));
     }
 

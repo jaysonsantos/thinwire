@@ -23,6 +23,7 @@ use super::lifecycle::{
     late_ready, mark_done, wait_until,
 };
 use super::router::{self, Router};
+use super::status_text;
 use crate::adapter::{
     AdapterEvent, AdapterStatus, Arrival, ChatMessage, ChatTopic, Delivery, EventTx, ForwardTopic,
     LoginEpoch, MessageTopic, OutgoingUpdate, ProtocolId, TelegramAuthError, TelegramAuthPhase,
@@ -1531,10 +1532,7 @@ async fn apply_step(
     let login = LoginEvents::new(events, closing);
     match step {
         TelegramAuthStep::ApiCredentials => {
-            login.status(
-                AdapterStatus::Connecting,
-                "TDLib client started. Waiting for authorization state.",
-            );
+            login.status(AdapterStatus::Connecting, status_text::CONNECTING);
         }
         TelegramAuthStep::Phone => {
             let Some(phone) = secrets.get_secret(TelegramSecretKey::Phone) else {
@@ -2237,10 +2235,7 @@ async fn apply_chat_update(
                     events,
                     ProtocolId::Telegram,
                     AdapterStatus::Error,
-                    format!(
-                        "Telegram did not send the message (TDLib {}).",
-                        update.error.code
-                    ),
+                    status_text::MESSAGE_NOT_SENT,
                 );
             }
         }
@@ -3351,7 +3346,7 @@ async fn load_main_chats(client_id: i32, authorized: bool, events: &EventTx) {
                 events,
                 ProtocolId::Telegram,
                 AdapterStatus::Error,
-                format!("Could not load Telegram chats (TDLib {}).", error.code),
+                status_text::TELEGRAM_CHATS_NOT_LOADED,
             );
         }
     }
@@ -3732,7 +3727,7 @@ async fn load_history(client_id: i32, chat_id: i64, live: &mut LiveInbox, events
                             events,
                             ProtocolId::Telegram,
                             AdapterStatus::Error,
-                            format!("Could not mark messages read (TDLib {}).", error.code),
+                            status_text::TELEGRAM_NOT_MARKED_READ,
                         );
                         // The id stays until a later viewMessages succeeds.
                         let mut unviewed =
@@ -3760,7 +3755,7 @@ async fn load_history(client_id: i32, chat_id: i64, live: &mut LiveInbox, events
                 events,
                 ProtocolId::Telegram,
                 AdapterStatus::Error,
-                format!("Could not load messages (TDLib {}).", error.code),
+                status_text::TELEGRAM_MESSAGES_NOT_LOADED,
             );
         }
     }
@@ -3827,7 +3822,7 @@ async fn load_older(
         }
         Err(error) => {
             log_tdlib_error("getChatHistory (older)", &error);
-            let (more, note) = inbox::older_end(Err(error.code));
+            let (more, note) = inbox::older_end(Err(()));
             end(more, note);
         }
     }
@@ -3984,7 +3979,7 @@ async fn send_media(
                 if !accepted {
                     rejected();
                 }
-                let reason = media_send_failure(&error);
+                let reason = status_text::media_send_failure(&error.message);
                 emit_status(
                     events,
                     ProtocolId::Telegram,
@@ -4002,29 +3997,6 @@ async fn send_media(
                 return;
             }
         }
-    }
-}
-
-/// Longest TDLib error text that the window shows.
-const SHOWN_ERROR_CHARS: usize = 120;
-
-/// Why TDLib refused a send of photos or videos, for the user. The text of
-/// TDLib shows when it is short and has no file path. The code always shows.
-fn media_send_failure(error: &tdlib_rs::types::Error) -> String {
-    let text = error.message.trim();
-    let shown = !text.is_empty()
-        && text.chars().count() <= SHOWN_ERROR_CHARS
-        && !text.contains(['/', '\\']);
-    if shown {
-        format!(
-            "Telegram did not send the photos or videos: {text} (TDLib {}).",
-            error.code
-        )
-    } else {
-        format!(
-            "Telegram did not send the photos or videos (TDLib {}).",
-            error.code
-        )
     }
 }
 
@@ -4416,7 +4388,7 @@ async fn send_text(
                 events,
                 ProtocolId::Telegram,
                 AdapterStatus::Error,
-                format!("Telegram did not send the message (TDLib {}).", error.code),
+                status_text::MESSAGE_NOT_SENT,
             );
         }
     }
@@ -4489,7 +4461,7 @@ async fn resend(
                 events,
                 ProtocolId::Telegram,
                 AdapterStatus::Error,
-                format!("Telegram did not send the message (TDLib {}).", error.code),
+                status_text::MESSAGE_NOT_SENT,
             );
         }
     }
@@ -4531,7 +4503,7 @@ async fn set_parameters(
     // keyless; an unsettled vault must not reach move-aside or a new key.
     if !secrets.secrets_hydrated() {
         tracing::warn!("telegram secrets are not hydrated; not opening the data folder");
-        login.rejected(TelegramAuthError::ClientSetup { code: 0 });
+        login.rejected(TelegramAuthError::ClientSetup);
         login.phase(TelegramAuthPhase::Failed);
         emit_status(
             events,
@@ -4545,7 +4517,7 @@ async fn set_parameters(
         Ok(dir) => dir,
         Err(error) => {
             tracing::warn!(%error, "no private folder for the Telegram session");
-            login.rejected(TelegramAuthError::ClientSetup { code: 0 });
+            login.rejected(TelegramAuthError::ClientSetup);
             login.phase(TelegramAuthPhase::Failed);
             emit_status(
                 events,
@@ -4600,13 +4572,13 @@ async fn set_parameters(
         // No login step can run now. Stop the flow; the UI must not show
         // the phone step (TDLib would answer "call setTdlibParameters first").
         log_tdlib_error("setTdlibParameters", &error);
-        login.rejected(TelegramAuthError::ClientSetup { code: error.code });
+        login.rejected(TelegramAuthError::ClientSetup);
         login.phase(TelegramAuthPhase::Failed);
         emit_status(
             events,
             ProtocolId::Telegram,
             AdapterStatus::Error,
-            format!("Telegram could not start (error {}).", error.code),
+            status_text::NOT_STARTED,
         );
     }
 }
@@ -5454,29 +5426,5 @@ mod tests {
             typing_target("telegram:42", Some(too_big)).is_none(),
             "never the whole chat in place of the topic"
         );
-    }
-
-    /// The reason of a refused media send shows the text of TDLib, but
-    /// never a file path.
-    #[test]
-    fn a_refused_media_send_names_its_reason_without_a_path() {
-        let error = |message: &str| tdlib_rs::types::Error {
-            code: 400,
-            message: message.into(),
-        };
-        assert_eq!(
-            media_send_failure(&error("PHOTO_INVALID_DIMENSIONS")),
-            "Telegram did not send the photos or videos: PHOTO_INVALID_DIMENSIONS (TDLib 400)."
-        );
-        for hidden in [
-            "",
-            "File \"/Users/ada/cat.png\" is too big",
-            &"x".repeat(200),
-        ] {
-            assert_eq!(
-                media_send_failure(&error(hidden)),
-                "Telegram did not send the photos or videos (TDLib 400)."
-            );
-        }
     }
 }

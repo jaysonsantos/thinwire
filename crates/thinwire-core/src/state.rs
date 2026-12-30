@@ -245,17 +245,12 @@ pub fn auth_user_error(reason: Option<TelegramAuthError>) -> UserError {
                 format!("Wait {minutes} {unit}, then try again."),
             )
         }
-        Some(TelegramAuthError::ClientSetup { code }) => (
+        Some(TelegramAuthError::ClientSetup) => (
             "Telegram could not start.",
-            format!("The local Telegram data could not be opened (error {code})."),
+            "The local Telegram data could not be opened.".to_string(),
             "Press Add Telegram to try again. If it fails again, restart thinwire.".to_string(),
         ),
-        Some(TelegramAuthError::Other { code }) => (
-            "Telegram login did not advance.",
-            format!("Telegram did not accept this step (error {code})."),
-            "Correct the field, or press Cancel.".to_string(),
-        ),
-        None => (
+        Some(TelegramAuthError::Other) | None => (
             "Telegram login did not advance.",
             "Telegram did not accept this step.".to_string(),
             "Correct the field, or press Cancel.".to_string(),
@@ -6735,10 +6730,7 @@ impl Snapshot {
             TelegramAuthPhase::Unavailable => self.finish_telegram_unavailable(),
             TelegramAuthPhase::Failed => {
                 self.error = Some(auth_user_error(self.auth_rejection));
-                if matches!(
-                    self.auth_rejection,
-                    Some(TelegramAuthError::ClientSetup { .. })
-                ) {
+                if matches!(self.auth_rejection, Some(TelegramAuthError::ClientSetup)) {
                     // No step can run on this client. Leave the form, close the
                     // client, and let Add Telegram start a fresh one.
                     self.auth = AuthScreen::Idle;
@@ -6815,7 +6807,7 @@ impl Snapshot {
         self.telegram_authorized = false;
         self.error = None;
         self.status_text =
-            "TDLib unavailable in this build. No live Telegram session was opened; form fields were discarded."
+            "This build has no Telegram client. No live session was opened; form fields were discarded."
                 .into();
     }
 
@@ -11629,7 +11621,7 @@ mod tests {
         snapshot.apply(AdapterEvent::Status {
             protocol: ProtocolId::Telegram,
             status: AdapterStatus::Error,
-            detail: "TDLib worker is not running. Cancel and try again.".into(),
+            detail: "Telegram stopped. Cancel and try again.".into(),
         });
         assert_eq!(snapshot.center_view(), CenterView::FirstRun);
         snapshot.try_resume(&store, true);
@@ -14056,7 +14048,7 @@ mod tests {
         snapshot.apply(AdapterEvent::Status {
             protocol: ProtocolId::Telegram,
             status: AdapterStatus::Error,
-            detail: "Could not load Telegram chats (TDLib 500).".into(),
+            detail: thinwire_protocol::TELEGRAM_CHATS_NOT_LOADED.into(),
         });
         assert_eq!(snapshot.inbox_state(), InboxState::Empty);
     }
@@ -15780,7 +15772,7 @@ mod tests {
             conversation_id: "telegram:1".into(),
             before_message_id: "telegram:1:50".into(),
             more: true,
-            note: Some("Could not load older messages (TDLib 500).".into()),
+            note: Some("Could not load older messages.".into()),
             topic: None,
             store_cursor: None,
         };
@@ -16730,7 +16722,7 @@ mod tests {
                 "Wait 3 minutes, then try again.",
             ),
             (
-                Some(TelegramAuthError::Other { code: 406 }),
+                Some(TelegramAuthError::Other),
                 "Correct the field, or press Cancel.",
             ),
             (None, "Correct the field, or press Cancel."),
@@ -16755,10 +16747,9 @@ mod tests {
             auth_user_error(Some(TelegramAuthError::PasswordInvalid)).why,
             "The password is wrong."
         );
-        assert!(
-            auth_user_error(Some(TelegramAuthError::Other { code: 406 }))
-                .why
-                .contains("406")
+        assert_eq!(
+            auth_user_error(Some(TelegramAuthError::Other)).why,
+            "Telegram did not accept this step."
         );
     }
 
@@ -16977,7 +16968,7 @@ mod tests {
         let store = SecretStore::memory();
         let mut snapshot = at_phone_step(&store);
         snapshot.apply(AdapterEvent::TelegramAuthRejected {
-            error: TelegramAuthError::ClientSetup { code: 400 },
+            error: TelegramAuthError::ClientSetup,
         });
         snapshot.apply(AdapterEvent::TelegramAuth {
             phase: TelegramAuthPhase::Failed,
@@ -16990,7 +16981,7 @@ mod tests {
         assert!(!snapshot.auth_busy);
         let error = snapshot.error.clone().expect("error");
         assert_eq!(error.happened, "Telegram could not start.");
-        assert!(error.why.contains("400"));
+        assert_eq!(error.why, "The local Telegram data could not be opened.");
         assert!(snapshot.take_commands().iter().any(|command| matches!(
             command,
             AdapterCommand::Disconnect {
@@ -19077,7 +19068,8 @@ mod tests {
         assert_eq!(snapshot.auth, AuthScreen::Idle);
         assert!(!snapshot.has_primary_account());
         assert!(!snapshot.telegram_ready());
-        assert!(snapshot.status_text.contains("TDLib unavailable"));
+        assert!(snapshot.status_text.contains("no Telegram client"));
+        assert!(!snapshot.status_text.contains("TDLib"));
     }
 
     #[test]
@@ -19244,7 +19236,7 @@ mod tests {
         snapshot.apply(AdapterEvent::Status {
             protocol: ProtocolId::Telegram,
             status: AdapterStatus::Error,
-            detail: "Could not load messages (TDLib 500).".into(),
+            detail: thinwire_protocol::TELEGRAM_MESSAGES_NOT_LOADED.into(),
         });
         assert!(
             snapshot.error.is_none(),

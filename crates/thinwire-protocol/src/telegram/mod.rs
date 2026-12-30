@@ -13,6 +13,7 @@ mod engine;
 mod inbox;
 mod lifecycle;
 mod router;
+mod status_text;
 
 #[cfg(feature = "telegram-tdlib")]
 mod media_map;
@@ -37,6 +38,10 @@ pub use credentials::{
 };
 pub use data_dir::has_database as telegram_database_exists;
 pub use inbox::parse_telegram_chat_id;
+pub use status_text::{
+    TELEGRAM_CHATS_NOT_LOADED, TELEGRAM_MESSAGES_NOT_LOADED, TELEGRAM_NOT_MARKED_READ,
+    telegram_failure_shown_elsewhere,
+};
 
 #[cfg(test)]
 use super::adapter::TelegramCodeVia;
@@ -1096,7 +1101,7 @@ impl TelegramAdapter {
             let _ = (events, call);
             Err(AdapterError::Unavailable {
                 protocol: ProtocolId::Telegram,
-                reason: "TDLib unavailable in this build",
+                reason: status_text::NO_CLIENT,
             })
         }
     }
@@ -1374,7 +1379,7 @@ mod tests {
                 resend
                     .expect_err("feature off")
                     .to_string()
-                    .contains("TDLib unavailable")
+                    .contains(status_text::NO_CLIENT)
             );
         }
         let src = include_str!("tdlib.rs");
@@ -1620,6 +1625,8 @@ mod tests {
             "\"loadChats\"",
             "\"viewMessages\"",
             "\"getChatHistory\"",
+            "\"getChatHistory (older)\"",
+            "\"sendMessageAlbum\"",
             "\"sendMessage\"",
             "\"resendMessages\"",
             "\"setTdlibParameters\"",
@@ -1965,7 +1972,7 @@ mod tests {
                 valid
                     .expect_err("feature off")
                     .to_string()
-                    .contains("TDLib unavailable")
+                    .contains(status_text::NO_CLIENT)
             );
             assert!(matches!(
                 rx.try_recv().expect("ends without TDLib"),
@@ -2459,12 +2466,12 @@ mod tests {
             assert!(
                 send.expect_err("feature off")
                     .to_string()
-                    .contains("TDLib unavailable")
+                    .contains(status_text::NO_CLIENT)
             );
             assert!(
                 load.expect_err("feature off")
                     .to_string()
-                    .contains("TDLib unavailable")
+                    .contains(status_text::NO_CLIENT)
             );
         }
         while let Ok(event) = rx.try_recv() {

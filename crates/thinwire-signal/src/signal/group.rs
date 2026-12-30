@@ -231,7 +231,7 @@ mod tests {
                 phase: TelegramAuthPhase::Ready,
             },
             AdapterEvent::TelegramAuthRejected {
-                error: TelegramAuthError::Other { code: 1 },
+                error: TelegramAuthError::Other,
             },
             AdapterEvent::TelegramDataReset {
                 moved_to: "tdlib.stale".into(),

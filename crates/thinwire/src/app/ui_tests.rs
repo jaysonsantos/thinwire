@@ -780,7 +780,7 @@ fn busy_lines_leave_the_strip_and_failures_stay_on_it() {
     assert!(!status_strip_visible(&refresh, None));
 
     let mut failed = settled(&store);
-    failed.status_text = "Could not load Telegram chats (TDLib 500).".into();
+    failed.status_text = thinwire_protocol::TELEGRAM_CHATS_NOT_LOADED.into();
     assert_eq!(busy_line(&failed), None, "a failure is not busy");
     assert!(status_strip_visible(&failed, None));
 
