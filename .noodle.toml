@@ -14,6 +14,4 @@ max_concurrency = 2
 
 [adapters.backlog.scripts]
 sync = "adapters/backlog-sync"
-add = "adapters/backlog-add"
 done = "adapters/backlog-done"
-edit = "adapters/backlog-edit"

@@ -17,7 +17,9 @@ examples in the `noodle` skill use some older names.
 
 ## Select the work
 
-1. Take the open items of `backlog`, in the order of `todos.md`. The user sets that order.
+1. Take the items of `backlog` with the status `open`, in the order of the list. Each one is a GitHub
+   issue that has the label `agent: ready`, and its `id` is the issue number. An item with the status
+   `in_progress` is already claimed by this account: schedule it only for a retry (rule 3).
 2. Skip an item that has an active order, or an order that waits for a merge review.
 3. Read `recent_history` and `recent_events`. After one failure, schedule the item again and put
    the cause in `extra_prompt`. After two failures, do not schedule it: put its id in
@@ -34,18 +36,18 @@ parallel orders to go faster.
 
 The user prefers one larger commit to many small ones, because each full gate is slow. When some
 small open items touch the same area, tell the agent of the first item to do them together. Name
-each item id in the prompt, so that the agent ticks each one.
+each issue number in the prompt, so that the agent claims and closes each one.
 
 ## Make the order
 
-- `id`: the backlog id, as a string. The loop uses it to mark the item as done.
+- `id`: the backlog id (the issue number), as a string.
 - `title`: the title of the item. `rationale`: the rule above that selected it.
-- One `execute` stage for a clear item. Its `prompt` has the item text, the GitHub issue number
-  when there is one, and what "done" means.
-- For an item with a `plan`, read the plan and make one `execute` stage for each open phase.
+- One `execute` stage for a clear item. Its `prompt` has the item title, the GitHub issue number,
+  and what "done" means.
+- An issue has a plan when `brain/plans/<number>-*/overview.md` exists. Then read the plan and make one `execute` stage for each open phase.
 - For a large or unclear item with no plan, make one stage with no `do`. Its `prompt` asks for a
-  plan in `brain/plans/` with the `plan` skill, with no implementation and no questions. Use an
-  id such as `plan-<item id>`, not the item id: a finished order marks its item as done.
+  plan in `brain/plans/<number>-<name>/` with the `plan` skill, with no implementation and no questions. Use an
+  id such as `plan-<item id>`, not the item id.
 - Read `task_types` for other task types, and obey the `schedule` text of each one.
 - Stages of the same `group` run at the same time, and the default group is 0. Give sequential
   stages the groups 0, 1, 2, and so on.
@@ -57,7 +59,7 @@ each item id in the prompt, so that the agent ticks each one.
     {
       "id": "<item id>",
       "title": "<item title>",
-      "rationale": "first open item in todos.md",
+      "rationale": "first open issue with the label agent: ready",
       "stages": [
         {
           "do": "execute",

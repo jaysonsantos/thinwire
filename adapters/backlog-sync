@@ -1,72 +1,43 @@
 #!/bin/sh
+# Prints the GitHub issues that Noodle can take, one JSON object for each line.
+#
+# Only an issue with the label "agent: ready" is in the list. The repository is public and a worker
+# runs with no permission prompts, so that label is the approval: only a person with write access
+# can set it.
+#
+# Noodle runs this script on each cycle and stops when it fails. So the answer stays in a cache, and
+# with no connection the last answer is used again. backlog-claim always asks GitHub.
 set -eu
 
-TODOS_FILE="${NOODLE_TODOS_FILE:-todos.md}"
-[ -f "$TODOS_FILE" ] || exit 0
+CACHE=${NOODLE_BACKLOG_CACHE:-.noodle/github-backlog.ndjson}
+MAX_AGE=${NOODLE_BACKLOG_MAX_AGE:-60}
 
-json_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
-}
-
-trim() {
-  printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
-}
-
-section=""
-while IFS= read -r line || [ -n "$line" ]; do
-  case "$line" in
-    '## '*)
-      section=$(trim "${line#'## '}")
-      continue
-      ;;
-  esac
-
-  if printf '%s\n' "$line" | grep -Eq '^[0-9]+\. \[[ xX]\] '; then
-    id=$(printf '%s\n' "$line" | sed -E 's/^([0-9]+)\..*/\1/')
-    mark=$(printf '%s\n' "$line" | sed -E 's/^[0-9]+\. \[([ xX])\].*/\1/')
-    raw=$(printf '%s\n' "$line" | sed -E 's/^[0-9]+\. \[[ xX]\] //')
-
-    status="open"
-    [ "$mark" = "x" ] || [ "$mark" = "X" ] && status="done"
-
-    tags=$(printf '%s\n' "$raw" | grep -oE '#[A-Za-z0-9_-]+' 2>/dev/null | sed 's/^#//' | tr '\n' ',' | sed 's/,$//' || true)
-    estimate=$(printf '%s\n' "$raw" | sed -nE 's/.*~(small|medium|large).*/\1/p' | head -n1)
-
-    plan=$(printf '%s\n' "$raw" | sed -nE 's/.*\[\[plans\/([0-9]+-[^/]+)\/overview\]\].*/brain\/plans\/\1\/overview.md/p' | head -n1)
-
-    title=$(printf '%s\n' "$raw" \
-      | sed -E 's/#[A-Za-z0-9_-]+//g; s/~(small|medium|large)//g; s/\[\[plans\/[^]]+\]\]//g; s/[[:space:]]+/ /g; s/^[[:space:]]*//; s/[[:space:]]*$//')
-
-    printf '{"id":"%s","title":"%s","status":"%s"' \
-      "$(json_escape "$id")" "$(json_escape "$title")" "$status"
-
-    if [ -n "$section" ]; then
-      printf ',"section":"%s"' "$(json_escape "$section")"
-    fi
-
-    printf ',"tags":['
-    if [ -n "$tags" ]; then
-      first=1
-      OLDIFS=$IFS
-      IFS=,
-      for tag in $tags; do
-        [ -n "$tag" ] || continue
-        if [ $first -eq 0 ]; then printf ','; fi
-        first=0
-        printf '"%s"' "$(json_escape "$tag")"
-      done
-      IFS=$OLDIFS
-    fi
-    printf ']'
-
-    if [ -n "$estimate" ]; then
-      printf ',"estimate":"%s"' "$(json_escape "$estimate")"
-    fi
-
-    if [ -n "$plan" ]; then
-      printf ',"plan":"%s"' "$(json_escape "$plan")"
-    fi
-
-    printf '}\n'
+now=$(date +%s)
+last=$(cat "$CACHE.checked" 2>/dev/null || echo 0)
+if [ $((now - last)) -ge "$MAX_AGE" ]; then
+  mkdir -p "$(dirname "$CACHE")"
+  echo "$now" > "$CACHE.checked"
+  if me=$(gh api user --jq .login) &&
+    issues=$(gh issue list --state open --label 'agent: ready' --limit 200 \
+      --json number,title,url,labels,assignees) &&
+    printf '%s' "$issues" | jq -c --arg me "$me" '
+      sort_by(.number)[]
+      | [.labels[].name] as $labels
+      | [.assignees[].login] as $people
+      | ($labels | index("agent: in progress") != null) as $taken
+      | select($labels | index("human: in progress") == null)
+      | (
+          if $people == [] and ($taken | not) then "open"
+          elif $people == [$me] and $taken then "in_progress"
+          else empty
+          end
+        ) as $status
+      | {id: (.number | tostring), title, status: $status, url, tags: $labels}
+    ' > "$CACHE.tmp"; then
+    mv "$CACHE.tmp" "$CACHE"
+  else
+    echo "GitHub issues not read, the last list is used" >&2
   fi
-done < "$TODOS_FILE"
+fi
+
+[ ! -f "$CACHE" ] || cat "$CACHE"

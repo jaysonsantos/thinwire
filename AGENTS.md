@@ -128,6 +128,15 @@ nix develop --command scripts/test-release-features.sh
 
 There is no server container. Do not add a distroless GUI Docker image.
 
+## Agent backlog
+
+The backlog of the Noodle loop is the open GitHub issues with the label `agent: ready`. The scripts are in `adapters/`.
+
+- Only a person with write access can set the label, and the worker runs with no permission prompts. So read the issue before you set it. Its author can still change the text later
+- `adapters/backlog-claim <number>` assigns the issue to the person who runs Noodle and sets `agent: in progress`. Another Noodle then skips it. To give it back, remove both
+- An issue with `human: in progress`, or with an assignee and no `agent: in progress`, is work of a person. Noodle does not take it
+- Noodle merges into local `main` and does not push. The line `Fixes #<number>` in the commit closes the issue after the push
+
 ## Brain
 
 The `brain/` directory is an Obsidian vault — persistent memory across sessions.

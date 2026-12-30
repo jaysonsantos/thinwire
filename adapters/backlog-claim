@@ -1,0 +1,46 @@
+#!/bin/sh
+# backlog-claim <issue>: takes an issue for the person who runs this Noodle, before the work starts.
+# Exit code 0: the issue is yours. Any other code: do not work on it.
+set -eu
+
+id=${1:-}
+case "$id" in
+  '' | *[!0-9]*)
+    echo "issue number not valid" >&2
+    exit 2
+    ;;
+esac
+
+refuse() {
+  echo "issue $id not claimed: $1" >&2
+  exit 1
+}
+
+me=$(gh api user --jq .login)
+issue=$(gh issue view "$id" --json state,labels,assignees)
+has() { printf '%s' "$issue" | jq -e --arg name "$1" 'any(.labels[]; .name == $name)' > /dev/null; }
+people() { printf '%s' "$issue" | jq -r '[.assignees[].login] | sort | join(" ")'; }
+
+[ "$(printf '%s' "$issue" | jq -r .state)" = OPEN ] || refuse "it is closed"
+has 'agent: ready' || refuse "it does not have the label 'agent: ready'"
+if has 'human: in progress'; then refuse "a person works on it"; fi
+
+if has 'agent: in progress'; then
+  [ "$(people)" = "$me" ] || refuse "another agent works on it"
+  echo "issue $id is already yours"
+  exit 0
+fi
+[ -z "$(people)" ] || refuse "it has an assignee"
+
+gh issue edit "$id" --add-assignee "$me" --add-label 'agent: in progress' > /dev/null
+
+# Two people can claim at the same time. Then each one sees both names, and the first name stays.
+sleep "${NOODLE_CLAIM_WAIT:-5}"
+issue=$(gh issue view "$id" --json state,labels,assignees)
+winner=$(people)
+winner=${winner%% *}
+if [ "$winner" != "$me" ]; then
+  gh issue edit "$id" --remove-assignee "$me" > /dev/null
+  refuse "$winner claimed it at the same time"
+fi
+echo "issue $id is yours"
