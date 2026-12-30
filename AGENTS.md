@@ -135,6 +135,7 @@ The backlog of the Noodle loop is the open GitHub issues with the label `agent: 
 
 - A new issue of `jaysonsantos` or `bertonha` gets the label by itself (`.github/workflows/label-agent-ready.yml`, 2026-12-30). Put only people with write access in that list
 - For an issue of any other person, only a person with write access can set the label, and the worker runs with no permission prompts. So read the issue before you set it. Its author can still change the text later
+- Noodle reads the list from GitHub at most one time each minute. A new open issue wakes a scheduler that is idle (`adapters/backlog-sync` writes a `steer` command to `.noodle/control.ndjson`). With an active worker, the scheduler selects the next issue when that work ends
 - `adapters/backlog-claim <number>` assigns the issue to the person who runs Noodle and sets `agent: in progress`. Another Noodle then skips it. To give it back, remove both
 - An issue with `human: in progress`, or with an assignee and no `agent: in progress`, is work of a person. Noodle does not take it
 - Noodle merges into local `main` and does not push. The line `Fixes #<number>` in the commit closes the issue after the push

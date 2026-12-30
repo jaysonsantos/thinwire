@@ -7,10 +7,30 @@
 #
 # Noodle runs this script on each cycle and stops when it fails. So the answer stays in a cache, and
 # with no connection the last answer is used again. backlog-claim always asks GitHub.
+#
+# Noodle does not tell a scheduler that is open and idle about a new issue. So this script does.
 set -eu
 
-CACHE=${NOODLE_BACKLOG_CACHE:-.noodle/github-backlog.ndjson}
+RUNTIME=.noodle
+CACHE=${NOODLE_BACKLOG_CACHE:-$RUNTIME/github-backlog.ndjson}
 MAX_AGE=${NOODLE_BACKLOG_MAX_AGE:-60}
+
+# Prints the ids of the issues that no one has claimed, as a JSON list.
+open_ids() { jq -sc '[.[] | select(.status == "open") | .id]' "$1" 2> /dev/null || echo '[]'; }
+
+# Sends the scheduler a message when the new list has an open issue that the last list did not have.
+# Only when the scheduler is the one active order: after the work of an agent, Noodle itself tells
+# the scheduler, and a scheduler that did not start yet reads the list anyway.
+wake_scheduler() {
+  new=$(jq -nr --argjson old "$(open_ids "$1")" --argjson new "$(open_ids "$2")" '$new - $old | join(", ")')
+  [ -n "$new" ] || return 0
+  jq -e '[.orders[] | [.id, .stages[0].status]] == [["schedule", "active"]]' \
+    "$RUNTIME/orders.json" > /dev/null 2>&1 || return 0
+  jq -nc --arg id "backlog-$now" --arg new "$new" '{
+    id: $id, action: "steer", target: "schedule",
+    prompt: "New issues are ready: \($new). Read .noodle/mise.json again and schedule the next work as the schedule skill says."
+  }' >> "$RUNTIME/control.ndjson"
+}
 
 now=$(date +%s)
 last=$(cat "$CACHE.checked" 2>/dev/null || echo 0)
@@ -34,6 +54,7 @@ if [ $((now - last)) -ge "$MAX_AGE" ]; then
         ) as $status
       | {id: (.number | tostring), title, status: $status, url, tags: $labels}
     ' > "$CACHE.tmp"; then
+    wake_scheduler "$CACHE" "$CACHE.tmp" || echo "the scheduler was not told about new issues" >&2
     mv "$CACHE.tmp" "$CACHE"
   else
     echo "GitHub issues not read, the last list is used" >&2

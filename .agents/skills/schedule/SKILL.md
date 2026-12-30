@@ -20,7 +20,9 @@ examples in the `noodle` skill use some older names.
 1. Take the items of `backlog` with the status `open`, in the order of the list. Each one is a GitHub
    issue that has the label `agent: ready`, and its `id` is the issue number. An item with the status
    `in_progress` is already claimed by this account: schedule it only for a retry (rule 3).
-2. Skip an item that has an active order, or an order that waits for a merge review.
+2. Skip an item that has an active order, or an order that waits for a merge review. Compare the item
+   with `AGENTS.md`, the code, and `git log` first: skip an issue that is implemented already, and
+   put its id in `action_needed`.
 3. Read `recent_history` and `recent_events`. After one failure, schedule the item again and put
    the cause in `extra_prompt`. After two failures, do not schedule it: put its id in
    `action_needed`.
