@@ -43,6 +43,8 @@ pub const TDLIB_SESSION_MARKER: &str = "tdlib-ready";
 pub(super) enum TdlibCommand {
     Step(TelegramAuthStep),
     LoadChats,
+    /// Make, take, or change a voice call (ADR 0020).
+    Call(super::calls::CallAction),
     OpenChat(String),
     SendText {
         conversation_id: String,
@@ -186,6 +188,7 @@ impl TdlibCommand {
         match self {
             Self::Step(_) => "step",
             Self::LoadChats => "load_chats",
+            Self::Call(_) => "call",
             Self::OpenChat(_) => "open_chat",
             Self::SendText { .. } => "send_text",
             Self::DeleteMessage { .. } => "delete_message",
@@ -280,6 +283,8 @@ struct LiveInbox {
     /// The message whose reply keyboard each chat shows over the compose
     /// field (`reply_markup_message_id`). A chat with none is not here.
     reply_markups: HashMap<i64, i64>,
+    /// The task that owns the calls of this client.
+    calls: UnboundedSender<super::calls::Input>,
 }
 
 #[derive(Clone, Copy)]
@@ -415,9 +420,15 @@ pub struct TdlibRuntime {
     /// Ready copies it into the new cell. A restart does not drop it, and
     /// storing it does not start a client.
     requested_view: Arc<Mutex<Option<String>>>,
+    calls: Option<super::calls::TelegramCalls>,
 }
 
 impl TdlibRuntime {
+    /// The parts of a call, for the next worker.
+    pub(super) fn set_calls(&mut self, calls: Option<super::calls::TelegramCalls>) {
+        self.calls = calls;
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::with_login_epoch(Arc::default())
@@ -432,6 +443,7 @@ impl TdlibRuntime {
             current_closing: None,
             viewed: inbox::ViewedChat::new(),
             requested_view: Arc::new(Mutex::new(None)),
+            calls: None,
         }
     }
 
@@ -827,6 +839,7 @@ impl TdlibRuntime {
             login_epoch,
             viewed,
             requested_view,
+            calls,
         } = self;
         let login_epoch = Arc::clone(login_epoch);
         let requested_view = Arc::clone(requested_view);
@@ -848,6 +861,7 @@ impl TdlibRuntime {
                 WorkerView {
                     viewed: next,
                     requested: Arc::clone(&requested_view),
+                    calls: calls.clone(),
                 },
             )
         });
@@ -948,6 +962,7 @@ fn receiver_idle() -> bool {
 struct WorkerView {
     viewed: inbox::ViewedChat,
     requested: Arc<Mutex<Option<String>>>,
+    calls: Option<super::calls::TelegramCalls>,
 }
 
 fn spawn_tdlib_worker(
@@ -1006,6 +1021,11 @@ fn spawn_tdlib_worker(
             unviewed: Arc::new(Mutex::new(HashMap::new())),
             downloads: HashMap::new(),
             reply_markups: HashMap::new(),
+            calls: super::calls::open(
+                super::call_map::TdlibCalls(client_id),
+                view.calls,
+                events.clone(),
+            ),
         };
         let requested_view = view.requested;
         let mut commands = Some(cmd_rx);
@@ -1032,6 +1052,7 @@ fn spawn_tdlib_worker(
                                 continue;
                             }
                             live.close_requested = true;
+                            end_calls(&live.calls).await;
                             live.close_cancel = Some(cancel);
                             live.closing.mark();
                             live.viewed.clear();
@@ -1054,6 +1075,7 @@ fn spawn_tdlib_worker(
                                 continue;
                             }
                             live.close_requested = true;
+                            end_calls(&live.calls).await;
                             live.close_cancel = Some(true);
                             live.closing.mark();
                             live.viewed.clear();
@@ -1071,6 +1093,11 @@ fn spawn_tdlib_worker(
                         }
                         TdlibCommand::Step(step) => {
                             apply_step(client_id, step, secrets.as_ref(), &events, &live.closing).await;
+                        }
+                        TdlibCommand::Call(action) => {
+                            if live.linked() {
+                                let _ = live.calls.send(super::calls::Input::Action(action));
+                            }
                         }
                         TdlibCommand::LoadChats => {
                             load_main_chats(client_id, live.linked(), &events).await;
@@ -1449,6 +1476,18 @@ fn spawn_tdlib_worker(
     });
 
     cmd_tx
+}
+
+/// The client closes in this time after its calls, also when Telegram does
+/// not answer.
+const CALLS_LIMIT: Duration = Duration::from_secs(1);
+
+/// End the call that runs, so the other person does not wait.
+async fn end_calls(calls: &UnboundedSender<super::calls::Input>) {
+    let (done, ended) = tokio::sync::oneshot::channel();
+    if calls.send(super::calls::Input::Close(done)).is_ok() {
+        let _ = tokio::time::timeout(CALLS_LIMIT, ended).await;
+    }
 }
 
 /// A worker step that takes this long or longer is logged. The worker
@@ -2369,6 +2408,15 @@ async fn apply_chat_update(
             let party = party_of(&update.sender_id);
             send_party(events, live, party, None);
             let _ = events.send(typing_event(&update, &live.directory));
+        }
+        tdlib_rs::enums::Update::Call(update) if emit => {
+            let title = live.names.user_label(update.call.user_id);
+            let _ = live.calls.send(super::call_map::call(update.call, title));
+        }
+        tdlib_rs::enums::Update::NewCallSignalingData(update) => {
+            if let Some(signal) = super::call_map::signal(&update) {
+                let _ = live.calls.send(signal);
+            }
         }
         tdlib_rs::enums::Update::UserStatus(update) => {
             let changes = live
@@ -5207,6 +5255,7 @@ mod tests {
             unviewed: Arc::new(Mutex::new(HashMap::new())),
             downloads: HashMap::new(),
             reply_markups: HashMap::new(),
+            calls: tokio::sync::mpsc::unbounded_channel().0,
         };
         // Disconnect or Shutdown has marked closing. The cell can still name
         // the chat until `stop_client` clears it.

@@ -39,6 +39,8 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_search: false,
     mark_read: true,
     calls: false,
+    adapter_call_sound: false,
+    voice_calls_only: false,
 };
 
 /// File name of the WhatsApp helper program, without `.exe`.
@@ -72,6 +74,8 @@ const HELPER_CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_search: false,
     mark_read: true,
     calls: false,
+    adapter_call_sound: false,
+    voice_calls_only: false,
 };
 
 /// The WhatsApp adapter of a `whatsapp-web` build: it runs the AGPL client
