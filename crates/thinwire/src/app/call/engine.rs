@@ -11,6 +11,10 @@
 //!   baseline. The window gets the same pictures with no encoder between.
 //! - Pictures of the other side: decoded to RGBA.
 //!
+//! A Telegram call has its sound and its codec in the helper (ADR 0020):
+//! then no sound device opens for the call, and the pictures of the bus are
+//! I420.
+//!
 //! A part that does not open does not end the call: [`Problem`] says which
 //! one it is. No log line has a device name or a text of GStreamer.
 
@@ -22,9 +26,10 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
+use gstreamer_video::prelude::*;
 use thinwire_core::{CallDeviceKind, CallDevices};
 use thinwire_protocol::call::{CALL_AUDIO_FRAME, CALL_AUDIO_RATE, CALL_VIDEO_CLOCK};
-use thinwire_protocol::{CallBus, CallMedia, CallPacket};
+use thinwire_protocol::{CallBus, CallMedia, CallPacket, Picture, picture_bytes};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::{DeviceNames, Problem};
@@ -72,6 +77,8 @@ const CAMERA_CAPS: &[&str] = &[
 pub(crate) struct CallTarget {
     pub call: u64,
     pub bus: Arc<CallBus>,
+    /// The adapter has the sound and the video codec.
+    pub raw: bool,
 }
 
 impl PartialEq for CallTarget {
@@ -87,6 +94,13 @@ pub(crate) struct Want {
     pub camera: bool,
     pub microphone: bool,
     pub devices: CallDevices,
+}
+
+impl Want {
+    /// The call whose sound the devices of this engine have.
+    fn sound(&self) -> Option<&CallTarget> {
+        self.target.as_ref().filter(|target| !target.raw)
+    }
 }
 
 enum Order {
@@ -143,6 +157,7 @@ impl CallEngine {
             audio: None,
             camera: None,
             screen: None,
+            plain: None,
             tone: None,
             epoch: Instant::now(),
             asked: None,
@@ -227,6 +242,8 @@ struct Worker {
     audio: Option<Audio>,
     camera: Option<Camera>,
     screen: Option<Screen>,
+    /// The pictures with no codec.
+    plain: Option<PlainScreen>,
     tone: Option<Line>,
     /// The camera time counts from here, so it goes on when the camera
     /// starts again.
@@ -301,9 +318,10 @@ impl Worker {
         let other_call = before.target != want.target;
         if other_call {
             self.screen = None;
+            self.plain = None;
             self.asked = None;
         }
-        let sound = want.target.is_some() || want.microphone;
+        let sound = want.sound().is_some() || want.microphone;
         if !sound {
             self.audio = None;
             self.shared.level.store(0, Ordering::Relaxed);
@@ -398,6 +416,18 @@ impl Worker {
                     screen.show(data);
                 }
             }
+            CallMedia::Picture(picture) => {
+                self.shared.turns.store(picture.turns, Ordering::Relaxed);
+                let size = (picture.width, picture.height);
+                if self.plain.as_ref().is_none_or(|plain| plain.size != size) {
+                    self.plain = PlainScreen::open(size, &self.shared, &self.repaint);
+                    let failed = self.plain.is_none();
+                    self.shared.problem(Problem::Unavailable, failed);
+                }
+                if let Some(plain) = &self.plain {
+                    plain.show(picture.data);
+                }
+            }
             CallMedia::KeyframeNeeded => {
                 if let Some(camera) = &self.camera {
                     camera.keyframe();
@@ -466,6 +496,8 @@ impl Worker {
             self.asked = None;
             self.ask_keyframe();
         }
+        // The next picture opens it again.
+        self.plain.take_if(|plain| plain.line.broken());
         if self.tone.as_ref().is_some_and(Line::over) {
             self.tone = None;
         }
@@ -581,7 +613,7 @@ impl Audio {
         );
         // The echo canceller finds its probe by name, in the whole process.
         let (clean, probe) = match mode {
-            AudioMode::Clean if want.target.is_some() => (
+            AudioMode::Clean if want.sound().is_some() => (
                 "webrtcdsp probe=thinwire-echo ! ",
                 "webrtcechoprobe name=thinwire-echo ! ",
             ),
@@ -593,7 +625,7 @@ impl Audio {
                 "queue name=in max-size-time=200000000 leaky=downstream ! audioconvert ! audioresample ! {raw} ! {clean}appsink name=mic sync=false max-buffers=20 drop=true "
             ));
         }
-        if want.target.is_some() {
+        if want.sound().is_some() {
             description.push_str(&format!(
                 "appsrc name=play format=time caps=\"{raw}\" ! {probe}audioconvert ! audioresample ! identity name=out"
             ));
@@ -610,7 +642,7 @@ impl Audio {
             )?;
             let sink = app_sink(&line, "mic")?;
             let mut microphone = Microphone {
-                target: want.target.clone(),
+                target: want.sound().cloned(),
                 shared: Arc::clone(shared),
                 repaint: Arc::clone(repaint),
                 waiting: Vec::with_capacity(CALL_AUDIO_FRAME * 2),
@@ -630,7 +662,7 @@ impl Audio {
                     .build(),
             );
         }
-        let speaker = if want.target.is_some() {
+        let speaker = if want.sound().is_some() {
             line.end_at(
                 "out",
                 CallDeviceKind::Speaker,
@@ -766,11 +798,18 @@ impl Camera {
     ) -> Option<Self> {
         let caps = CAMERA_CAPS.get(way / ENCODERS.len())?;
         let encoder = ENCODERS.get(way % ENCODERS.len())?;
+        let raw = want.target.as_ref().is_some_and(|target| target.raw);
+        if raw && !way.is_multiple_of(ENCODERS.len()) {
+            // There is no encoder to try.
+            return None;
+        }
         let mut description = format!(
             "capsfilter name=in caps=\"{caps}\" ! decodebin ! queue max-size-buffers=2 leaky=downstream ! videoconvertscale add-borders=true ! videorate drop-only=false ! video/x-raw,width=640,height=480,pixel-aspect-ratio=1/1,framerate=20/1 ! tee name=split \
             split. ! queue max-size-buffers=1 leaky=downstream ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview sync=false max-buffers=1 drop=true "
         );
-        if want.target.is_some() {
+        if raw {
+            description.push_str("split. ! queue max-size-buffers=1 leaky=downstream ! videoconvert ! video/x-raw,format=I420 ! appsink name=plain sync=false max-buffers=1 drop=true");
+        } else if want.target.is_some() {
             description.push_str(&format!(
                 "split. ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! video/x-raw,format=(string){{ I420, NV12 }} ! {encoder} ! video/x-h264,profile=(string){{ constrained-baseline, baseline }} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=encoded sync=false max-buffers=10 drop=false"
             ));
@@ -781,6 +820,10 @@ impl Camera {
             &shared.preview
         });
         let encoded = match &want.target {
+            Some(target) if raw => {
+                send_plain(&app_sink(&line, "plain")?, target.clone());
+                None
+            }
             Some(target) => {
                 let sink = app_sink(&line, "encoded")?;
                 send_pictures(&sink, target.clone(), epoch);
@@ -841,6 +884,49 @@ fn send_pictures(sink: &gst_app::AppSink, target: CallTarget, epoch: Instant) {
     );
 }
 
+/// Send each picture as it is.
+fn send_plain(sink: &gst_app::AppSink, target: CallTarget) {
+    sink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                if let Some(picture) = plain_picture(&sample) {
+                    target.bus.to_service.push(CallPacket {
+                        call: target.call,
+                        media: CallMedia::Picture(picture),
+                    });
+                }
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+}
+
+/// An I420 sample with no padding.
+fn plain_picture(sample: &gst::Sample) -> Option<Picture> {
+    let info = gst_video::VideoInfo::from_caps(sample.caps()?).ok()?;
+    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(sample.buffer()?, &info).ok()?;
+    let (width, height) = (frame.width(), frame.height());
+    let mut data = Vec::with_capacity(picture_bytes(width, height)?);
+    for (plane, width, height) in [
+        (0, width, height),
+        (1, width.div_ceil(2), height.div_ceil(2)),
+        (2, width.div_ceil(2), height.div_ceil(2)),
+    ] {
+        let stride = usize::try_from(*frame.plane_stride().get(plane as usize)?).ok()?;
+        let rows = frame.plane_data(plane).ok()?.chunks(stride);
+        for row in rows.take(height as usize) {
+            data.extend_from_slice(row.get(..width as usize)?);
+        }
+    }
+    Some(Picture {
+        width,
+        height,
+        turns: 0,
+        data,
+    })
+}
+
 /// The time in ticks of the video clock. It wraps, as the wire says.
 fn ticks(time: Duration) -> u32 {
     let ticks = time.as_micros() * u128::from(CALL_VIDEO_CLOCK) / 1_000_000;
@@ -898,6 +984,54 @@ impl Screen {
 
     fn show(&self, data: Vec<u8>) {
         let _ = self.source.push_buffer(gst::Buffer::from_slice(data));
+    }
+}
+
+/// Pictures of one size with no codec: only the color changes.
+struct PlainScreen {
+    line: Line,
+    size: (u32, u32),
+    source: gst_app::AppSrc,
+}
+
+impl PlainScreen {
+    fn open(size: (u32, u32), shared: &Arc<Shared>, repaint: &Repaint) -> Option<Self> {
+        let (width, height) = size;
+        let line = Line::launch(&format!(
+            "appsrc name=pictures is-live=true format=time do-timestamp=true caps=\"video/x-raw,format=I420,width={width},height={height},framerate=0/1\" ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! video/x-raw,format=RGBA ! appsink name=screen sync=false max-buffers=1 drop=true"
+        ))?;
+        show_frames(&app_sink(&line, "screen")?, shared, repaint, |shared| {
+            &shared.remote
+        });
+        let source = app_src(&line, "pictures")?;
+        Some(Self {
+            line: line.play()?,
+            size,
+            source,
+        })
+    }
+
+    fn show(&self, data: Vec<u8>) {
+        let (width, height) = self.size;
+        let (half, rows) = (width.div_ceil(2) as usize, height.div_ceil(2) as usize);
+        let luma = width as usize * height as usize;
+        let mut buffer = gst::Buffer::from_slice(data);
+        // GStreamer expects padding at the end of a row, and there is none.
+        let described = buffer.get_mut().is_some_and(|buffer| {
+            gst_video::VideoMeta::add_full(
+                buffer,
+                gst_video::VideoFrameFlags::empty(),
+                gst_video::VideoFormat::I420,
+                width,
+                height,
+                &[0, luma, luma + half * rows],
+                &[width.cast_signed(), half as i32, half as i32],
+            )
+            .is_ok()
+        });
+        if described {
+            let _ = self.source.push_buffer(buffer);
+        }
     }
 }
 
@@ -1053,6 +1187,7 @@ mod tests {
             target: Some(CallTarget {
                 call: 7,
                 bus: Arc::clone(&bus),
+                raw: false,
             }),
             camera: true,
             microphone: true,
@@ -1080,6 +1215,7 @@ mod tests {
                         last = Some(*timestamp);
                         pictures += 1;
                     }
+                    CallMedia::Picture(_) => panic!("a picture with no codec"),
                     CallMedia::KeyframeNeeded => {}
                 }
                 bus.from_service.push(packet);
@@ -1125,6 +1261,63 @@ mod tests {
         assert!(bus.to_service.try_next().is_none());
     }
 
+    /// The helper of a Telegram call has the sound and the codec: the
+    /// camera gives whole pictures, and no sound device opens.
+    #[test]
+    fn a_call_with_no_codec_here_sends_and_shows_plain_pictures() {
+        init().expect("gstreamer");
+        let bus = Arc::new(CallBus::default());
+        let mut engine = CallEngine::new(|| {});
+        engine.set(Want {
+            target: Some(CallTarget {
+                call: 9,
+                bus: Arc::clone(&bus),
+                raw: true,
+            }),
+            camera: true,
+            microphone: false,
+            devices: devices(FAKE, BROKEN),
+        });
+        let sent = wait("own camera", || match bus.to_service.try_next()?.media {
+            CallMedia::Picture(picture) => Some(picture),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!((sent.width, sent.height), (640, 480));
+        assert_eq!(picture_bytes(640, 480), Some(sent.data.len()));
+
+        // A size with odd halves has padding in GStreamer and none here.
+        let (width, height) = (270, 482);
+        let luma = 270 * 482;
+        let mut data = vec![81; luma];
+        data.extend(vec![90; luma / 4]);
+        data.extend(vec![240; luma / 4]);
+        assert_eq!(picture_bytes(width, height), Some(data.len()));
+        let shown = wait("the other side", || {
+            bus.from_service.push(CallPacket {
+                call: 9,
+                media: CallMedia::Picture(Picture {
+                    width,
+                    height,
+                    turns: 1,
+                    data: data.clone(),
+                }),
+            });
+            engine.take_remote()
+        });
+        assert_eq!((shown.width, shown.height), (width, height));
+        assert!(
+            shown
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|[red, green, blue, _]| *red > 200 && *green < 60 && *blue < 60),
+            "every pixel is red"
+        );
+        assert_eq!(engine.turns(), 1);
+        assert!(engine.problems().is_empty(), "{:?}", engine.problems());
+    }
+
     #[test]
     fn a_camera_and_a_microphone_that_fail_are_told() {
         init().expect("gstreamer");
@@ -1133,6 +1326,7 @@ mod tests {
             target: Some(CallTarget {
                 call: 1,
                 bus: Arc::default(),
+                raw: false,
             }),
             camera: true,
             microphone: true,
@@ -1159,6 +1353,7 @@ mod tests {
             target: Some(CallTarget {
                 call: 2,
                 bus: Arc::clone(&bus),
+                raw: false,
             }),
             camera: false,
             microphone: true,

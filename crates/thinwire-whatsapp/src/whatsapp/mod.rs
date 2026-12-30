@@ -59,6 +59,8 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_search: false,
     mark_read: true,
     calls: false,
+    adapter_call_sound: false,
+    voice_calls_only: false,
 };
 
 /// Longest wait at shutdown for the sends in flight, before the client
