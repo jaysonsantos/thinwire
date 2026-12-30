@@ -111,6 +111,7 @@
 | `.github/workflows/ci.yml` | Parallel lint/test/build plus the `check` guard. `release-features` runs `scripts/test-release-features.sh` (`0013`). `notify-os` runs clippy and tests of `thinwire-notify` on Windows and macOS, and on macOS stages a signed `Thinwire.app` with both helpers from a debug build, only when that crate, `scripts/stage-os-artifact.sh`, `scripts/notarize-macos-app.sh`, `scripts/bundle-gstreamer-macos.sh`, `scripts/stage-helper.sh`, `scripts/install-protoc.sh`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or `ci.yml` changes. `helper-os` tests and stages both helpers on Windows and macOS when the helper code changes (`thinwire-ipc`, `thinwire-whatsapp`, `thinwire-signal`, and in `thinwire-protocol` the manifest, `adapter.rs`, `lib.rs`, `whatsapp.rs`, `signal.rs`, and `helper/`). `check` accepts the skip of these two OS jobs. `lint`, `test`, `build`, `release-features`, and `ui-snapshots` restore a `Swatinem/rust-cache` cache. Only a run on `main` saves it. `os-zips.yml` has no cache, so the release build stays clean |
 | `.github/workflows/os-zips.yml` | Main-only OS zips with `telegram-tdlib`, `discord-bot`, `whatsapp-web`, `signal-local`, `video` on macOS only, publisher Telegram secrets, and the WhatsApp and Signal helpers (ADR 0003, 0007, 0013). The macOS app is Developer ID signed, notarized, and stapled. Linux and Windows stay unsigned. An empty `MACOS_SIGNING_P12` keeps an ad-hoc macOS signature. Job `helper-source` uploads the source tarball of the helpers. Job `nightly` puts the archives and the helper source on the `nightly` pre-release, with the version `<workspace>.r<commit count>.g<short sha>` in each name. Each archive stays 3 days |
 | `.github/workflows/aur-nightly.yml` | Once a day, updates `pkgver` and the checksums of the AUR package `thinwire-nightly-bin` to the newest nightly. Secret `AUR_SSH_PRIVATE_KEY` is step env of that step only. The first version of the package is a manual push after a review |
+| `.github/workflows/label-agent-ready.yml` | Puts `agent: ready` on a new issue of `jaysonsantos` or `bertonha` (see "Agent backlog") |
 | `.github/workflows/release-tag.yml` | Manual tag. No distroless GUI image |
 
 ## Commands
@@ -132,7 +133,8 @@ There is no server container. Do not add a distroless GUI Docker image.
 
 The backlog of the Noodle loop is the open GitHub issues with the label `agent: ready`. The scripts are in `adapters/`.
 
-- Only a person with write access can set the label, and the worker runs with no permission prompts. So read the issue before you set it. Its author can still change the text later
+- A new issue of `jaysonsantos` or `bertonha` gets the label by itself (`.github/workflows/label-agent-ready.yml`, 2026-12-30). Put only people with write access in that list
+- For an issue of any other person, only a person with write access can set the label, and the worker runs with no permission prompts. So read the issue before you set it. Its author can still change the text later
 - `adapters/backlog-claim <number>` assigns the issue to the person who runs Noodle and sets `agent: in progress`. Another Noodle then skips it. To give it back, remove both
 - An issue with `human: in progress`, or with an assignee and no `agent: in progress`, is work of a person. Noodle does not take it
 - Noodle merges into local `main` and does not push. The line `Fixes #<number>` in the commit closes the issue after the push

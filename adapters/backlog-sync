@@ -3,7 +3,7 @@
 #
 # Only an issue with the label "agent: ready" is in the list. The repository is public and a worker
 # runs with no permission prompts, so that label is the approval: only a person with write access
-# can set it.
+# can set it. A workflow (label-agent-ready.yml) sets it on a new issue of a maintainer.
 #
 # Noodle runs this script on each cycle and stops when it fails. So the answer stays in a cache, and
 # with no connection the last answer is used again. backlog-claim always asks GitHub.
