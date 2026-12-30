@@ -27,8 +27,8 @@ ask the user. If the work needs a decision of the user, stop and say so in the y
 Never edit files on `main`, and never edit the main checkout.
 
 - **In a Noodle session** (`NOODLE_SESSION_ID` is set) the current folder is already a worktree.
-  Commit there and stop. Do not run `noodle worktree merge`: the user approves the merge, and the
-  loop does it.
+  Commit there and stop. Do not run `noodle worktree merge`: the loop merges the commit into local
+  `main`. It does not push.
 - **In a session with the user**, use `noodle worktree create <name>` (it also runs `cargo build`),
   then `noodle worktree exec <name> <command>`. Do not `cd` into the worktree. Run
   `noodle worktree merge <name>` from the main checkout only when the user agrees.

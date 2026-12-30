@@ -1,4 +1,4 @@
-mode = "supervised"
+mode = "auto"
 
 [routing.defaults]
 provider = "claude"
