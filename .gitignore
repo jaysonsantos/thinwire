@@ -32,7 +32,8 @@ docs/ui-revamp/
 
 # Noodle runtime state
 .noodle/
-.worktrees/
+# No trailing slash: Noodle asks Git about this path before the folder exists.
+.worktrees
 
 # Obsidian state of the brain/ vault
 .obsidian/workspace*.json
