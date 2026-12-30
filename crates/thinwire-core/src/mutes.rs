@@ -152,6 +152,13 @@ impl ChatMutes {
         changed
     }
 
+    /// The chat `from` has the id `to` now: its mute goes with it.
+    pub fn move_chat(&mut self, protocol: ProtocolId, from: &str, to: &str) {
+        if from != to && self.set(protocol, from, false) {
+            self.set(protocol, to, true);
+        }
+    }
+
     /// Drop every mute of `protocol`: its account ended for good (#153
     /// review). A disk write is queued when one was set.
     pub fn forget(&mut self, protocol: ProtocolId) {

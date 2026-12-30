@@ -216,6 +216,7 @@ shots! {
     showcase => Showcase,
     all_chats => AllChats,
     link_preview => LinkPreview,
+    unsaved_senders => UnsavedSenders,
     incoming_call => IncomingCall,
     video_call => VideoCall,
 }
@@ -593,12 +594,15 @@ mod bot_buttons {
             (last.protocol, last.conversation_id.clone())
         };
         let message_id = format!("{conversation_id}:bot");
+        built.core.apply_event(AdapterEvent::User {
+            protocol,
+            user: thinwire_protocol::User::named(thinwire_protocol::UserId::new("Ada"), "Ada"),
+        });
         built.core.apply_event(AdapterEvent::MessageReceived {
             message: ChatMessage {
                 protocol,
                 conversation_id: conversation_id.clone(),
                 id: message_id.clone(),
-                sender: "Ada".into(),
                 body: "Which language do you want?".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -615,6 +619,7 @@ mod bot_buttons {
                 reply_to: None,
                 edited: false,
                 link_preview: None,
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
                 keyboard: Some(MessageKeyboard {
                     rows: vec![
                         vec![callback("German"), callback("English")],
@@ -1341,12 +1346,15 @@ mod signal_removed {
                 avatar: Default::default(),
             },
         });
+        core.apply_event(AdapterEvent::User {
+            protocol: ProtocolId::Signal,
+            user: thinwire_protocol::User::named(thinwire_protocol::UserId::new("Ada"), "Ada"),
+        });
         core.apply_event(AdapterEvent::MessageReceived {
             message: ChatMessage {
                 protocol: ProtocolId::Signal,
                 conversation_id: "signal:ada".into(),
                 id: "signal:ada:1".into(),
-                sender: "Ada".into(),
                 body: "kept".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -1364,6 +1372,7 @@ mod signal_removed {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             },
         });
         core.dispatch(Intent::SelectConversation {

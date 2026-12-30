@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::adapter::{
     AccountState, AdapterCommand, AdapterError, AdapterEvent, AdapterStatus, ChatMessage,
     Conversation, Delivery, EventTx, MessageTopic, ProtocolAdapter, ProtocolCapabilities,
-    ProtocolId, TelegramAuthError, TelegramAuthPhase, TelegramAuthStep,
+    ProtocolId, TelegramAuthError, TelegramAuthPhase, TelegramAuthStep, User, UserId,
 };
 
 /// How the demo answers a `SendText`.
@@ -57,6 +57,9 @@ pub struct DemoScript {
     pub start: Vec<AdapterEvent>,
     /// The whole history of each chat, oldest first.
     pub history: HashMap<String, Vec<ChatMessage>>,
+    /// The people who send in the history. A sender who is not here has the
+    /// id as the name.
+    pub users: Vec<User>,
     /// Messages in one history page: `OpenChat` sends the newest page.
     pub page: usize,
     pub send: DemoSend,
@@ -94,6 +97,7 @@ impl DemoScript {
             caps,
             start,
             history: HashMap::new(),
+            users: Vec::new(),
             page: 30,
             send: DemoSend::Accept,
             older: DemoOlder::Answer,
@@ -124,6 +128,7 @@ impl DemoScript {
                 detail: format!("{} is not set up.", protocol.display_name()),
             }],
             history: HashMap::new(),
+            users: Vec::new(),
             page: 30,
             send: DemoSend::Accept,
             older: DemoOlder::Answer,
@@ -188,6 +193,37 @@ impl DemoAdapter {
         let _ = events.send(event);
     }
 
+    /// Send the sender of a message or of a search result.
+    fn send_user(&self, events: &EventTx, id: Option<&UserId>) {
+        let Some(id) = id else {
+            return;
+        };
+        let known = self.script.users.iter().find(|user| user.id == *id);
+        let user = known
+            .cloned()
+            .unwrap_or_else(|| User::named(id.clone(), id.as_str()));
+        self.send(
+            events,
+            AdapterEvent::User {
+                protocol: self.protocol(),
+                user,
+            },
+        );
+    }
+
+    fn send_message(&self, events: &EventTx, message: &ChatMessage) {
+        self.send_user(events, message.sender_id.as_ref());
+        if let Some(quote) = &message.reply_quote {
+            self.send_user(events, quote.sender_id.as_ref());
+        }
+        self.send(
+            events,
+            AdapterEvent::MessageReceived {
+                message: message.clone(),
+            },
+        );
+    }
+
     fn protocol(&self) -> ProtocolId {
         self.script.caps.id
     }
@@ -207,12 +243,7 @@ impl DemoAdapter {
         };
         let from = history.len().saturating_sub(self.script.page);
         for message in &history[from..] {
-            self.send(
-                events,
-                AdapterEvent::MessageReceived {
-                    message: message.clone(),
-                },
-            );
+            self.send_message(events, message);
         }
         self.send(
             events,
@@ -243,12 +274,7 @@ impl DemoAdapter {
             .collect();
         let from = rows.len().saturating_sub(self.script.page);
         for message in &rows[from..] {
-            self.send(
-                events,
-                AdapterEvent::MessageReceived {
-                    message: (*message).clone(),
-                },
-            );
+            self.send_message(events, message);
         }
         self.send(
             events,
@@ -276,12 +302,7 @@ impl DemoAdapter {
             .unwrap_or(0);
         let from = end.saturating_sub(self.script.page);
         for message in &history[from..end] {
-            self.send(
-                events,
-                AdapterEvent::MessageReceived {
-                    message: message.clone(),
-                },
-            );
+            self.send_message(events, message);
         }
         self.send(
             events,
@@ -325,12 +346,7 @@ impl DemoAdapter {
             .unwrap_or(0);
         let from = end.saturating_sub(self.script.page);
         for message in &history[from..end] {
-            self.send(
-                events,
-                AdapterEvent::MessageReceived {
-                    message: message.clone(),
-                },
-            );
+            self.send_message(events, message);
         }
         self.send(
             events,
@@ -367,7 +383,6 @@ impl DemoAdapter {
                     protocol,
                     conversation_id: chat.clone(),
                     id: format!("{chat}:demo-send-{request}"),
-                    sender: "You".into(),
                     body,
                     outbound: true,
                     delivery,
@@ -385,6 +400,7 @@ impl DemoAdapter {
                     edited: false,
                     keyboard: None,
                     link_preview: None,
+                    sender_id: None,
                 },
             },
         );
@@ -456,11 +472,12 @@ impl DemoAdapter {
         let results = found
             .into_iter()
             .take(crate::FOUND_MESSAGES_LIMIT)
+            .inspect(|row| self.send_user(events, row.sender_id.as_ref()))
             .map(|row| crate::FoundMessage {
                 conversation_id: row.conversation_id.clone(),
                 message_id: row.id.clone(),
                 topic: row.topic,
-                sender: row.sender.clone(),
+                sender_id: row.sender_id.clone(),
                 outbound: row.outbound,
                 sent_at: row.sent_at,
                 text: crate::FoundMessage::cut_text(&row.body, query),
@@ -624,7 +641,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: chat.into(),
             id: format!("{chat}:{index}"),
-            sender: "Demo".into(),
             body: format!("message {index}"),
             outbound: false,
             delivery: Delivery::Sent,
@@ -642,6 +658,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(crate::UserId::new("Demo")),
         }
     }
 
@@ -671,7 +688,10 @@ mod tests {
                 },
                 &events,
             );
-            match seen.try_recv().expect("an answer") {
+            // The people of the results come first (rule 11).
+            let answer = std::iter::from_fn(|| seen.try_recv().ok())
+                .find(|event| !matches!(event, AdapterEvent::User { .. }));
+            match answer.expect("an answer") {
                 AdapterEvent::MessagesFound {
                     request: answered,
                     results,

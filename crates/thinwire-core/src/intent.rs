@@ -281,12 +281,11 @@ pub enum Intent {
         conversation_id: String,
         file_id: i32,
     },
-    /// Download the photo of one sender of a group chat
-    /// (`Snapshot::sender_avatar`). One request for each file.
-    LoadSenderAvatar {
+    /// Download the photo of one person (`Snapshot::sender_avatar`). One
+    /// request for each file.
+    LoadUserAvatar {
         protocol: ProtocolId,
-        conversation_id: String,
-        sender: String,
+        user: thinwire_protocol::UserId,
         file_id: i32,
     },
     /// Ask Telegram for this voice file. The open message must be that file

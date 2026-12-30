@@ -413,7 +413,6 @@ mod tests {
             protocol: ProtocolId::Signal,
             conversation_id: "signal:chat".into(),
             id: id.into(),
-            sender: "Ana".into(),
             body: "[photo]".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -431,6 +430,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Ana")),
         }
     }
 

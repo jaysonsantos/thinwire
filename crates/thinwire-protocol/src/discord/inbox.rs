@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::api::{ChannelKind, DiscordApi, DiscordApiError, MessageSummary};
 use super::permissions::{MemberBase, can_read, can_send, channel_permissions};
-use crate::adapter::{ChatMessage, Conversation, Delivery, ProtocolId};
+use crate::adapter::{ChatMessage, Conversation, Delivery, ProtocolId, User, UserId};
 
 /// Messages loaded when a channel opens. Discord allows 1..=100.
 pub(crate) const HISTORY_LIMIT: u16 = 50;
@@ -255,6 +255,18 @@ pub(crate) fn message_body(message: &MessageSummary) -> String {
     }
 }
 
+/// The author of a message. A webhook writes for many people, each with a name
+/// of its own, so its name is part of the id.
+#[must_use]
+pub(crate) fn author(message: &MessageSummary) -> User {
+    let id = if message.webhook {
+        format!("discord:webhook:{}:{}", message.author_id, message.author)
+    } else {
+        format!("discord:user:{}", message.author_id)
+    };
+    User::named(UserId::new(id), message.author.clone())
+}
+
 /// Message row for the right pane. `outbound` marks the bot's own messages.
 #[must_use]
 pub(crate) fn chat_message(
@@ -266,7 +278,6 @@ pub(crate) fn chat_message(
         protocol: ProtocolId::Discord,
         conversation_id: conversation_id.into(),
         id: format!("{CONVERSATION_PREFIX}{}", message.id),
-        sender: message.author.clone(),
         body: message_body(message),
         outbound: message.author_id == bot_id,
         delivery: Delivery::Sent,
@@ -297,6 +308,7 @@ pub(crate) fn chat_message(
         edited: message.edited,
         keyboard: None,
         link_preview: None,
+        sender_id: (message.author_id != bot_id).then(|| author(message).id),
     }
 }
 
@@ -352,6 +364,7 @@ mod tests {
             &MessageSummary {
                 id,
                 author_id: 3,
+                webhook: false,
                 author: "ada".into(),
                 content: "hi".into(),
                 images: 0,
@@ -390,6 +403,7 @@ mod tests {
         let mut row = MessageSummary {
             id: 1,
             author_id: 2,
+            webhook: false,
             author: "ada".into(),
             content: "hello".into(),
             images: 1,
@@ -464,6 +478,21 @@ mod tests {
         // A message with no video attachment has no clip.
         message.video = None;
         assert!(chat_message("discord:1:2", 9, &message).video.is_none());
+    }
+
+    /// A user keeps the id with a new name. Two names of one webhook are two
+    /// people.
+    #[test]
+    fn a_webhook_name_is_a_person() {
+        use crate::discord::fake_api::message;
+        let id = |name: &str, webhook: bool| {
+            let mut row = message(1, 5, name, "hi");
+            row.webhook = webhook;
+            super::author(&row).id
+        };
+        assert_eq!(id("ada", false), id("ada2", false));
+        assert_ne!(id("ada", true), id("bob", true));
+        assert_ne!(id("ada", true), id("ada", false));
     }
 
     /// A PNG or APNG sticker has an image address on the Discord CDN. A

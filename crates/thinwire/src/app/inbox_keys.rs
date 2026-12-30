@@ -54,6 +54,12 @@ impl InboxUi {
             conversation.preview = preview.into();
             snapshot.apply(AdapterEvent::ConversationUpsert { conversation });
         }
+        for name in ["Ada", "Bob", "Bibi", "Nora"] {
+            snapshot.apply(AdapterEvent::User {
+                protocol: ProtocolId::Telegram,
+                user: thinwire_protocol::User::named(thinwire_protocol::UserId::new(name), name),
+            });
+        }
         snapshot.apply(AdapterEvent::ChatListLoaded {
             protocol: thinwire_protocol::ProtocolId::Telegram,
         });
@@ -1246,7 +1252,6 @@ fn chat_message(id: &str, body: &str, sent_at: i64) -> ChatMessage {
         protocol: ProtocolId::Telegram,
         conversation_id: "telegram:1".into(),
         id: id.into(),
-        sender: "Ada".into(),
         body: body.into(),
         outbound: false,
         delivery: Delivery::Sent,
@@ -1264,6 +1269,7 @@ fn chat_message(id: &str, body: &str, sent_at: i64) -> ChatMessage {
         edited: false,
         keyboard: None,
         link_preview: None,
+        sender_id: Some(thinwire_protocol::UserId::new("Ada")),
     }
 }
 
@@ -1352,7 +1358,7 @@ fn a_reply_to_a_message_that_is_not_loaded_shows_the_quote_it_carries() {
     let mut answer = chat_message("telegram:1:9", "Obrigada", 1_790_300_000);
     answer.reply_to = Some("telegram:1:1".into());
     answer.reply_quote = Some(thinwire_protocol::ReplyQuote {
-        sender: "Bibi".into(),
+        sender_id: Some(thinwire_protocol::UserId::new("Bibi")),
         text: "Pergunta no chat".into(),
     });
     let mut bare = chat_message("telegram:1:10", "Sem citação", 1_790_300_100);
@@ -1411,7 +1417,7 @@ fn a_right_click_opens_the_message_menu_and_delete_asks() {
     }];
     let mut own = chat_message("telegram:1:9", "My own line", 1_790_300_000);
     own.outbound = true;
-    own.sender = "you".into();
+    own.sender_id = None;
     own.reply_to = Some("telegram:1:8".into());
     for message in [theirs, own] {
         state
@@ -1493,7 +1499,7 @@ fn window_requests_type_into_the_compose_field_and_open_the_message_menu() {
     let mut state = InboxUi::ready();
     let mut own = chat_message("telegram:1:9", "My own line", 1_790_300_000);
     own.outbound = true;
-    own.sender = "you".into();
+    own.sender_id = None;
     state
         .snapshot
         .apply(AdapterEvent::MessageReceived { message: own });
@@ -1748,7 +1754,7 @@ fn the_message_menu_offers_edit_for_an_own_text() {
     let theirs = chat_message("telegram:1:8", "Their line", 1_790_299_000);
     let mut own = chat_message("telegram:1:9", "My own line", 1_790_300_000);
     own.outbound = true;
-    own.sender = "you".into();
+    own.sender_id = None;
     own.edited = true;
     for message in [theirs, own] {
         state
@@ -2021,16 +2027,12 @@ fn a_person_who_types_shows_over_the_compose_field() {
         state.snapshot.pane.conversation.as_deref(),
         Some("telegram:1")
     );
-    for (chat, who, name) in [
-        ("telegram:1", "user:7", "Ada"),
-        ("telegram:2", "user:8", "Bob"),
-    ] {
+    for (chat, name) in [("telegram:1", "Ada"), ("telegram:2", "Bob")] {
         state.snapshot.apply(AdapterEvent::Typing {
             protocol: ProtocolId::Telegram,
             conversation_id: chat.into(),
             topic: None,
-            sender_id: who.into(),
-            sender: name.into(),
+            sender_id: thinwire_protocol::UserId::new(name),
             typing: true,
         });
     }
@@ -2493,7 +2495,7 @@ fn label_count(harness: &Harness<'_, InboxUi>, label: &str) -> usize {
 
 fn outgoing_row(id: i64, body: &str, delivery: Delivery) -> ChatMessage {
     let mut message = chat_message(&format!("telegram:1:{id}"), body, 1_790_300_000);
-    message.sender = "you".into();
+    message.sender_id = None;
     message.outbound = true;
     message.delivery = delivery;
     message
@@ -2512,7 +2514,7 @@ fn a_group_run_names_the_sender_on_every_message() {
         ("telegram:1:b", "Second line from Nora"),
     ] {
         let mut message = chat_message(id, body, 1_790_300_000);
-        message.sender = "Nora".into();
+        message.sender_id = Some(thinwire_protocol::UserId::new("Nora"));
         state
             .snapshot
             .apply(AdapterEvent::MessageReceived { message });
@@ -3556,10 +3558,10 @@ fn a_search_text_lists_the_found_messages_and_a_click_opens_the_chat() {
     harness.get_by_label("No chats match 'tea'.");
 
     let found = |chat: i64, id: i64, sender: &str, outbound: bool, text: &str| FoundMessage {
+        sender_id: (!outbound).then(|| thinwire_protocol::UserId::new(sender)),
         conversation_id: format!("telegram:{chat}"),
         message_id: format!("telegram:{chat}:{id}"),
         topic: None,
-        sender: sender.into(),
         outbound,
         sent_at: 1_700_000_000,
         text: text.into(),
@@ -3680,17 +3682,16 @@ fn ctrl_f_finds_in_the_open_chat_and_enter_jumps() {
         protocol: ProtocolId::Telegram,
         request,
         results: vec![FoundMessage {
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             conversation_id: "telegram:1".into(),
             message_id: "telegram:1:4".into(),
             topic: None,
-            sender: "Ada".into(),
             outbound: false,
             sent_at: 1_700_000_000,
             text: "More tea".into(),
         }],
     });
-    let mut message = chat_message("telegram:1:4", "More tea", 1_700_000_000);
-    message.sender = "Ada".into();
+    let message = chat_message("telegram:1:4", "More tea", 1_700_000_000);
     snapshot.apply(AdapterEvent::MessageReceived { message });
     snapshot.apply(AdapterEvent::HistoryLoaded {
         protocol: ProtocolId::Telegram,

@@ -23,7 +23,8 @@ use thinwire_protocol::{
     AdapterEvent, AdapterHost, AdapterStatus, CallPhase, CallUpdate, ChatMessage, ChatTopic,
     Conversation, Delivery, ImageBytes, MessageAudio, MessageLink, MessagePhoto, MessageTopic,
     PhotoSize, ProtocolAdapter, ProtocolCapabilities, ProtocolId, Reaction, TelegramApiSource,
-    TelegramAuthError, TelegramAuthPhase, TelegramAuthStep, WhatsAppPhoneVault, topic_mute_id,
+    TelegramAuthError, TelegramAuthPhase, TelegramAuthStep, UserId, WhatsAppPhoneVault,
+    topic_mute_id,
 };
 use tokio::runtime::Handle;
 
@@ -146,6 +147,8 @@ pub enum Scenario {
     /// Link cards under the text: a video with a play mark, an article
     /// with a wide picture, and a page with a small picture.
     LinkPreview,
+    /// A group chat with people who are not in the address book.
+    UnsavedSenders,
     /// A video call rings over an open chat (ADR 0019).
     IncomingCall,
     /// A video call runs, and the other person shows a camera.
@@ -154,7 +157,7 @@ pub enum Scenario {
 
 impl Scenario {
     /// Every scenario, in a fixed order.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::FirstRun,
         Self::EmptyInbox,
         Self::LongChat,
@@ -187,6 +190,7 @@ impl Scenario {
         Self::Showcase,
         Self::AllChats,
         Self::LinkPreview,
+        Self::UnsavedSenders,
         Self::IncomingCall,
         Self::VideoCall,
     ];
@@ -227,6 +231,7 @@ impl Scenario {
             Self::Showcase => "showcase",
             Self::AllChats => "all_chats",
             Self::LinkPreview => "link_preview",
+            Self::UnsavedSenders => "unsaved_senders",
             Self::IncomingCall => "incoming_call",
             Self::VideoCall => "video_call",
         }
@@ -397,6 +402,13 @@ impl Scenario {
                 telegram.history.insert(ADA.into(), photo_chat(photo));
                 setup.intents.push(select(ADA));
             }
+            Self::UnsavedSenders => {
+                telegram
+                    .history
+                    .insert(BOOK_CLUB.into(), unsaved_senders_chat());
+                telegram.users = unsaved_senders();
+                setup.intents.push(select(BOOK_CLUB));
+            }
             Self::LinkPreview => {
                 let thread = link_preview_chat();
                 if let Some(last) = thread.last() {
@@ -518,7 +530,10 @@ pub fn summary(core: &Core) -> String {
         let _ = writeln!(
             text,
             "    {} {}: {} [{:?}]",
-            message.sent_at, message.sender, message.body, message.delivery
+            message.sent_at,
+            view.sender_name(message),
+            message.body,
+            message.delivery
         );
     }
     let _ = writeln!(text, "older: {:?}", view.older_state());
@@ -838,7 +853,6 @@ fn message(chat: &str, index: usize, sender: &str, body: &str, sent_at: i64) -> 
         protocol,
         conversation_id: chat.into(),
         id: format!("{chat}:{index}"),
-        sender: sender.into(),
         body: body.into(),
         outbound: sender == "You",
         delivery: Delivery::Sent,
@@ -856,6 +870,8 @@ fn message(chat: &str, index: usize, sender: &str, body: &str, sent_at: i64) -> 
         edited: false,
         keyboard: None,
         link_preview: None,
+        // The id is the name, except for people of `DemoScript::people`.
+        sender_id: (sender != "You").then(|| UserId::new(sender)),
     }
 }
 
@@ -1087,6 +1103,54 @@ fn two_person_chat(chat: &str, count: usize) -> Vec<ChatMessage> {
             )
         })
         .collect()
+}
+
+const LONG_NAME: &str =
+    "Bartholomew Montgomery from the book shop at the corner of the old town square";
+
+/// A group chat with a saved person, a person who is not saved and has the
+/// same name, one with a long name, and one with no name. The people and the
+/// numbers are invented.
+fn unsaved_senders_chat() -> Vec<ChatMessage> {
+    let lines = [
+        ("nora", "Welcome, everyone!", -3 * HOUR),
+        ("nora-2", "Thanks!", -2 * HOUR),
+        (
+            "nora-2",
+            "I bring the second book on Thursday.",
+            -2 * HOUR + MINUTE,
+        ),
+        (
+            "long",
+            "Which edition do you read? I have two copies left in the shop.",
+            -HOUR,
+        ),
+        ("number", "The blue one.", -30 * MINUTE),
+    ];
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, (id, body, offset))| message(BOOK_CLUB, index, id, body, NOW + offset))
+        .collect()
+}
+
+/// The people of [`unsaved_senders_chat`]. Two are not in the address book.
+fn unsaved_senders() -> Vec<thinwire_protocol::User> {
+    [
+        ("nora", "Nora", None, None),
+        ("nora-2", "Nora", Some("+1 212-555-0142"), Some(AVATAR_PNG)),
+        ("long", LONG_NAME, Some("+44 1632 960983"), None),
+        ("number", "+1 212-555-0177", None, None),
+    ]
+    .into_iter()
+    .map(|(id, name, phone, picture)| {
+        let mut user = thinwire_protocol::User::named(UserId::new(id), name);
+        user.unsaved = phone.is_some();
+        user.phone = phone.map(str::to_owned);
+        user.avatar.bytes = picture.map(|png| thinwire_protocol::ImageBytes::new(png.to_vec()));
+        user
+    })
+    .collect()
 }
 
 /// A group chat over two days, so a day break shows.
@@ -1608,6 +1672,14 @@ mod tests {
                     assert_eq!(call.has_media(), running, "{name}");
                     assert_eq!(call.since.is_some(), running, "{name}");
                     assert!(!view.can_call(call.protocol, &call.update.conversation_id));
+                }
+                Scenario::UnsavedSenders => {
+                    let messages = view.selected_messages();
+                    assert_eq!(messages.len(), 5, "{name}");
+                    let unsaved = messages
+                        .iter()
+                        .filter(|row| view.user(row).is_some_and(|user| user.unsaved));
+                    assert_eq!(unsaved.count(), 3, "{name}");
                 }
                 Scenario::LinkPreview => {
                     let messages = view.selected_messages();

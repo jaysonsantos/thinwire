@@ -34,7 +34,8 @@ use super::path::{
 };
 use super::session::{
     ActionFuture, DownloadFuture, HistoryAsk, LinkEvent, MediaSendFuture, NamesFuture, PhoneFuture,
-    SendFailure, SendFuture, SentMedia, SubjectFuture, VideoFuture, WhatsAppSender,
+    PictureAnswer, PictureFuture, SendFailure, SendFuture, SentMedia, SubjectFuture, VideoFuture,
+    WhatsAppSender,
 };
 use thinwire_protocol::RedactedPairingSecret;
 
@@ -225,6 +226,7 @@ const INBOX_EVENTS: &[EventKind] = &[
     EventKind::MarkChatAsReadUpdate,
     EventKind::ContactUpdate,
     EventKind::ContactRemoved,
+    EventKind::PictureUpdate,
     EventKind::IncomingCall,
     EventKind::MissedCall,
     EventKind::CallEndedElsewhere,
@@ -367,6 +369,10 @@ fn map_event(event: &Event) -> Option<LinkEvent> {
             lid: None,
             phone: None,
         }]),
+        Event::PictureUpdate(update) => LinkEvent::Picture {
+            jid: update.jid.to_non_ad().to_string(),
+            removed: update.removed,
+        },
         _ => return None,
     })
 }
@@ -1042,7 +1048,47 @@ struct LiveSender {
 /// The largest profile picture the helper reads. A preview is far less.
 const PICTURE_MAX_BYTES: usize = 1024 * 1024;
 
+/// The address of a one-to-one chat for WhatsApp. An account that moved to
+/// LIDs has its chats, also the old ones, under the LID. Another account has
+/// them under the phone JID. `other` is the other JID of `jid`: with none,
+/// and for a group, `jid` stays.
+fn chat_address(jid: Jid, migrated: bool, other: Option<Jid>) -> Jid {
+    match other {
+        Some(other) if (migrated && jid.is_pn()) || (!migrated && jid.is_lid()) => other,
+        _ => jid,
+    }
+}
+
 impl LiveSender {
+    /// The phone JID of a LID, or the LID of a phone JID.
+    async fn paired(&self, jid: &Jid) -> Option<Jid> {
+        let entry = self.client.get_lid_pn_entry(jid).await.ok()??;
+        let (user, server) = if jid.is_lid() {
+            (entry.phone_number.trim(), "s.whatsapp.net")
+        } else {
+            (entry.lid.trim(), "lid")
+        };
+        (!user.is_empty())
+            .then(|| format!("{user}@{server}").parse().ok())
+            .flatten()
+    }
+
+    /// The address that WhatsApp has for the chat `jid` of the inbox. The
+    /// inbox names a chat by its LID, also when the account did not move.
+    async fn address(&self, jid: &str) -> Option<Jid> {
+        let jid: Jid = jid.parse().ok()?;
+        if !jid.is_lid() && !jid.is_pn() {
+            return Some(jid);
+        }
+        let migrated = self.client.is_lid_migrated().await;
+        let other = if migrated == jid.is_lid() {
+            None
+        } else {
+            self.paired(&jid).await
+        };
+        Some(chat_address(jid, migrated, other))
+    }
+
     /// The address of a cached message. A group message of another person
     /// needs its sender.
     fn reference<'a>(
@@ -1080,7 +1126,7 @@ impl WhatsAppSender for LiveSender {
         quote: &'a TargetRef,
     ) -> SendFuture<'a> {
         Box::pin(async move {
-            let jid: Jid = chat_jid.parse().map_err(|_| SendFailure::Rejected)?;
+            let jid = self.address(chat_jid).await.ok_or(SendFailure::Rejected)?;
             // The quote names who wrote the message: this account, the sender
             // in a group, or the other person of a direct chat.
             let author = if quote.from_me {
@@ -1109,7 +1155,7 @@ impl WhatsAppSender for LiveSender {
         emoji: &'a str,
     ) -> ActionFuture<'a> {
         Box::pin(async move {
-            let chat: Jid = chat_jid.parse().map_err(|_| ())?;
+            let chat = self.address(chat_jid).await.ok_or(())?;
             let sender: Option<Jid> = target
                 .sender_jid
                 .as_deref()
@@ -1125,7 +1171,7 @@ impl WhatsAppSender for LiveSender {
 
     fn revoke<'a>(&'a self, chat_jid: &'a str, target: &'a TargetRef) -> ActionFuture<'a> {
         Box::pin(async move {
-            let chat: Jid = chat_jid.parse().map_err(|_| ())?;
+            let chat = self.address(chat_jid).await.ok_or(())?;
             let sender: Option<Jid> = target
                 .sender_jid
                 .as_deref()
@@ -1141,7 +1187,7 @@ impl WhatsAppSender for LiveSender {
 
     fn delete_for_me<'a>(&'a self, chat_jid: &'a str, target: &'a TargetRef) -> ActionFuture<'a> {
         Box::pin(async move {
-            let chat: Jid = chat_jid.parse().map_err(|_| ())?;
+            let chat = self.address(chat_jid).await.ok_or(())?;
             let sender: Option<Jid> = target
                 .sender_jid
                 .as_deref()
@@ -1157,7 +1203,7 @@ impl WhatsAppSender for LiveSender {
 
     fn forward<'a>(&'a self, chat_jid: &'a str, message: &'a WaMessage) -> SendFuture<'a> {
         Box::pin(async move {
-            let jid: Jid = chat_jid.parse().map_err(|_| SendFailure::Rejected)?;
+            let jid = self.address(chat_jid).await.ok_or(SendFailure::Rejected)?;
             let source = forward_source(message).ok_or(SendFailure::Rejected)?;
             self.client
                 .forward_message(jid, &source)
@@ -1201,12 +1247,35 @@ impl WhatsAppSender for LiveSender {
         })
     }
 
-    fn phone_of<'a>(&'a self, lid: &'a str) -> PhoneFuture<'a> {
+    fn group_phones<'a>(&'a self, jid: &'a str) -> NamesFuture<'a> {
         Box::pin(async move {
-            let jid: Jid = lid.parse().ok()?;
-            let entry = self.client.get_lid_pn_entry(&jid).await.ok()??;
-            let phone = entry.phone_number.trim();
-            (!phone.is_empty()).then(|| format!("{phone}@s.whatsapp.net"))
+            let jid: Jid = jid.parse().map_err(|_| ())?;
+            let group = self
+                .client
+                .groups()
+                .fetch_metadata(&jid)
+                .await
+                .map_err(|_| ())?;
+            Ok(group
+                .participants
+                .into_iter()
+                .filter_map(|member| {
+                    // One of the two JIDs is the LID, by the group mode.
+                    let (lid, phone) = match (member.lid, member.phone_number) {
+                        (_, Some(phone)) => (member.jid, phone),
+                        (Some(lid), None) => (lid, member.jid),
+                        (None, None) => return None,
+                    };
+                    Some((lid.to_non_ad().to_string(), phone.to_non_ad().to_string()))
+                })
+                .collect())
+        })
+    }
+
+    fn other_jid<'a>(&'a self, jid: &'a str) -> PhoneFuture<'a> {
+        Box::pin(async move {
+            let jid: Jid = jid.parse().ok()?;
+            self.paired(&jid).await.map(|other| other.to_string())
         })
     }
 
@@ -1216,7 +1285,7 @@ impl WhatsAppSender for LiveSender {
 
     fn request_history<'a>(&'a self, ask: &'a HistoryAsk<'a>) -> ActionFuture<'a> {
         Box::pin(async move {
-            let chat: Jid = ask.chat_jid.parse().map_err(|_| ())?;
+            let chat = self.address(ask.chat_jid).await.ok_or(())?;
             let request_id = whatsapp_rust::MessageId::new(ask.request_id).map_err(|_| ())?;
             self.client
                 .fetch_message_history_with_id(
@@ -1233,7 +1302,7 @@ impl WhatsAppSender for LiveSender {
         })
     }
 
-    fn profile_picture<'a>(&'a self, jid: &'a str) -> DownloadFuture<'a> {
+    fn profile_picture<'a>(&'a self, jid: &'a str, known: Option<&'a str>) -> PictureFuture<'a> {
         use whatsapp_rust::wacore::iq::contacts::ProfilePictureLookup;
         use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
         Box::pin(async move {
@@ -1246,14 +1315,21 @@ impl WhatsAppSender for LiveSender {
             let lookup = self
                 .client
                 .pictures()
-                .lookup(ProfilePictureRequest::new(
-                    target,
-                    ProfilePictureType::Preview,
-                ))
+                .lookup(
+                    ProfilePictureRequest::new(target, ProfilePictureType::Preview)
+                        .existing_id(known),
+                )
                 .await
                 .map_err(|_| ())?;
-            let ProfilePictureLookup::Found(picture) = lookup else {
-                return Err(());
+            let picture = match lookup {
+                ProfilePictureLookup::Found(picture) => picture,
+                ProfilePictureLookup::Unchanged if known.is_some() => {
+                    return Ok(PictureAnswer::Unchanged);
+                }
+                ProfilePictureLookup::NotFound | ProfilePictureLookup::NotAuthorized => {
+                    return Ok(PictureAnswer::Gone);
+                }
+                _ => return Err(()),
             };
             // The URL holds a signed token. It stays out of the log.
             let response = self
@@ -1268,13 +1344,16 @@ impl WhatsAppSender for LiveSender {
             {
                 return Err(());
             }
-            Ok(response.body)
+            Ok(PictureAnswer::Found {
+                id: picture.id,
+                bytes: response.body,
+            })
         })
     }
 
     fn send_text<'a>(&'a self, chat_jid: &'a str, body: &'a str) -> SendFuture<'a> {
         Box::pin(async move {
-            let jid: Jid = chat_jid.parse().map_err(|_| SendFailure::Rejected)?;
+            let jid = self.address(chat_jid).await.ok_or(SendFailure::Rejected)?;
             self.client
                 .send_message(jid, wa::Message::text(body))
                 .await
@@ -1292,7 +1371,7 @@ impl WhatsAppSender for LiveSender {
         Box::pin(async move {
             use whatsapp_rust::download::MediaType;
             use whatsapp_rust::waproto::protobuf::MessageField;
-            let jid: Jid = chat_jid.parse().map_err(|_| SendFailure::Rejected)?;
+            let jid = self.address(chat_jid).await.ok_or(SendFailure::Rejected)?;
             // An error can hold the path. It stays out of the log.
             let size = tokio::fs::metadata(&file.path)
                 .await
@@ -1679,6 +1758,21 @@ mod tests {
         );
         assert_eq!(run_failure(&BotRunOutcome::AbortRequested), Some("aborted"));
         assert_eq!(run_failure(&BotRunOutcome::Unobserved), Some("unobserved"));
+    }
+
+    #[test]
+    fn a_chat_address_follows_the_move_to_lids() {
+        let jid = |value: &str| value.parse::<Jid>().expect("a jid");
+        let lid = || jid("223853863252019@lid");
+        let phone = || jid("12125550142@s.whatsapp.net");
+        assert_eq!(chat_address(phone(), true, Some(lid())), lid());
+        assert_eq!(chat_address(lid(), true, Some(phone())), lid());
+        assert_eq!(chat_address(lid(), false, Some(phone())), phone());
+        assert_eq!(chat_address(phone(), false, Some(lid())), phone());
+        // No known pair: the JID of the inbox is the best address.
+        assert_eq!(chat_address(phone(), true, None), phone());
+        let group = || jid("120363000000000010@g.us");
+        assert_eq!(chat_address(group(), true, None), group());
     }
 
     #[test]

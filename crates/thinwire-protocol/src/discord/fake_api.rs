@@ -110,6 +110,7 @@ pub(crate) fn message(id: u64, author_id: u64, author: &str, content: &str) -> M
     MessageSummary {
         id,
         author_id,
+        webhook: false,
         author: author.into(),
         content: content.into(),
         images: 0,

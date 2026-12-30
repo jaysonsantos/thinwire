@@ -31,7 +31,7 @@ use crate::adapter::{
     emit_message_edited, emit_message_keyboard, emit_message_links, emit_message_media,
     emit_message_replaced, emit_messages_removed, emit_older_history_loaded, emit_outbox_read,
     emit_photo_failed, emit_photo_ready, emit_send_accepted, emit_send_rejected, emit_status,
-    emit_stopped, emit_telegram_session_ended, emit_topic, outgoing_delivery,
+    emit_stopped, emit_telegram_session_ended, emit_topic, emit_user, outgoing_delivery,
 };
 use crate::secrets::{TelegramSecretKey, TelegramSecretVault};
 
@@ -1663,20 +1663,15 @@ async fn apply_update(
             return closed;
         }
         tdlib_rs::enums::Update::User(update) => {
-            live.names.remember_user(
-                update.user.id,
-                &update.user.first_name,
-                &update.user.last_name,
-            );
-            live.names.remember_picture(
-                update.user.id,
-                update
-                    .user
-                    .profile_photo
-                    .as_ref()
-                    .map(|photo| photo.small.id),
-                crate::media::ChatAvatar::accent_index(update.user.accent_color_id),
-            );
+            remember_user(&mut live.names, &update.user);
+            // A new name or picture shows on the messages that the app has.
+            if live.authorized && live.names.was_sent(update.user.id) {
+                emit_user(
+                    events,
+                    ProtocolId::Telegram,
+                    live.names.user(update.user.id),
+                );
+            }
             let changes = live.presence.user(update.user.id, user_line(&update.user));
             live.publish_status(events, changes);
             if let tdlib_rs::enums::UserType::Bot(bot) = &update.user.r#type {
@@ -2374,7 +2369,9 @@ async fn apply_chat_update(
             note_file(client_id, update.file, live, events).await;
         }
         tdlib_rs::enums::Update::ChatAction(update) if emit => {
-            let _ = events.send(typing_event(&update, &live.names, &live.directory));
+            let party = party_of(&update.sender_id);
+            send_party(events, live, party, None);
+            let _ = events.send(typing_event(&update, &live.directory));
         }
         tdlib_rs::enums::Update::UserStatus(update) => {
             let changes = live
@@ -2684,7 +2681,7 @@ async fn search_messages(
     events: EventTx,
 ) {
     use super::search::{LIMIT, Scope};
-    use tdlib_rs::enums::{FoundChatMessages, FoundMessages, MessageSender};
+    use tdlib_rs::enums::{FoundChatMessages, FoundMessages};
     let text = query.as_str().trim().to_owned();
     let (name, page) = match scope {
         Scope::Chat(chat_id) => (
@@ -2727,29 +2724,13 @@ async fn search_messages(
             Vec::new()
         }
     };
-    let mut names = NameBook::new();
-    let mut asked = std::collections::HashSet::new();
-    let mut titles: HashMap<i64, String> = HashMap::new();
+    let mut people: HashMap<crate::UserId, crate::User> = HashMap::new();
     let mut results = Vec::new();
     for message in messages.iter().take(crate::FOUND_MESSAGES_LIMIT) {
-        if let std::collections::hash_map::Entry::Vacant(slot) = titles.entry(message.chat_id)
-            && let Ok(tdlib_rs::enums::Chat::Chat(chat)) =
-                tdlib_rs::functions::get_chat(message.chat_id, client_id).await
-        {
-            slot.insert(chat.title);
+        let party = party_of(&message.sender_id);
+        if !message.is_outgoing && !people.contains_key(&party.id()) {
+            people.insert(party.id(), found_user(party, client_id).await);
         }
-        let party = match &message.sender_id {
-            MessageSender::User(user) => {
-                if asked.insert(user.user_id)
-                    && let Ok(tdlib_rs::enums::User::User(user)) =
-                        tdlib_rs::functions::get_user(user.user_id, client_id).await
-                {
-                    names.remember_user(user.id, &user.first_name, &user.last_name);
-                }
-                MessageParty::User(user.user_id)
-            }
-            MessageSender::Chat(chat) => MessageParty::Chat(chat.chat_id),
-        };
         let media = super::media_map::map_content(&message.content);
         let body = if media.text.trim().is_empty() {
             media.preview
@@ -2771,12 +2752,35 @@ async fn search_messages(
                 delivery: Delivery::Sent,
                 topic,
             },
-            &names,
-            titles.get(&message.chat_id).map(String::as_str),
             &text,
         ));
     }
+    for person in people.into_values() {
+        emit_user(&events, ProtocolId::Telegram, person);
+    }
     send_found(&events, request, results);
+}
+
+/// The sender of a found message, from the TDLib cache.
+async fn found_user(party: MessageParty, client_id: i32) -> crate::User {
+    match party {
+        MessageParty::User(user_id) => {
+            let mut names = NameBook::new();
+            if let Ok(tdlib_rs::enums::User::User(user)) =
+                tdlib_rs::functions::get_user(user_id, client_id).await
+            {
+                remember_user(&mut names, &user);
+            }
+            names.user(user_id)
+        }
+        MessageParty::Chat(chat_id) => {
+            let title = match tdlib_rs::functions::get_chat(chat_id, client_id).await {
+                Ok(tdlib_rs::enums::Chat::Chat(chat)) => Some(chat.title),
+                Err(_) => None,
+            };
+            chat_person(&ChatDirectory::new(), chat_id, title.as_deref())
+        }
+    }
 }
 
 /// The text of a send, of a caption, or of an edit, with a text mention on
@@ -2807,33 +2811,62 @@ fn mention_text(
     }
 }
 
+fn party_of(sender: &tdlib_rs::enums::MessageSender) -> MessageParty {
+    match sender {
+        tdlib_rs::enums::MessageSender::User(user) => MessageParty::User(user.user_id),
+        tdlib_rs::enums::MessageSender::Chat(chat) => MessageParty::Chat(chat.chat_id),
+    }
+}
+
+/// Keep the name, the small photo, and the accent of a user.
+fn remember_user(names: &mut NameBook, user: &tdlib_rs::types::User) {
+    names.remember_user(user.id, &user.first_name, &user.last_name);
+    names.remember_picture(
+        user.id,
+        user.profile_photo.as_ref().map(|photo| photo.small.id),
+        crate::media::ChatAvatar::accent_index(user.accent_color_id),
+    );
+}
+
+/// A chat that sends: a channel, or an admin who sends as the group.
+/// `shown_in` is the title of the chat that has the message, for a chat that
+/// the directory does not know.
+fn chat_person(directory: &ChatDirectory, chat_id: i64, shown_in: Option<&str>) -> crate::User {
+    let name = [directory.title(chat_id), shown_in]
+        .into_iter()
+        .flatten()
+        .find(|title| !title.is_empty())
+        .unwrap_or("Telegram chat");
+    crate::User::named(MessageParty::Chat(chat_id).id(), name)
+}
+
+/// Send the person of a message or of a typing state, before that event.
+fn send_party(events: &EventTx, live: &LiveInbox, party: MessageParty, shown_in: Option<i64>) {
+    let person = match party {
+        MessageParty::User(user_id) => {
+            live.names.mark_sent(user_id);
+            live.names.user(user_id)
+        }
+        MessageParty::Chat(chat_id) => {
+            let shown_in = shown_in.and_then(|chat| live.directory.title(chat));
+            chat_person(&live.directory, chat_id, shown_in)
+        }
+    };
+    emit_user(events, ProtocolId::Telegram, person);
+}
+
 /// The `Typing` event of a TDLib chat action. Only "typing a message"
 /// counts. Another action (a voice note, a photo upload) or Cancel ends the
 /// typing state of that person.
 fn typing_event(
     update: &tdlib_rs::types::UpdateChatAction,
-    names: &NameBook,
     directory: &ChatDirectory,
 ) -> AdapterEvent {
-    let (sender_id, sender) = match &update.sender_id {
-        tdlib_rs::enums::MessageSender::User(user) => (
-            format!("user:{}", user.user_id),
-            names.user_label(user.user_id),
-        ),
-        tdlib_rs::enums::MessageSender::Chat(chat) => (
-            format!("chat:{}", chat.chat_id),
-            directory
-                .title(chat.chat_id)
-                .unwrap_or("Telegram chat")
-                .to_owned(),
-        ),
-    };
     AdapterEvent::Typing {
         protocol: ProtocolId::Telegram,
         conversation_id: inbox::conversation_id(update.chat_id),
         topic: chat_topic(directory, update.chat_id, update.topic_id.as_ref()),
-        sender_id,
-        sender,
+        sender_id: party_of(&update.sender_id).id(),
         typing: matches!(update.action, tdlib_rs::enums::ChatAction::Typing),
     }
 }
@@ -3010,36 +3043,29 @@ fn emit_mapped_message_as(
     update: OutgoingUpdate,
     arrival: Arrival,
 ) {
-    let party = match &message.sender_id {
-        tdlib_rs::enums::MessageSender::User(user) => MessageParty::User(user.user_id),
-        tdlib_rs::enums::MessageSender::Chat(chat) => MessageParty::Chat(chat.chat_id),
-    };
+    let party = party_of(&message.sender_id);
     let sending = match &message.sending_state {
         None => Delivery::Sent,
         Some(tdlib_rs::enums::MessageSendingState::Pending(_)) => Delivery::Pending,
         Some(tdlib_rs::enums::MessageSendingState::Failed(_)) => Delivery::Failed,
     };
     let media = super::media_map::map_content(&message.content);
-    let mapped = inbox::to_chat_message(
-        &InboxMessage {
-            chat_id: message.chat_id,
-            message_id: message.id,
-            outgoing: message.is_outgoing,
-            party,
-            body: media.text.clone(),
-            sent_at: i64::from(message.date),
-            delivery: outgoing_delivery(
-                update,
-                sending,
-                message.is_outgoing,
-                message.id,
-                live.directory.last_read_outbox(message.chat_id),
-            ),
-            topic: chat_topic(&live.directory, message.chat_id, message.topic_id.as_ref()),
-        },
-        &live.names,
-        live.directory.title(message.chat_id),
-    );
+    let mapped = inbox::to_chat_message(&InboxMessage {
+        chat_id: message.chat_id,
+        message_id: message.id,
+        outgoing: message.is_outgoing,
+        party,
+        body: media.text.clone(),
+        sent_at: i64::from(message.date),
+        delivery: outgoing_delivery(
+            update,
+            sending,
+            message.is_outgoing,
+            message.id,
+            live.directory.last_read_outbox(message.chat_id),
+        ),
+        topic: chat_topic(&live.directory, message.chat_id, message.topic_id.as_ref()),
+    });
     let mut mapped = ChatMessage { arrival, ..mapped };
     mapped.links = media.links;
     mapped.photo = media.photo;
@@ -3063,21 +3089,8 @@ fn emit_mapped_message_as(
             media.text,
         );
     }
-    // A group (a negative chat id) shows the picture of each sender beside
-    // the messages. The core keeps the newest one for each name.
-    if let MessageParty::User(user_id) = party
-        && message.chat_id < 0
-        && !message.is_outgoing
-        && let Some(avatar) = live.names.picture(user_id)
-    {
-        let _ = events.send(AdapterEvent::SenderAvatar {
-            protocol: ProtocolId::Telegram,
-            conversation_id: mapped.conversation_id.clone(),
-            picture: crate::adapter::SenderPicture {
-                sender: mapped.sender.clone(),
-                avatar,
-            },
-        });
+    if !message.is_outgoing {
+        send_party(events, live, party, Some(message.chat_id));
     }
     if let Some(old_id) = replace_old.filter(|old_id| *old_id != mapped.id) {
         emit_message_replaced(events, old_id, mapped);
@@ -5368,20 +5381,17 @@ mod tests {
     }
 
     /// Only "typing a message" is typing. Cancel and every other action end
-    /// it. A user takes the name from the name book, a chat its title.
+    /// it. The person has the id that the messages of that person have.
     #[test]
     fn a_chat_action_is_a_typing_event_of_its_sender() {
         use tdlib_rs::enums::{ChatAction, MessageSender, MessageTopic as TdTopic};
         use tdlib_rs::types::{MessageSenderChat, MessageSenderUser, MessageTopicForum};
-        let mut names = NameBook::new();
-        names.remember_user(7, "Ada", "Lovelace");
         let directory = directory_of(42, true);
         let user = MessageSender::User(MessageSenderUser { user_id: 7 });
         let forum = TdTopic::Forum(MessageTopicForum { forum_topic_id: 3 });
 
         let event = typing_event(
             &chat_action(user.clone(), Some(forum), ChatAction::Typing),
-            &names,
             &directory,
         );
         assert_eq!(
@@ -5390,13 +5400,12 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "telegram:42".into(),
                 topic: Some(MessageTopic::Forum(3)),
-                sender_id: "user:7".into(),
-                sender: "Ada Lovelace".into(),
+                sender_id: crate::UserId::new("telegram:7"),
                 typing: true,
             }
         );
         for action in [ChatAction::Cancel, ChatAction::RecordingVoiceNote] {
-            let event = typing_event(&chat_action(user.clone(), None, action), &names, &directory);
+            let event = typing_event(&chat_action(user.clone(), None, action), &directory);
             assert!(
                 matches!(
                     event,
@@ -5410,19 +5419,16 @@ mod tests {
             );
         }
         let chat = MessageSender::Chat(MessageSenderChat { chat_id: 9 });
-        let event = typing_event(
-            &chat_action(chat, None, ChatAction::Typing),
-            &names,
-            &directory,
-        );
+        let event = typing_event(&chat_action(chat, None, ChatAction::Typing), &directory);
         assert!(
             matches!(
                 &event,
-                AdapterEvent::Typing { sender_id, sender, typing: true, .. }
-                    if sender_id == "chat:9" && sender == "Telegram chat"
+                AdapterEvent::Typing { sender_id, typing: true, .. }
+                    if sender_id.as_str() == "telegram:9"
             ),
             "{event:?}"
         );
+        assert_eq!(chat_person(&directory, 9, None).name, "Telegram chat");
     }
 
     /// A typing state goes to the chat, or to its topic. An id that is not a

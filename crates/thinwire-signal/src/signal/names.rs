@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-const UNKNOWN_PERSON: &str = "Signal user";
+const UNKNOWN_USER: &str = "Signal user";
 /// The number of id characters that the fallback shows, so that two
 /// unknown people do not look the same.
 const UNKNOWN_SUFFIX: usize = 4;
@@ -40,9 +40,9 @@ pub(crate) fn unknown_person(id: &str) -> String {
         .take(UNKNOWN_SUFFIX)
         .collect();
     if suffix.is_empty() {
-        UNKNOWN_PERSON.to_string()
+        UNKNOWN_USER.to_string()
     } else {
-        format!("{UNKNOWN_PERSON} {suffix}")
+        format!("{UNKNOWN_USER} {suffix}")
     }
 }
 

@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::adapter::{ChatMessage, ChatTopic, Conversation, Delivery, MessageTopic, ProtocolId};
+use crate::adapter::{
+    ChatMessage, ChatTopic, Conversation, Delivery, MessageTopic, ProtocolId, User, UserId,
+};
 
 /// Page size passed to TDLib `loadChats` for the main list.
 pub(super) const MAIN_CHAT_LIMIT: i32 = 30;
@@ -51,6 +53,16 @@ const PREVIEW_CHARS: usize = 80;
 pub(super) enum MessageParty {
     User(i64),
     Chat(i64),
+}
+
+impl MessageParty {
+    /// The id of the person: the id of the chat with that user, or of the
+    /// chat that sends. A private chat has the id of its user in TDLib.
+    #[must_use]
+    pub(super) fn id(self) -> UserId {
+        let (Self::User(id) | Self::Chat(id)) = self;
+        UserId::new(conversation_id(id))
+    }
 }
 
 /// Plain-text view of a TDLib message. Media becomes a short label.
@@ -453,6 +465,9 @@ pub(super) struct NameBook {
     /// The small profile photo (file id) and the accent of each user, for
     /// the picture beside the messages of a group (2026-12-10).
     pictures: HashMap<i64, (Option<i32>, u8)>,
+    /// The users that the app got as an [`AdapterEvent::User`].
+    /// Shared: a mapped message reads the book and marks its user.
+    sent: Mutex<HashSet<i64>>,
 }
 
 impl NameBook {
@@ -460,6 +475,7 @@ impl NameBook {
         Self {
             users: HashMap::new(),
             pictures: HashMap::new(),
+            sent: Mutex::default(),
         }
     }
 
@@ -468,15 +484,31 @@ impl NameBook {
         self.pictures.insert(user_id, (file_id, accent));
     }
 
-    /// The picture of a user as a chat avatar, with no download state.
-    /// `None` for a user that `updateUser` did not describe.
-    pub(super) fn picture(&self, user_id: i64) -> Option<crate::media::ChatAvatar> {
-        let (file_id, accent) = *self.pictures.get(&user_id)?;
-        Some(crate::media::ChatAvatar {
-            file_id,
-            accent,
-            ..crate::media::ChatAvatar::default()
-        })
+    /// What the app shows about a user: the name and the picture, with no
+    /// download state.
+    pub(super) fn user(&self, user_id: i64) -> User {
+        let mut user = User::named(MessageParty::User(user_id).id(), self.user_label(user_id));
+        if let Some((file_id, accent)) = self.pictures.get(&user_id) {
+            user.avatar.file_id = *file_id;
+            user.avatar.accent = *accent;
+        }
+        user
+    }
+
+    /// The app gets this user now.
+    pub(super) fn mark_sent(&self, user_id: i64) {
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(user_id);
+    }
+
+    /// The app has this user, so a change must go out too.
+    pub(super) fn was_sent(&self, user_id: i64) -> bool {
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&user_id)
     }
 
     pub(super) fn remember_user(&mut self, user_id: i64, first_name: &str, last_name: &str) {
@@ -997,27 +1029,11 @@ pub(super) fn chronological<T>(newest_first: Vec<T>) -> Vec<T> {
 }
 
 #[must_use]
-pub(super) fn to_chat_message(
-    message: &InboxMessage,
-    names: &NameBook,
-    chat_title: Option<&str>,
-) -> ChatMessage {
-    let sender = if message.outgoing {
-        "you".into()
-    } else {
-        match message.party {
-            MessageParty::User(user_id) => names.user_label(user_id),
-            MessageParty::Chat(_) => chat_title
-                .filter(|title| !title.is_empty())
-                .unwrap_or("chat")
-                .to_string(),
-        }
-    };
+pub(super) fn to_chat_message(message: &InboxMessage) -> ChatMessage {
     ChatMessage {
         protocol: ProtocolId::Telegram,
         conversation_id: conversation_id(message.chat_id),
         id: message_id(message.chat_id, message.message_id),
-        sender,
         body: message.body.clone(),
         sent_at: message.sent_at,
         arrival: crate::Arrival::History,
@@ -1039,6 +1055,7 @@ pub(super) fn to_chat_message(
         edited: false,
         keyboard: None,
         link_preview: None,
+        sender_id: (!message.outgoing).then(|| message.party.id()),
     }
 }
 
@@ -1696,8 +1713,10 @@ mod tests {
             sent_at: 1_700_000_000,
             topic: None,
         };
-        let mapped = to_chat_message(&message, &names, Some("Ada"));
-        assert_eq!(mapped.sender, "Ada Lovelace");
+        let mapped = to_chat_message(&message);
+        assert_eq!(mapped.sender_id, Some(names.user(7).id));
+        assert_eq!(names.user(7).name, "Ada Lovelace");
+        assert_eq!(names.user(7).id.as_str(), conversation_id(7));
         assert_eq!(mapped.sent_at, 1_700_000_000);
         assert!(!mapped.outbound);
         assert_eq!(mapped.id, "telegram:9:3");
@@ -1706,13 +1725,12 @@ mod tests {
             body: "ping".into(),
             ..message
         };
-        assert_eq!(to_chat_message(&mine, &names, None).sender, "you");
-        assert!(to_chat_message(&mine, &names, None).outbound);
+        assert_eq!(to_chat_message(&mine).sender_id, None);
+        assert!(to_chat_message(&mine).outbound);
     }
 
     #[test]
     fn delivery_maps_only_for_outgoing_and_message_ids_parse_back() {
-        let names = NameBook::new();
         let failed = InboxMessage {
             chat_id: 9,
             message_id: 4,
@@ -1723,19 +1741,13 @@ mod tests {
             sent_at: 0,
             topic: None,
         };
-        assert_eq!(
-            to_chat_message(&failed, &names, None).delivery,
-            Delivery::Failed
-        );
+        assert_eq!(to_chat_message(&failed).delivery, Delivery::Failed);
         let inbound = InboxMessage {
             outgoing: false,
             delivery: Delivery::Pending,
             ..failed
         };
-        assert_eq!(
-            to_chat_message(&inbound, &names, None).delivery,
-            Delivery::Sent
-        );
+        assert_eq!(to_chat_message(&inbound).delivery, Delivery::Sent);
         assert_eq!(parse_message_id("telegram:9:4"), Some((9, 4)));
         assert_eq!(parse_message_id("telegram:-100:7"), Some((-100, 7)));
         assert_eq!(parse_message_id("telegram:9"), None);

@@ -764,6 +764,9 @@ impl Core {
                     }
                     _ => None,
                 };
+                if let AdapterEvent::ConversationMoved { protocol, from, to } = &event {
+                    self.settings.move_chat_mute(*protocol, from, to);
+                }
                 self.state.apply(event);
                 if let Some(message) = live {
                     self.notify_message(&message);
@@ -958,6 +961,7 @@ impl Core {
                 .contains(message.protocol, &message.conversation_id),
             topic_muted,
             topic_name: topic_name.as_deref(),
+            sender: self.state.sender_name(message),
             now: unix_now(),
         };
         let chat = self
@@ -1257,14 +1261,11 @@ impl Core {
                 conversation_id,
                 file_id,
             } => self.state.load_avatar(protocol, &conversation_id, file_id),
-            Intent::LoadSenderAvatar {
+            Intent::LoadUserAvatar {
                 protocol,
-                conversation_id,
-                sender,
+                user,
                 file_id,
-            } => self
-                .state
-                .load_sender_avatar(protocol, &conversation_id, &sender, file_id),
+            } => self.state.load_user_avatar(protocol, user, file_id),
             Intent::PlayAudio {
                 protocol,
                 conversation_id,
@@ -3522,7 +3523,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:2".into(),
             id: "telegram:2:5".into(),
-            sender: "Bob".into(),
             body: "hi".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -3540,6 +3540,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Bob")),
         });
         assert!(
             matches!(&core.take_notify()[..], [NotifyCommand::Show(note)] if note.title == "Bob"),
@@ -3567,7 +3568,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:2".into(),
             id: "telegram:2:9".into(),
-            sender: "Bob".into(),
             body: "hello".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -3585,6 +3585,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Bob")),
         };
         core.notify_message(&live);
         assert!(
@@ -3627,7 +3628,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: format!("telegram:{chat}"),
             id: format!("telegram:{chat}:9"),
-            sender: "Bob".into(),
             body: body.into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -3645,6 +3645,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Bob")),
         };
         // Chat 1 is open and the window has focus: nothing.
         core.notify_message(&live(1, "seen"));
@@ -3722,7 +3723,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:9".into(),
             id: format!("telegram:9:{id}"),
-            sender: "Ada".into(),
             body: body.into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -3740,6 +3740,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         core.notify_message(&live(1, 3, "secret"));
         assert!(
@@ -3812,7 +3813,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:9".into(),
             id: format!("telegram:9:{id}"),
-            sender: "Ada".into(),
             body: "hello".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -3830,6 +3830,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         let pump = |core: &mut Core, events: Vec<AdapterEvent>| {
             for event in events {
@@ -3933,7 +3934,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:9".into(),
             id: format!("telegram:9:{id}"),
-            sender: "Ada".into(),
             body: "hello".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -3951,6 +3951,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         let pump = |core: &mut Core, events: Vec<AdapterEvent>| {
             for event in events {
@@ -4088,7 +4089,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:9".into(),
             id: format!("telegram:9:{id}"),
-            sender: "Ada".into(),
             body: "hello".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -4106,6 +4106,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         let general = |muted: bool| ChatTopic {
             protocol: ProtocolId::Telegram,
@@ -4381,7 +4382,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:2".into(),
             id: "telegram:2:9".into(),
-            sender: "Bob".into(),
             body: "hi".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -4399,6 +4399,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Bob")),
         };
         let key = NotifyKey {
             protocol: ProtocolId::Telegram,
@@ -4550,6 +4551,28 @@ mod tests {
             "no telegram line"
         );
         assert!(text.lines().any(|line| line == "slack slack:C1"));
+    }
+
+    /// The thinwire mute of a chat goes to its new id, also in the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mute_moves_with_its_chat() {
+        let (mut core, events, path) = core_with_written_mutes("moved").await;
+        events
+            .send(AdapterEvent::ConversationMoved {
+                protocol: ProtocolId::Telegram,
+                from: "telegram:2".into(),
+                to: "telegram:1".into(),
+            })
+            .expect("event");
+        core.pump();
+        let mutes = core.settings.chat_mutes();
+        assert!(mutes.contains(ProtocolId::Telegram, "telegram:1"));
+        assert!(!mutes.contains(ProtocolId::Telegram, "telegram:2"));
+        wait_for_mutes(&path, |mutes| {
+            mutes.contains(ProtocolId::Telegram, "telegram:1")
+                && !mutes.contains(ProtocolId::Telegram, "telegram:2")
+        })
+        .await;
     }
 
     /// #201 qa B: a WhatsApp logout on the phone (`AccountEnded`) drops the
@@ -4713,7 +4736,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: format!("telegram:{chat}"),
             id: format!("telegram:{chat}:9"),
-            sender: "Bob".into(),
             body: "private words".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -4731,6 +4753,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Bob")),
         };
         core.notify_message(&live(2));
         assert_eq!(core.take_notify().len(), 1);
@@ -4787,7 +4810,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:1".into(),
             id: "telegram:1:9".into(),
-            sender: "Ada".into(),
             body: "while away".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -4805,6 +4827,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         });
         assert_eq!(
             core.take_notify().len(),
@@ -4839,7 +4862,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:1".into(),
             id: format!("telegram:1:{id}"),
-            sender: "Ada".into(),
             body: "while away".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -4857,6 +4879,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         };
         for id in [90, 91] {
             core.apply_event(AdapterEvent::MessageReceived { message: live(id) });
@@ -5722,7 +5745,6 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "telegram:1".into(),
                 id: "telegram:1:9".into(),
-                sender: "you".into(),
                 body: "hello".into(),
                 outbound: true,
                 delivery,
@@ -5740,6 +5762,7 @@ mod tests {
                 edited: false,
                 keyboard: None,
                 link_preview: None,
+                sender_id: None,
             },
         };
         events_tx.send(row(Delivery::Pending)).expect("queue");

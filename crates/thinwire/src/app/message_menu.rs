@@ -6,7 +6,7 @@
 
 use eframe::egui::{self, RichText};
 use thinwire_core::{Intent, View};
-use thinwire_protocol::{ChatMessage, MessageActions, ProtocolId, Reaction};
+use thinwire_protocol::{ChatMessage, MessageActions, ProtocolId, Reaction, UserId};
 
 use super::theme::{self, radius, space};
 
@@ -235,6 +235,7 @@ pub(crate) fn reactions(
 /// paints its fill ([`Quote::paint`]) when its width is known, and makes the
 /// block a click target. A message that is not in the thread shows the
 /// quote that the reply carries (`carried`), else "An older message".
+/// `person` is the id and the name of the other person who wrote it.
 ///
 /// In a bubble of another person in a group chat, the bar and the name of
 /// the quote have the color of the quoted sender ([`theme::sender_ink`]),
@@ -244,23 +245,28 @@ pub(crate) fn quote(
     ui: &mut egui::Ui,
     replied: Option<&ChatMessage>,
     carried: Option<&thinwire_protocol::ReplyQuote>,
+    person: Option<(&UserId, &str)>,
     outbound: bool,
     group: bool,
 ) -> Quote {
     let palette = theme::palette(ui);
+    let name = person.map_or("", |(_, name)| name);
     let (sender, snippet, own) = match (replied, carried) {
         (Some(message), _) => (
-            message.sender.as_str(),
+            if message.outbound { "You" } else { name },
             snippet(&message.body),
             message.outbound,
         ),
-        (None, Some(quote)) => (quote.sender.as_str(), snippet(&quote.text), false),
+        (None, Some(quote)) => (name, snippet(&quote.text), false),
         (None, None) => ("", "An older message".to_owned(), false),
     };
     let (bar, name, text) = if outbound {
         (palette.on_out, palette.on_out, palette.out_meta)
-    } else if group && !own && !sender.is_empty() {
-        let ink = theme::sender_ink(sender, ui.visuals().dark_mode);
+    } else if group
+        && !own
+        && let Some((id, _)) = person
+    {
+        let ink = theme::sender_ink(id, ui.visuals().dark_mode);
         (ink, ink, palette.text2)
     } else {
         (palette.accent, palette.accent, palette.text2)
@@ -328,7 +334,7 @@ pub(crate) fn reply_bar(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<In
     } else if let Some(message) = snapshot.reply_target() {
         (
             message,
-            format!("Reply to {}", message.sender),
+            format!("Reply to {}", snapshot.sender_name(message)),
             "Cancel reply",
             Intent::CancelReply,
         )

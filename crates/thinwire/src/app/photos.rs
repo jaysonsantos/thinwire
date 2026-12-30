@@ -269,32 +269,29 @@ pub(crate) fn paint_avatar(
 
 /// The picture of a sender beside the messages of a group (2026-12-10):
 /// the photo that the protocol sent, else the initials of the name in the
-/// color of that name. No protocol mark.
-#[allow(clippy::too_many_arguments)]
+/// color of that person. No protocol mark.
 pub(crate) fn paint_person(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     protocol: ProtocolId,
-    conversation_id: &str,
-    sender: &str,
+    user: &thinwire_protocol::User,
     avatar: Option<&ChatAvatar>,
     out: &mut Vec<Intent>,
 ) {
     prune_loads(ui.ctx());
-    let accent = avatar.map_or_else(
-        || super::theme::sender_index(sender) as u8,
-        |avatar| avatar.accent,
-    );
+    // The circle has the hue of the name over the bubble: both use the id.
+    let accent = super::theme::sender_index(&user.id) as u8;
     let ink = super::theme::avatar_ink(accent, ui.visuals().dark_mode);
     ui.painter()
         .circle_filled(rect.center(), rect.width() * 0.5, ink.fill);
-    // The texture key has a hash of the name, not the name.
-    let key = format!("{conversation_id}/sender/{:016x}", name_hash(sender));
+    // The texture key has a hash of the id, not the value. One person has one
+    // texture in every chat.
+    let key = format!("sender/{:016x}", id_hash(&user.id));
     let shown = avatar.and_then(|avatar| avatar_image(ui, protocol, &key, avatar));
     if let Some(shown) = &shown {
         paint_circle(ui, &avatar_base(protocol, &key), shown, rect);
     } else {
-        paint_initials(ui, rect, sender, ink.text);
+        paint_initials(ui, rect, &user.name, ink.text);
     }
     if let Some(avatar) = avatar
         && protocol.downloads_avatar()
@@ -305,20 +302,19 @@ pub(crate) fn paint_person(
         && ui.is_rect_visible(rect)
         && let Some(file_id) = avatar.file_id
     {
-        out.push(Intent::LoadSenderAvatar {
+        out.push(Intent::LoadUserAvatar {
             protocol,
-            conversation_id: conversation_id.to_owned(),
-            sender: sender.to_owned(),
+            user: user.id.clone(),
             file_id,
         });
     }
 }
 
-/// A stable hash of a name, for a texture key with no name in it.
-fn name_hash(name: &str) -> u64 {
+/// A stable hash of an id, for a texture key with no id in it.
+fn id_hash(id: &thinwire_protocol::UserId) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    name.hash(&mut hasher);
+    id.hash(&mut hasher);
     hasher.finish()
 }
 

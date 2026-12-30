@@ -12,6 +12,7 @@ mod calls;
 mod inbox;
 mod link;
 mod path;
+mod pictures;
 mod session;
 
 #[cfg(feature = "whatsapp-web")]
@@ -428,9 +429,8 @@ impl WhatsAppAdapter {
 
     /// The first chat-list page (connect, Refresh while connected).
     fn load_chats(&self, events: &EventTx) {
-        for event in self.session.with_inbox(inbox::Inbox::chat_page) {
-            let _ = events.send(event);
-        }
+        let page = self.session.with_inbox(inbox::Inbox::chat_page);
+        self.session.send_rows(page, events);
     }
 
     /// The next chat-list page (`LoadChats`: "load another page"). After the
@@ -445,9 +445,7 @@ impl WhatsAppAdapter {
                 page
             }
         });
-        for event in page {
-            let _ = events.send(event);
-        }
+        self.session.send_rows(page, events);
     }
 
     fn require_connected(&self) -> Result<(), AdapterError> {
@@ -466,11 +464,10 @@ impl WhatsAppAdapter {
             .session
             .with_inbox(|inbox| inbox.open_chat(jid))
             .ok_or_else(|| unavailable(UNKNOWN_CHAT))?;
-        for event in &opened {
-            let _ = events.send(event.clone());
-        }
+        self.session.send_rows(opened.clone(), events);
         // The rows go first. A sticker image comes later with its row.
         self.session.fetch_media(&opened, events);
+        self.session.chat_opened(events);
         Ok(())
     }
 
@@ -502,11 +499,9 @@ impl WhatsAppAdapter {
                 .unwrap_or(shown);
             (pending, shown, upsert, quote)
         });
-        let _ = events.send(shown);
         // The sidebar preview and order come from the chat upsert.
-        if let Some(upsert) = upsert {
-            let _ = events.send(upsert);
-        }
+        let rows = std::iter::once(shown).chain(upsert).collect();
+        self.session.send_rows(rows, events);
         // SendAccepted or SendRejected comes with the network result.
         let answer = session::SendRequest {
             conversation_id: conversation_id.to_string(),
@@ -640,9 +635,7 @@ impl WhatsAppAdapter {
                 sent += 1;
                 let rows =
                     session.with_inbox(|inbox| inbox.record_forward(&to, source, id, unix_now()));
-                for row in rows {
-                    let _ = events.send(row);
-                }
+                session.send_rows(rows, &events);
             }
             match forward_notice(sent, total) {
                 Some(text) => {
@@ -688,9 +681,7 @@ impl WhatsAppAdapter {
                 emoji: emoji.clone(),
             }])
         });
-        for row in rows {
-            let _ = events.send(row);
-        }
+        self.session.send_rows(rows, events);
         let events = events.clone();
         let conversation_id = conversation_id.to_string();
         tokio::spawn(async move {
@@ -727,10 +718,8 @@ impl WhatsAppAdapter {
             inbox.mark_media_send(&jid, &begun.0);
             begun
         });
-        let _ = events.send(shown);
-        if let Some(upsert) = upsert {
-            let _ = events.send(upsert);
-        }
+        let rows = std::iter::once(shown).chain(upsert).collect();
+        self.session.send_rows(rows, events);
         let answer = session::SendRequest {
             conversation_id: conversation_id.to_string(),
             request,
@@ -786,9 +775,7 @@ impl WhatsAppAdapter {
         if needs_phone && self.ask_for_older(conversation_id, before, &page, events) {
             return;
         }
-        for event in &page.events {
-            let _ = events.send(event.clone());
-        }
+        self.session.send_rows(page.events.clone(), events);
         self.session.fetch_media(&page.events, events);
         let more = if needs_phone {
             true
@@ -880,7 +867,7 @@ impl WhatsAppAdapter {
             emit_send_rejected(events, ProtocolId::WhatsApp, conversation_id, request);
             return;
         };
-        let _ = events.send(event);
+        self.session.send_rows(vec![event], events);
         let answer = session::SendRequest {
             conversation_id: conversation_id.to_string(),
             request,
@@ -1079,6 +1066,7 @@ impl ProtocolAdapter for WhatsAppAdapter {
         if let Some(upsert) = self.session.with_inbox(|inbox| inbox.view(jid)) {
             let _ = events.send(upsert);
         }
+        self.session.chat_opened(events);
     }
 
     fn handle(&mut self, command: AdapterCommand, events: &EventTx) -> Result<(), AdapterError> {
@@ -3306,6 +3294,93 @@ mod tests {
             ),
             "Start of chat only when the phone has no older page: {events:?}"
         );
+    }
+
+    /// The answer of the phone can have the phone JID. It goes to the chat
+    /// of the LID.
+    #[tokio::test]
+    async fn an_older_page_under_the_phone_jid_goes_to_the_lid_chat() {
+        const LID: &str = "223853863252019@lid";
+        let (tx, mut rx) = unbounded_channel();
+        let sender = Arc::new(FakeSender::default());
+        let mut adapter = with_sender(sender.clone());
+        adapter.session.apply(LinkEvent::Connected, 1, &tx);
+        adapter.session.apply(
+            LinkEvent::Messages(vec![
+                message(CHAT, "p1", "old", 5),
+                message(LID, "l1", "new", 6),
+            ]),
+            1,
+            &tx,
+        );
+        adapter.session.apply(
+            LinkEvent::Contacts(vec![inbox::WaContact {
+                jid: CHAT.into(),
+                name: Some("Ada".into()),
+                lid: Some(LID.into()),
+                phone: None,
+            }]),
+            1,
+            &tx,
+        );
+        drain(&mut rx);
+        adapter
+            .handle(
+                AdapterCommand::LoadOlderMessages {
+                    protocol: ProtocolId::WhatsApp,
+                    conversation_id: inbox::conversation_id(LID),
+                    before_message_id: "p1".into(),
+                    store_cursor: None,
+                },
+                &tx,
+            )
+            .expect("never an adapter error");
+        let ask = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let ask = sender
+                    .history_asks
+                    .lock()
+                    .expect("fake lock")
+                    .first()
+                    .cloned();
+                if let Some(ask) = ask {
+                    return ask;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the phone is asked");
+        assert_eq!(ask.chat_jid, LID);
+        adapter.session.apply(
+            LinkEvent::History {
+                chats: vec![inbox::HistoryChat {
+                    mute: Default::default(),
+                    jid: CHAT.into(),
+                    name: None,
+                    unread: 0,
+                    timestamp: 0,
+                    messages: vec![message(CHAT, "p0", "older", 4)],
+                }],
+                push_names: Vec::new(),
+                request_id: Some(ask.request_id.clone()),
+                ended: Vec::new(),
+            },
+            1,
+            &tx,
+        );
+        let events = drain(&mut rx);
+        let lid_chat = inbox::conversation_id(LID);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::MessageReceived { message }
+                if message.id == "p0" && message.conversation_id == lid_chat
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(AdapterEvent::OlderHistoryLoaded { conversation_id, more: true, .. })
+                if *conversation_id == lid_chat
+        ));
     }
 
     #[tokio::test]

@@ -642,6 +642,11 @@ impl Settings {
         self.mutes.set(protocol, conversation_id, muted)
     }
 
+    /// The chat `from` has the id `to` now: its thinwire mute goes with it.
+    pub fn move_chat_mute(&mut self, protocol: ProtocolId, from: &str, to: &str) {
+        self.mutes.move_chat(protocol, from, to);
+    }
+
     /// Drop every thinwire mute of `protocol`: its account ended for good
     /// (#153 review). Disk persist is queued.
     pub fn forget_chat_mutes(&mut self, protocol: ProtocolId) {

@@ -25,5 +25,5 @@ pub use wire::{
     WireCall, WireCallMedia, WireCallPhase, WireCommand, WireConversation, WireDelivery,
     WireDocument, WireEvent, WireFile, WireHistoryCursor, WireHistorySkip, WireLinkPreview,
     WireMediaKind, WireMention, WireMessage, WirePhoto, WireProtocol, WireQuote, WireReaction,
-    WireStatus, WireStoreAccess, WireVideo,
+    WireStatus, WireStoreAccess, WireUser, WireVideo,
 };

@@ -473,7 +473,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:1".into(),
             id: "telegram:1:5".into(),
-            sender: "Ada".into(),
             body: "Video".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -491,6 +490,7 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
         }
     }
 

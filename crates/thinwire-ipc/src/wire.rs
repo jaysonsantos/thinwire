@@ -37,7 +37,10 @@ use crate::SecretText;
 /// Version 18 adds calls: [`WireCommand::StartCall`] and the call commands
 /// after it, [`WireEvent::Call`], [`AppLine::CallMedia`], and
 /// [`HelperLine::CallMedia`]. An older peer cannot read those lines.
-pub const PROTOCOL_VERSION: u32 = 18;
+/// Version 19 adds [`WireMessage::sender_id`] and [`WireEvent::User`].
+/// Version 20 moves the sender names from [`WireMessage`] and [`WireQuote`]
+/// to [`WireUser::name`], and adds [`WireEvent::ConversationMoved`].
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// One unreadable stretch on a history page.
 ///
@@ -418,7 +421,6 @@ impl fmt::Debug for WireConversation {
 pub struct WireMessage {
     pub conversation_id: String,
     pub id: String,
-    pub sender: String,
     pub body: String,
     pub outbound: bool,
     pub delivery: WireDelivery,
@@ -459,6 +461,36 @@ pub struct WireMessage {
     /// it (version 15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_preview: Option<WireLinkPreview>,
+    /// The account that sent the message. [`WireEvent::User`] has the name.
+    /// Absent for a message of this account (version 19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
+}
+
+/// An account that sends messages: a person or a bot. `Debug` shows no
+/// id, no name, and no phone number.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireUser {
+    /// The same id as [`WireMessage::sender_id`].
+    pub id: String,
+    /// The name to show (version 20).
+    pub name: String,
+    /// The person is not in the address book: the name is their own choice.
+    #[serde(default)]
+    pub unsaved: bool,
+    /// The phone number, ready to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    /// The small picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo: Option<WirePhoto>,
+}
+
+impl fmt::Debug for WireUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WireUser(<redacted>)")
+    }
 }
 
 /// The preview card of a web link: the title, the text, the site, and a
@@ -522,9 +554,10 @@ impl fmt::Debug for WireMention {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireQuote {
-    /// The sender name. Empty when the helper knows no sender.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub sender: String,
+    /// The person who wrote the replied message. Absent when the helper
+    /// knows no sender (version 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
     pub text: String,
 }
 
@@ -684,6 +717,11 @@ pub enum WireEvent {
     ConversationRemoved {
         id: String,
     },
+    /// The chat `from` has the id `to` now (version 20).
+    ConversationMoved {
+        from: String,
+        to: String,
+    },
     // Boxed: a message is much larger than the other events.
     MessageReceived {
         message: Box<WireMessage>,
@@ -783,10 +821,16 @@ pub enum WireEvent {
     FileFailed {
         file_id: i32,
     },
-    /// The small picture of the chat `conversation_id`.
+    /// The small picture of the chat `conversation_id`. A photo with no
+    /// bytes removes the picture (version 19).
     Avatar {
         conversation_id: String,
         photo: WirePhoto,
+    },
+    /// A person who sends messages, or a change of that person. It comes
+    /// before the first message of that person.
+    User {
+        user: WireUser,
     },
     /// The reactions of one message now. An empty list has none.
     Reactions {
@@ -893,6 +937,7 @@ impl WireEvent {
             Self::AccountEnded => "account_ended",
             Self::ConversationUpsert { .. } => "conversation_upsert",
             Self::ConversationRemoved { .. } => "conversation_removed",
+            Self::ConversationMoved { .. } => "conversation_moved",
             Self::MessageReceived { .. } => "message_received",
             Self::MessageReplaced { .. } => "message_replaced",
             Self::MessageBody { .. } => "message_body",
@@ -915,6 +960,7 @@ impl WireEvent {
             Self::FileReady { .. } => "file_ready",
             Self::FileFailed { .. } => "file_failed",
             Self::Avatar { .. } => "avatar",
+            Self::User { .. } => "person",
             Self::Reactions { .. } => "reactions",
             Self::Call { .. } => "call",
         }
@@ -941,7 +987,6 @@ mod tests {
         WireMessage {
             conversation_id: CHAT.into(),
             id: "m1".into(),
-            sender: "Ana".into(),
             body: BODY.into(),
             outbound: false,
             delivery: WireDelivery::Sent,
@@ -956,6 +1001,7 @@ mod tests {
             reply_to: None,
             mentions: Vec::new(),
             link_preview: None,
+            sender_id: Some("Ana".into()),
         }
     }
 
