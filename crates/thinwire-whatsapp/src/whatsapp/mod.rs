@@ -1219,6 +1219,15 @@ impl ProtocolAdapter for WhatsAppAdapter {
                 }
                 Ok(())
             }
+            AdapterCommand::LoadChatPicture {
+                protocol: ProtocolId::WhatsApp,
+                conversation_id,
+            } => {
+                if let Some(jid) = inbox::parse_conversation_id(&conversation_id) {
+                    self.session.chat_shown(jid, events);
+                }
+                Ok(())
+            }
             AdapterCommand::StartCall {
                 protocol: ProtocolId::WhatsApp,
                 conversation_id,

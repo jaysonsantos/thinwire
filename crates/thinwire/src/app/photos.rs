@@ -265,6 +265,28 @@ pub(crate) fn paint_avatar(
             file_id,
         });
     }
+    // The helper also gets this for a chat that has a picture: it checks an
+    // old one again.
+    if protocol.asks_chat_picture() && !avatar.requested && ui.is_rect_visible(rect) {
+        if scrolling(ui) {
+            // A chat that only passes by does not ask.
+            ui.ctx().request_repaint_after(SCROLL_REST);
+        } else {
+            out.push(Intent::LoadChatPicture {
+                protocol,
+                conversation_id: conversation_id.to_owned(),
+            });
+        }
+    }
+}
+
+/// The time after which a list that moved is looked at again.
+const SCROLL_REST: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// A list moves now: a wheel or a touchpad scrolls, or a button is down, as
+/// for a drag of the scroll bar.
+fn scrolling(ui: &egui::Ui) -> bool {
+    ui.input(|input| input.smooth_scroll_delta() != egui::Vec2::ZERO || input.pointer.any_down())
 }
 
 /// The picture of a sender beside the messages of a group (2026-12-10):
@@ -1378,6 +1400,33 @@ mod tests {
             .count()
     }
 
+    /// A chat of a helper account asks for its picture when the list rests,
+    /// and one time only.
+    #[test]
+    fn a_shown_helper_chat_asks_for_its_picture() {
+        let asks = |protocol, avatar: &ChatAvatar, events: Vec<egui::Event>| {
+            let ctx = egui::Context::default();
+            let mut out = Vec::new();
+            run_avatar_with(&ctx, protocol, "whatsapp:1@lid", avatar, events, &mut out);
+            out.iter()
+                .filter(|intent| matches!(intent, Intent::LoadChatPicture { .. }))
+                .count()
+        };
+        let mut avatar = ChatAvatar::default();
+        assert_eq!(asks(ProtocolId::WhatsApp, &avatar, Vec::new()), 1);
+        assert_eq!(asks(ProtocolId::Signal, &avatar, Vec::new()), 1);
+        assert_eq!(asks(ProtocolId::Telegram, &avatar, Vec::new()), 0);
+        let press = vec![egui::Event::PointerButton {
+            pos: egui::pos2(300.0, 150.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        assert_eq!(asks(ProtocolId::WhatsApp, &avatar, press), 0, "a drag");
+        avatar.requested = true;
+        assert_eq!(asks(ProtocolId::WhatsApp, &avatar, Vec::new()), 0);
+    }
+
     fn run_avatar(
         ctx: &egui::Context,
         protocol: ProtocolId,
@@ -1385,7 +1434,19 @@ mod tests {
         avatar: &ChatAvatar,
         out: &mut Vec<Intent>,
     ) {
+        run_avatar_with(ctx, protocol, conversation_id, avatar, Vec::new(), out);
+    }
+
+    fn run_avatar_with(
+        ctx: &egui::Context,
+        protocol: ProtocolId,
+        conversation_id: &str,
+        avatar: &ChatAvatar,
+        events: Vec<egui::Event>,
+        out: &mut Vec<Intent>,
+    ) {
         let input = egui::RawInput {
+            events,
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(400.0, 200.0),

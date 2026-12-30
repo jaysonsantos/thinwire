@@ -7219,6 +7219,7 @@ impl Snapshot {
         match state {
             AccountState::Linked => {
                 self.sessions.insert(protocol);
+                self.forget_chat_picture_asks(protocol);
                 if uses_auto_download_command(protocol) {
                     self.push(AdapterCommand::SetAutoDownload {
                         protocol,
@@ -8824,6 +8825,41 @@ impl Snapshot {
             file_id,
             secret: false,
         });
+    }
+
+    /// Tell the helper that this chat is on the screen, one time for each
+    /// link. The helper decides if it needs a request to the service.
+    pub(crate) fn load_chat_picture(&mut self, protocol: ProtocolId, conversation_id: &str) {
+        if !protocol.asks_chat_picture() {
+            return;
+        }
+        let Some(row) = self
+            .conversations
+            .get_mut(&protocol)
+            .and_then(|list| list.iter_mut().find(|row| row.id == conversation_id))
+        else {
+            return;
+        };
+        // Set it also with no link: the UI must not ask in each frame. A new
+        // link clears it.
+        if std::mem::replace(&mut row.avatar.requested, true) || !self.protocol_linked(protocol) {
+            return;
+        }
+        self.push(AdapterCommand::LoadChatPicture {
+            protocol,
+            conversation_id: conversation_id.to_owned(),
+        });
+    }
+
+    /// A new link knows no request of the old one: the chats on the screen
+    /// ask again.
+    fn forget_chat_picture_asks(&mut self, protocol: ProtocolId) {
+        if !protocol.asks_chat_picture() {
+            return;
+        }
+        for row in self.conversations.entry(protocol).or_default() {
+            row.avatar.requested = false;
+        }
     }
 
     /// Keep a person. The same picture file keeps its download state.
@@ -13775,6 +13811,44 @@ mod tests {
         );
         assert!(!format!("{photo:?}").contains("secret-photo"));
         assert!(!format!("{photo:?}").contains("jpeg-bytes"));
+    }
+
+    /// A chat on the screen asks its helper one time for each link. A
+    /// message of that chat does not make it ask again.
+    #[test]
+    fn a_shown_chat_asks_its_helper_for_the_picture_one_time() {
+        let wa = ProtocolId::WhatsApp;
+        let asks = |snapshot: &mut Snapshot| {
+            snapshot
+                .take_commands()
+                .iter()
+                .filter(|command| matches!(command, AdapterCommand::LoadChatPicture { .. }))
+                .count()
+        };
+        let chat = || {
+            let mut row = telegram_chat(1, "Ada", 1);
+            row.protocol = wa;
+            row.id = "whatsapp:1@lid".into();
+            AdapterEvent::ConversationUpsert { conversation: row }
+        };
+        let link = AdapterEvent::Account {
+            protocol: wa,
+            state: AccountState::Linked,
+        };
+        let mut snapshot = Snapshot::new();
+        snapshot.apply(chat());
+        snapshot.load_chat_picture(wa, "whatsapp:1@lid");
+        assert_eq!(asks(&mut snapshot), 0, "no link, no request");
+        snapshot.apply(link.clone());
+        snapshot.load_chat_picture(wa, "whatsapp:1@lid");
+        snapshot.apply(chat());
+        snapshot.load_chat_picture(wa, "whatsapp:1@lid");
+        assert_eq!(asks(&mut snapshot), 1);
+        snapshot.apply(link);
+        snapshot.load_chat_picture(wa, "whatsapp:1@lid");
+        assert_eq!(asks(&mut snapshot), 1, "a new link asks again");
+        snapshot.load_chat_picture(ProtocolId::Telegram, "whatsapp:1@lid");
+        assert_eq!(asks(&mut snapshot), 0);
     }
 
     #[test]

@@ -281,6 +281,12 @@ pub enum Intent {
         conversation_id: String,
         file_id: i32,
     },
+    /// A chat of a helper account is on the screen: ask for its picture. The
+    /// core sends one request for each chat and link.
+    LoadChatPicture {
+        protocol: ProtocolId,
+        conversation_id: String,
+    },
     /// Download the photo of one person (`Snapshot::sender_avatar`). One
     /// request for each file.
     LoadUserAvatar {

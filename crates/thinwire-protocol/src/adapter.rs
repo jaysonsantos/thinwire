@@ -200,6 +200,13 @@ impl ProtocolId {
     pub const fn downloads_avatar(self) -> bool {
         self.is(ProtocolKind::Telegram)
     }
+
+    /// The helper of this protocol gets the picture of a chat when the app
+    /// shows that chat (`AdapterCommand::LoadChatPicture`).
+    #[must_use]
+    pub const fn asks_chat_picture(self) -> bool {
+        self.is(ProtocolKind::WhatsApp) || self.is(ProtocolKind::Signal)
+    }
 }
 
 impl fmt::Debug for ProtocolId {
@@ -877,6 +884,13 @@ pub enum AdapterCommand {
         protocol: ProtocolId,
         conversation_id: String,
     },
+    /// The app shows this chat, so its picture is of use. A helper gets it
+    /// when it has none, or when the last check is old, and answers with
+    /// `ChatAvatar`. No answer: there is no picture, or no change.
+    LoadChatPicture {
+        protocol: ProtocolId,
+        conversation_id: String,
+    },
     /// Press a callback button of a bot keyboard under a message. `data` is
     /// the data of that button, so a keyboard that changed in the meantime
     /// cannot make the press hit another button. The adapter answers with
@@ -969,6 +983,7 @@ impl AdapterCommand {
             | Self::SetTyping { protocol, .. }
             | Self::LoadMembers { protocol, .. }
             | Self::MarkRead { protocol, .. }
+            | Self::LoadChatPicture { protocol, .. }
             | Self::PressButton { protocol, .. }
             | Self::SetAutoDownload { protocol, .. }
             | Self::SearchMessages { protocol, .. }
@@ -1050,6 +1065,7 @@ impl AdapterCommand {
             | Self::SetTyping { protocol, .. }
             | Self::LoadMembers { protocol, .. }
             | Self::MarkRead { protocol, .. }
+            | Self::LoadChatPicture { protocol, .. }
             | Self::PressButton { protocol, .. }
             | Self::SetAutoDownload { protocol, .. }
             | Self::SearchMessages { protocol, .. }

@@ -1261,6 +1261,10 @@ impl Core {
                 conversation_id,
                 file_id,
             } => self.state.load_avatar(protocol, &conversation_id, file_id),
+            Intent::LoadChatPicture {
+                protocol,
+                conversation_id,
+            } => self.state.load_chat_picture(protocol, &conversation_id),
             Intent::LoadUserAvatar {
                 protocol,
                 user,

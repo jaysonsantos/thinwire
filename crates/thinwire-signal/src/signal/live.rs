@@ -169,6 +169,8 @@ pub(super) enum WorkerJob {
     /// The user marked this chat read from the menu of its row. Clear its
     /// unread count. The open chat does not change.
     MarkRead(String),
+    /// The app shows more chats: get their pictures.
+    Pictures,
     /// Download the audio of this handle for the player.
     Voice(i32),
     /// Download the video of this handle for the player.
@@ -189,6 +191,45 @@ pub(super) enum WorkerJob {
     /// answer is `true` when Signal confirmed it. The worker then leaves the
     /// receive loop. The link owner deletes the session.
     Unlink(tokio::sync::oneshot::Sender<bool>),
+}
+
+/// The chat pictures that this link looked for, and the chats that the app
+/// showed. The first chats of the list need no request of the app.
+#[derive(Default)]
+struct PictureAsks {
+    /// Shown chats that no lookup took yet.
+    waiting: Vec<String>,
+    /// Every chat that the app showed in this run.
+    shown: std::collections::HashSet<String>,
+    /// The chats that this link looked for.
+    asked: std::collections::HashSet<String>,
+}
+
+impl PictureAsks {
+    /// A new link asks again for each shown chat.
+    fn new_link(&mut self) {
+        self.asked.clear();
+        self.waiting = self.shown.iter().cloned().collect();
+    }
+
+    /// `true`: the app shows this chat for the first time in this run.
+    fn show(&mut self, id: String) -> bool {
+        let new = self.shown.insert(id.clone());
+        if new {
+            self.waiting.push(id);
+        }
+        new
+    }
+
+    /// `true`: this link did not look for the picture of this chat yet.
+    fn claim(&mut self, id: &str) -> bool {
+        self.asked.insert(id.to_owned())
+    }
+
+    fn take_waiting(&mut self) -> Vec<String> {
+        let ids = std::mem::take(&mut self.waiting);
+        ids.into_iter().filter(|id| self.claim(id)).collect()
+    }
 }
 
 pub(super) struct Session {
@@ -212,6 +253,7 @@ pub(super) struct Session {
     media: Arc<super::media::MediaBook>,
     /// Photo and audio downloads that run at one time.
     downloads: Arc<tokio::sync::Semaphore>,
+    pictures: std::sync::Mutex<PictureAsks>,
     /// The reactions that this run saw, live and in stored pages, and the
     /// ACI of this account that names its own messages.
     reactions: std::sync::Mutex<(String, super::react::ReactionBook)>,
@@ -241,6 +283,7 @@ impl Session {
             retained_lock: Arc::new(Mutex::new(())),
             media: Arc::default(),
             downloads: Arc::new(tokio::sync::Semaphore::new(MEDIA_DOWNLOADS)),
+            pictures: std::sync::Mutex::default(),
             reactions: std::sync::Mutex::default(),
             lookups: std::sync::Mutex::default(),
             auto_download: AtomicBool::new(false),
@@ -469,6 +512,20 @@ impl Session {
 
     fn auto_download(&self) -> bool {
         self.auto_download.load(Ordering::SeqCst)
+    }
+
+    fn pictures(&self) -> std::sync::MutexGuard<'_, PictureAsks> {
+        self.pictures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The app shows this chat. With no link now, the next link gets its
+    /// picture.
+    pub(super) fn chat_shown(&self, conversation_id: String) {
+        if self.pictures().show(conversation_id) {
+            self.enqueue(WorkerJob::Pictures);
+        }
     }
 
     /// Queue a clear of the unread count of one chat.
@@ -1671,6 +1728,7 @@ async fn run_linked(
     if marks != marks_before {
         write_deleted_chats(&store_url, &marks).await;
     }
+    session.pictures().new_link();
     start_avatar_fetches(&manager, &session, token, &events);
     let mut names = contact_names(&manager, &session).await;
     session.set_own_aci(own_aci.clone());
@@ -1683,6 +1741,7 @@ async fn run_linked(
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     *session.outbound.lock().expect("outbound") = Some(tx);
+    start_shown_avatars(&manager, &session, token, &events);
     let mut receive = ReceiveLoop::new();
     let mut relink = Relink::new();
     let mut ended = LinkedEnd::Stopped;
@@ -2075,6 +2134,9 @@ async fn run_linked(
                 read_book.clear(&conversation_id);
                 expiry.read_chat(&conversation_id, u64::MAX, unix_now_millis().unwrap_or(0));
                 clear_viewed(&events, &mut unread, &mut rows, Some(conversation_id));
+            }
+            Some(WorkerJob::Pictures) => {
+                start_shown_avatars(&manager, &session, token, &events);
             }
             Some(WorkerJob::React {
                 conversation_id,
@@ -4550,34 +4612,67 @@ struct GroupAvatarFetch {
     revision: u32,
 }
 
+#[derive(Default)]
 struct AvatarPlan {
     ready: Vec<(String, Vec<u8>)>,
     profiles: Vec<(Uuid, [u8; 32])>,
     groups: Vec<GroupAvatarFetch>,
 }
 
-/// Contact sync stores the picture on the contact and stores no profile key
-/// (`ContactDetails.profileKey` is reserved). Presage keeps a downloaded
-/// picture, so the next run reads it.
+impl AvatarPlan {
+    /// Contact sync stores the picture on the contact and stores no profile
+    /// key (`ContactDetails.profileKey` is reserved), but presage can have
+    /// the key from a message.
+    async fn add_person(&mut self, store: &SqliteStore, contact: &Contact) {
+        let picture = contact.avatar.as_ref().map(|avatar| &avatar.reader);
+        if let Some(bytes) = picture.filter(|bytes| !bytes.is_empty()) {
+            self.ready.push((contact.uuid.to_string(), bytes.to_vec()));
+        } else if let Some(key) = contact_profile_key(store, contact).await {
+            self.profiles.push((contact.uuid, key.bytes));
+        }
+    }
+
+    /// `false`: the group has no picture. Presage keeps a downloaded
+    /// picture, so the next run reads it.
+    async fn add_group(
+        &mut self,
+        store: &SqliteStore,
+        key: [u8; 32],
+        avatar: &str,
+        revision: u32,
+    ) -> bool {
+        if let Ok(Some(bytes)) = store.group_avatar(key, avatar).await
+            && !bytes.is_empty()
+        {
+            self.ready.push((super::group::group_id(&key), bytes));
+            return true;
+        }
+        if avatar.is_empty() {
+            return false;
+        }
+        self.groups.push(GroupAvatarFetch { key, revision });
+        true
+    }
+
+    /// Leave out the chats that this link looked for already.
+    fn claim(&mut self, session: &Session) {
+        let mut asks = session.pictures();
+        self.ready.retain(|(id, _)| asks.claim(id));
+        self.profiles
+            .retain(|(uuid, _)| asks.claim(&uuid.to_string()));
+        self.groups
+            .retain(|group| asks.claim(&super::group::group_id(&group.key)));
+    }
+}
+
+/// The pictures of the first chats.
 async fn avatar_plan(store: &SqliteStore) -> AvatarPlan {
-    let mut ready = Vec::new();
-    let mut profiles = Vec::new();
-    let mut groups = Vec::new();
+    let mut plan = AvatarPlan::default();
     if let Ok(contacts) = store.contacts().await {
         let mut people: Vec<Contact> = contacts.flatten().collect();
         people.sort_by_key(|contact| contact.inbox_position);
         for contact in people.into_iter().take(AVATAR_CHATS) {
-            if let Some(picture) = contact
-                .avatar
-                .as_ref()
-                .filter(|avatar| !avatar.reader.is_empty())
-            {
-                ready.push((contact.uuid.to_string(), picture.reader.to_vec()));
-                continue;
-            }
-            if let Ok(key) = <[u8; 32]>::try_from(contact.profile_key.as_slice()) {
-                profiles.push((contact.uuid, key));
-            }
+            plan.add_person(store, &contact).await;
         }
     }
     if let Ok(stored) = store.groups().await {
@@ -4587,27 +4682,40 @@ async fn avatar_plan(store: &SqliteStore) -> AvatarPlan {
                 break;
             }
             let (key, group) = item;
-            if let Ok(Some(bytes)) = store.group_avatar(key, &group.avatar).await
-                && !bytes.is_empty()
+            if plan
+                .add_group(store, key, &group.avatar, group.revision)
+                .await
             {
-                ready.push((super::group::group_id(&key), bytes));
-                pictured += 1;
-                continue;
-            }
-            if !group.avatar.is_empty() {
-                groups.push(GroupAvatarFetch {
-                    key,
-                    revision: group.revision,
-                });
                 pictured += 1;
             }
         }
     }
-    AvatarPlan {
-        ready,
-        profiles,
-        groups,
+    plan
+}
+
+/// The pictures of the chats that the app shows.
+async fn shown_avatar_plan(
+    store: &SqliteStore,
+    session: &Session,
+    shown: Vec<String>,
+) -> AvatarPlan {
+    let mut plan = AvatarPlan::default();
+    for id in shown {
+        if super::group::is_group_id(&id) {
+            let key = session.groups.lock().await.key(&id);
+            if let Some(key) = key
+                && let Ok(Some(group)) = store.group(key).await
+            {
+                plan.add_group(store, key, &group.avatar, group.revision)
+                    .await;
+            }
+        } else if let Ok(uuid) = Uuid::parse_str(&id)
+            && let Ok(Some(contact)) = store.contact_by_id(&ServiceId::Aci(uuid.into())).await
+        {
+            plan.add_person(store, &contact).await;
+        }
     }
+    plan
 }
 
 /// The contacts of the first [`AVATAR_CHATS`] chats that have no contact
@@ -4647,7 +4755,6 @@ fn start_avatar_fetches(
     token: u64,
     events: &EventTx,
 ) {
-    use presage::libsignal_service::content::GroupContextV2;
     use presage::libsignal_service::zkgroup::profiles::ProfileKey;
     let manager = manager.clone();
     let session = Arc::clone(session);
@@ -4675,45 +4782,78 @@ fn start_avatar_fetches(
         if named && session.is_current(token) {
             session.request_refresh();
         }
-        let plan = avatar_plan(manager.store()).await;
-        for (id, bytes) in plan.ready {
-            if !session.is_current(token) {
-                return;
-            }
-            send_chat_avatar(&events, &session, token, id, bytes).await;
-        }
-        for (uuid, key) in plan.profiles {
-            if !session.is_current(token) {
-                return;
-            }
-            let _permit = Arc::clone(&session.downloads).acquire_owned().await.ok();
-            let mut lookup = manager.clone();
-            let Ok(Some(bytes)) = lookup
-                .retrieve_profile_avatar_by_uuid(uuid, ProfileKey::create(key))
-                .await
-            else {
-                continue;
-            };
-            send_chat_avatar(&events, &session, token, uuid.to_string(), bytes).await;
-        }
-        for fetch in plan.groups {
-            if !session.is_current(token) {
-                return;
-            }
-            let _permit = Arc::clone(&session.downloads).acquire_owned().await.ok();
-            let mut lookup = manager.clone();
-            let context = GroupContextV2 {
-                master_key: Some(fetch.key.to_vec()),
-                revision: Some(fetch.revision),
-                ..Default::default()
-            };
-            let Ok(Some(bytes)) = lookup.retrieve_group_avatar(context).await else {
-                continue;
-            };
-            let id = super::group::group_id(&fetch.key);
-            send_chat_avatar(&events, &session, token, id, bytes).await;
-        }
+        let mut plan = avatar_plan(manager.store()).await;
+        plan.claim(&session);
+        fetch_avatars(&manager, &session, token, &events, plan).await;
     });
+}
+
+/// Get the pictures of the shown chats that this link did not look for yet.
+fn start_shown_avatars(
+    manager: &Manager<SqliteStore, Registered>,
+    session: &Arc<Session>,
+    token: u64,
+    events: &EventTx,
+) {
+    let shown = session.pictures().take_waiting();
+    if shown.is_empty() {
+        return;
+    }
+    let manager = manager.clone();
+    let session = Arc::clone(session);
+    let events = events.clone();
+    tokio::task::spawn_local(async move {
+        let plan = shown_avatar_plan(manager.store(), &session, shown).await;
+        fetch_avatars(&manager, &session, token, &events, plan).await;
+    });
+}
+
+async fn fetch_avatars(
+    manager: &Manager<SqliteStore, Registered>,
+    session: &Arc<Session>,
+    token: u64,
+    events: &EventTx,
+    plan: AvatarPlan,
+) {
+    use presage::libsignal_service::content::GroupContextV2;
+    use presage::libsignal_service::zkgroup::profiles::ProfileKey;
+    for (id, bytes) in plan.ready {
+        if !session.is_current(token) {
+            return;
+        }
+        send_chat_avatar(events, session, token, id, bytes).await;
+    }
+    for (uuid, key) in plan.profiles {
+        if !session.is_current(token) {
+            return;
+        }
+        let _permit = Arc::clone(&session.downloads).acquire_owned().await.ok();
+        let mut lookup = manager.clone();
+        let Ok(Some(bytes)) = lookup
+            .retrieve_profile_avatar_by_uuid(uuid, ProfileKey::create(key))
+            .await
+        else {
+            continue;
+        };
+        send_chat_avatar(events, session, token, uuid.to_string(), bytes).await;
+    }
+    for fetch in plan.groups {
+        if !session.is_current(token) {
+            return;
+        }
+        let _permit = Arc::clone(&session.downloads).acquire_owned().await.ok();
+        let mut lookup = manager.clone();
+        let context = GroupContextV2 {
+            master_key: Some(fetch.key.to_vec()),
+            revision: Some(fetch.revision),
+            ..Default::default()
+        };
+        let Ok(Some(bytes)) = lookup.retrieve_group_avatar(context).await else {
+            continue;
+        };
+        let id = super::group::group_id(&fetch.key);
+        send_chat_avatar(events, session, token, id, bytes).await;
+    }
 }
 
 async fn send_chat_avatar(
@@ -11408,6 +11548,57 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             "only a nameless contact with a key and no stored profile is fetched"
         );
         assert_eq!(plan[0].1, [6; 32]);
+    }
+
+    /// A shown chat waits for a lookup one time for each link. The first
+    /// chats of the list do not ask twice.
+    #[test]
+    fn a_shown_chat_waits_one_time_for_each_link() {
+        let session = Session::new();
+        session.chat_shown("a".into());
+        let mut jobs = session.install_jobs_for_test();
+        assert!(session.pictures().claim("first"));
+        session.chat_shown("b".into());
+        session.chat_shown("b".into());
+        session.chat_shown("first".into());
+        let mut queued = 0;
+        while let Ok(job) = jobs.try_recv() {
+            assert!(matches!(job, WorkerJob::Pictures));
+            queued += 1;
+        }
+        assert_eq!(queued, 2);
+        assert_eq!(session.pictures().take_waiting(), ["a", "b"]);
+        assert!(session.pictures().take_waiting().is_empty());
+        session.pictures().new_link();
+        let mut again = session.pictures().take_waiting();
+        again.sort();
+        assert_eq!(again, ["a", "b", "first"]);
+    }
+
+    /// A shown chat gets a plan with no limit on its place in the list.
+    #[tokio::test]
+    async fn a_shown_person_and_group_get_a_picture_plan() {
+        let dir = temp_session_dir("shown-avatars");
+        let (mut store, _, _) = open_session_db(&dir).await;
+        let keyed = named_contact(0x3333, "Keyed");
+        let other = named_contact(0x4444, "Not shown");
+        store.save_contact(&keyed).await.expect("keyed");
+        store.save_contact(&other).await.expect("other");
+        let key = [0x22; 32];
+        store
+            .save_group(key, pictured_group("Remote", "cdn/remote"))
+            .await
+            .expect("group");
+        let session = Session::new();
+        let group = session.groups.lock().await.remember(&key);
+        let shown = vec![keyed.uuid.to_string(), group, "group:none".into()];
+        let plan = shown_avatar_plan(&store, &session, shown).await;
+        assert!(plan.ready.is_empty());
+        let people: Vec<Uuid> = plan.profiles.iter().map(|(id, _)| *id).collect();
+        assert_eq!(people, [keyed.uuid]);
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(plan.groups[0].key, key);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

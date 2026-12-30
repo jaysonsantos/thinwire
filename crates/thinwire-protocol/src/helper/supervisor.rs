@@ -756,6 +756,8 @@ impl Supervisor {
             }
             WireCommand::ViewChat { .. }
             | WireCommand::MarkRead { .. }
+            // The core asks again after a new link.
+            | WireCommand::LoadChatPicture { .. }
             | WireCommand::SetAutoDownload { .. }
             // A call ends with its helper: `end_call` said so.
             | WireCommand::AnswerCall { .. }
