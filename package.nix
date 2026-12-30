@@ -42,7 +42,19 @@ rustPlatform.buildRustPackage {
       ./.cargo
     ];
   };
-  cargoHash = "sha256-dIDd7gzpi4gWaIeS4VSlO1HRsXnHXI7xT1WnCZwiioc=";
+  cargoLock = {
+    lockFile = ./Cargo.lock;
+    # Cargo.lock supplies registry checksums. Nix needs one hash per Git revision.
+    outputHashes = {
+      "libsignal-account-keys-0.1.0" = "sha256-V0E5W3nNhQGbsU6y9zFbCvnizLnKdmsQ4FSw6txVV4o=";
+      "libsignal-service-0.1.0" = "sha256-vRkudD8IUW2DyXUqnBwSRJYegOEqLoyJPP5zcE5vPT0=";
+      "presage-0.8.0-dev" = "sha256-roP2uxlxmoxeRhgxw7umofGweljww2sWzOikTYWHKho=";
+      "presage-store-sqlite-0.8.0-dev" = "sha256-+Msvg1yfJzmgImVH/pNGXzNFt4cAPwYrTsit+F5xOkw=";
+      "spqr-1.7.0" = "sha256-Mpz07GU97srEZMDo/tZJPDIH484oYWuXqdIu+/uNWRU=";
+      "tdlib-rs-1.4.0" = "sha256-x+k5RYhNSRKWrVG0AJEhZbOUuYFQewYHK8BhwLQiun0=";
+      "wacore-0.8.0" = "sha256-hErD3jUNQR1pf/KyMKV3frwjT7Awdlo/AN3UZMgbLbQ=";
+    };
+  };
   nativeBuildInputs = [
     cmake
     pkg-config
