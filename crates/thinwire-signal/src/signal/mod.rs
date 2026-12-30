@@ -74,8 +74,6 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_search: false,
     mark_read: true,
     calls: false,
-    adapter_call_sound: false,
-    voice_calls_only: false,
 };
 
 const NOTICE_REQUIRED: &str =

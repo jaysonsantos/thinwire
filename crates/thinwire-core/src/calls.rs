@@ -7,15 +7,6 @@
 
 use thinwire_protocol::{CallEnd, CallPhase, CallUpdate, ProtocolId};
 
-/// What the account of a call leaves to the app (ADR 0020).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CallKind {
-    /// The adapter opens the sound devices, and it has the video codec.
-    pub helper_sound: bool,
-    /// The call has no picture, so no view offers a camera.
-    pub voice_only: bool,
-}
-
 /// The call that the window shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveCall {
@@ -23,7 +14,6 @@ pub struct ActiveCall {
     pub update: CallUpdate,
     /// Unix seconds of the start of the sound.
     pub since: Option<i64>,
-    pub kind: CallKind,
 }
 
 impl ActiveCall {
@@ -137,13 +127,10 @@ impl Calls {
     pub(crate) fn apply(
         &mut self,
         protocol: ProtocolId,
-        mut update: CallUpdate,
+        update: CallUpdate,
         has_devices: bool,
-        kind: CallKind,
         now: i64,
     ) -> CallNote {
-        // This side shows no picture, so it does not offer one.
-        update.video &= !kind.voice_only;
         let id = (protocol, update.call);
         let begins = matches!(update.phase, CallPhase::Ringing | CallPhase::Calling);
         let ends = matches!(update.phase, CallPhase::Ended(_));
@@ -205,7 +192,6 @@ impl Calls {
             protocol,
             update,
             since,
-            kind,
         });
         CallNote {
             notice: None,
@@ -295,64 +281,28 @@ mod tests {
             (false, "Ada did not answer. No phone said that it rang."),
         ] {
             let mut calls = Calls::default();
-            calls.apply(
-                WA,
-                update(1, true, CallPhase::Calling),
-                true,
-                CallKind::default(),
-                10,
-            );
+            calls.apply(WA, update(1, true, CallPhase::Calling), true, 10);
             let mut end = update(1, true, CallPhase::Ended(CallEnd::NoAnswer));
             end.rings = rings;
-            assert_eq!(
-                calls
-                    .apply(WA, end, true, CallKind::default(), 80)
-                    .notice
-                    .as_deref(),
-                Some(text)
-            );
+            assert_eq!(calls.apply(WA, end, true, 80).notice.as_deref(), Some(text));
         }
     }
 
     #[test]
     fn an_answered_call_counts_its_time_and_tells_it() {
         let mut calls = Calls::default();
-        let note = calls.apply(
-            WA,
-            update(1, false, CallPhase::Ringing),
-            true,
-            CallKind::default(),
-            10,
-        );
+        let note = calls.apply(WA, update(1, false, CallPhase::Ringing), true, 10);
         assert!(matches!(note.alert, Some(CallAlert::Show { .. })));
         assert!(!calls.active().expect("call").has_media());
-        let note = calls.apply(
-            WA,
-            update(1, false, CallPhase::Connecting),
-            true,
-            CallKind::default(),
-            12,
-        );
+        let note = calls.apply(WA, update(1, false, CallPhase::Connecting), true, 12);
         assert!(matches!(note.alert, Some(CallAlert::Dismiss { .. })));
         assert!(calls.active().expect("call").has_media());
-        calls.apply(
-            WA,
-            update(1, false, CallPhase::Active),
-            true,
-            CallKind::default(),
-            20,
-        );
+        calls.apply(WA, update(1, false, CallPhase::Active), true, 20);
         // A later state of the same call keeps the start.
-        calls.apply(
-            WA,
-            update(1, false, CallPhase::Active),
-            true,
-            CallKind::default(),
-            50,
-        );
+        calls.apply(WA, update(1, false, CallPhase::Active), true, 50);
         assert_eq!(calls.active().expect("call").since, Some(20));
         let end = CallPhase::Ended(CallEnd::HungUp);
-        let note = calls.apply(WA, update(1, false, end), true, CallKind::default(), 95);
+        let note = calls.apply(WA, update(1, false, end), true, 95);
         assert_eq!(note.notice.as_deref(), Some("Call ended, 1:15."));
         assert!(calls.active().is_none());
     }
@@ -360,15 +310,9 @@ mod tests {
     #[test]
     fn a_missed_call_keeps_a_notification() {
         let mut calls = Calls::default();
-        calls.apply(
-            WA,
-            update(1, false, CallPhase::Ringing),
-            true,
-            CallKind::default(),
-            10,
-        );
+        calls.apply(WA, update(1, false, CallPhase::Ringing), true, 10);
         let end = CallPhase::Ended(CallEnd::Missed);
-        let note = calls.apply(WA, update(1, false, end), true, CallKind::default(), 40);
+        let note = calls.apply(WA, update(1, false, end), true, 40);
         assert_eq!(note.notice.as_deref(), Some("Missed call from Ada."));
         assert!(matches!(
             note.alert,
@@ -382,36 +326,18 @@ mod tests {
     #[test]
     fn a_second_call_and_a_build_with_no_devices_only_tell_it() {
         let mut calls = Calls::default();
-        let note = calls.apply(
-            WA,
-            update(1, false, CallPhase::Ringing),
-            false,
-            CallKind::default(),
-            10,
-        );
+        let note = calls.apply(WA, update(1, false, CallPhase::Ringing), false, 10);
         assert!(note.notice.is_some() && note.alert.is_none());
         assert!(calls.active().is_none());
-        calls.apply(
-            WA,
-            update(2, true, CallPhase::Calling),
-            true,
-            CallKind::default(),
-            10,
-        );
+        calls.apply(WA, update(2, true, CallPhase::Calling), true, 10);
         let other = ProtocolId::account(WA.kind(), 1).expect("account 1");
-        let note = calls.apply(
-            other,
-            update(1, false, CallPhase::Ringing),
-            true,
-            CallKind::default(),
-            11,
-        );
+        let note = calls.apply(other, update(1, false, CallPhase::Ringing), true, 11);
         assert!(note.notice.is_some());
         assert_eq!(calls.active().expect("call").protocol, WA);
         // Its end is not the end of the call that shows.
         let end = CallPhase::Ended(CallEnd::Missed);
         assert_eq!(
-            calls.apply(other, update(1, false, end), true, CallKind::default(), 12),
+            calls.apply(other, update(1, false, end), true, 12),
             CallNote::default()
         );
         assert!(calls.active().is_some());
@@ -420,35 +346,17 @@ mod tests {
     #[test]
     fn late_states_of_a_call_that_the_user_ended_show_nothing() {
         let mut calls = Calls::default();
-        calls.apply(
-            WA,
-            update(1, true, CallPhase::Calling),
-            true,
-            CallKind::default(),
-            10,
-        );
+        calls.apply(WA, update(1, true, CallPhase::Calling), true, 10);
         assert!(calls.drop_active().is_some());
-        calls.apply(
-            WA,
-            update(1, true, CallPhase::Connecting),
-            true,
-            CallKind::default(),
-            11,
-        );
+        calls.apply(WA, update(1, true, CallPhase::Connecting), true, 11);
         assert!(calls.active().is_none());
         let end = CallPhase::Ended(CallEnd::HungUp);
         assert_eq!(
-            calls.apply(WA, update(1, true, end), true, CallKind::default(), 12),
+            calls.apply(WA, update(1, true, end), true, 12),
             CallNote::default()
         );
         // A helper that started again uses the number again.
-        calls.apply(
-            WA,
-            update(1, false, CallPhase::Ringing),
-            true,
-            CallKind::default(),
-            20,
-        );
+        calls.apply(WA, update(1, false, CallPhase::Ringing), true, 20);
         assert!(calls.active().is_some());
     }
 
@@ -458,7 +366,6 @@ mod tests {
             protocol: WA,
             update: update(1, false, CallPhase::Ringing),
             since: None,
-            kind: CallKind::default(),
         };
         let shown = format!("{call:?}");
         assert!(!shown.contains("Ada") && !shown.contains("ada"), "{shown}");

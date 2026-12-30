@@ -219,7 +219,6 @@ shots! {
     unsaved_senders => UnsavedSenders,
     incoming_call => IncomingCall,
     video_call => VideoCall,
-    voice_call => VoiceCall,
 }
 
 /// The floating call window. A test has one window, so egui draws the

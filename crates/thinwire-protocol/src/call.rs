@@ -106,9 +106,6 @@ pub enum CallMedia {
         /// Quarter turns clockwise that make the picture upright, 0 to 3.
         orientation: u8,
     },
-    /// A whole picture with no codec, for an adapter that has the codec
-    /// (ADR 0020).
-    Picture(thinwire_ipc::Picture),
     /// The receiver of this side's camera needs a keyframe.
     KeyframeNeeded,
 }
@@ -120,7 +117,6 @@ impl fmt::Debug for CallMedia {
             Self::Video { data, keyframe, .. } => {
                 write!(f, "Video({} bytes, keyframe: {keyframe})", data.len())
             }
-            Self::Picture(picture) => picture.fmt(f),
             Self::KeyframeNeeded => f.write_str("KeyframeNeeded"),
         }
     }
@@ -216,14 +212,6 @@ impl CallQueue {
                         waiting.packets.push_back(packet);
                     }
                     whole
-                }
-                CallMedia::Picture(_) => {
-                    // Each one is whole, so only the newest is of use.
-                    waiting
-                        .packets
-                        .retain(|packet| !matches!(packet.media, CallMedia::Picture(_)));
-                    waiting.packets.push_back(packet);
-                    true
                 }
                 CallMedia::KeyframeNeeded => {
                     if !waiting.packets.contains(&packet) {

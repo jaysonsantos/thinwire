@@ -1311,21 +1311,16 @@ async fn write_lines(
                 Some(line) => line,
                 None => return,
             },
-            packet = media() => {
-                let Some(media) = media_to_wire(packet.media) else {
-                    continue;
-                };
-                match encode(&AppLine::CallMedia {
-                    call: packet.call,
-                    media,
-                }) {
+            packet = media() => match encode(&AppLine::CallMedia {
+                call: packet.call,
+                media: media_to_wire(packet.media),
+            }) {
                 Ok(line) => line,
                 Err(_) => {
                     tracing::warn!("a picture of a call is too large for one line");
                     continue;
                 }
-                }
-            }
+            },
         };
         if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
             return;

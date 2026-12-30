@@ -520,8 +520,6 @@ async fn send_media(
             CallMedia::KeyframeNeeded => {
                 handle.request_peer_keyframe(KeyframeUrgency::Immediate);
             }
-            // Only for a protocol whose adapter has the codec.
-            CallMedia::Picture(_) => {}
         }
     }
 }

@@ -115,12 +115,9 @@ where
                 }
             }
             packet = next_media(config.calls.as_deref()) => {
-                let Some(media) = media_to_wire(packet.media) else {
-                    continue;
-                };
                 let line = HelperLine::CallMedia {
                     call: packet.call,
-                    media,
+                    media: media_to_wire(packet.media),
                 };
                 match write_line(&mut writer, &line).await {
                     Ok(()) => {}

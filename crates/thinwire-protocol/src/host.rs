@@ -62,15 +62,12 @@ impl AdapterHost {
             whatsapp_phone,
             replacements,
             None,
-            None,
         )
     }
 
     /// [`Self::spawn`] with a factory for the adapters of more accounts.
-    /// [`AdapterCommand::AddAccount`] calls it. Every Telegram account gets
-    /// `telegram_calls` (ADR 0020).
+    /// [`AdapterCommand::AddAccount`] calls it.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_accounts(
         handle: &Handle,
         secrets: Arc<dyn TelegramSecretVault>,
@@ -78,22 +75,15 @@ impl AdapterHost {
         slack: Arc<dyn SlackSecretVault>,
         whatsapp_phone: Arc<WhatsAppPhoneVault>,
         replacements: Vec<Box<dyn ProtocolAdapter>>,
-        telegram_calls: Option<super::TelegramCalls>,
         accounts: Option<AccountFactory>,
     ) -> Self {
         let login_epoch: LoginEpoch = Arc::new(AtomicU64::new(0));
         let adapter_epoch = Arc::clone(&login_epoch);
         let build_epoch = Arc::clone(&login_epoch);
-        let more_calls = telegram_calls.clone();
         let build = accounts.map(|factory| {
             Box::new(move |account: ProtocolId| {
                 let parts = factory(account)?;
-                Some(build_account_adapter(
-                    account,
-                    parts,
-                    &build_epoch,
-                    &more_calls,
-                ))
+                Some(build_account_adapter(account, parts, &build_epoch))
             }) as Builder
         });
         Self::spawn_inner(
@@ -106,7 +96,6 @@ impl AdapterHost {
                     slack,
                     whatsapp_phone,
                     adapter_epoch,
-                    telegram_calls,
                     replacements,
                 )
             },
@@ -334,21 +323,13 @@ fn build_account_adapter(
     account: ProtocolId,
     parts: AccountAdapter,
     epoch: &LoginEpoch,
-    telegram_calls: &Option<super::TelegramCalls>,
 ) -> Box<dyn ProtocolAdapter> {
     match parts {
-        AccountAdapter::Telegram(vault) => Box::new(
-            super::TelegramAdapter::with_login_epoch(
-                vault,
-                super::telegram::TelegramApiSource::from_build(),
-                Arc::clone(epoch),
-            )
-            .with_calls(
-                telegram_calls
-                    .clone()
-                    .map(|calls| calls.for_account(account)),
-            ),
-        ),
+        AccountAdapter::Telegram(vault) => Box::new(super::TelegramAdapter::with_login_epoch(
+            vault,
+            super::telegram::TelegramApiSource::from_build(),
+            Arc::clone(epoch),
+        )),
         AccountAdapter::Discord(vault) => Box::new(super::DiscordAdapter::new(vault)),
         AccountAdapter::Slack(vault) => super::slack::registry_adapter_for(vault, account.slot()),
         AccountAdapter::Ready(adapter) => adapter,

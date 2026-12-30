@@ -42,9 +42,7 @@ mod theme;
 mod typing;
 mod view;
 
-pub use crate::calls::{
-    ActiveCall, CallDeviceKind, CallDevices, CallKind, duration as call_duration,
-};
+pub use crate::calls::{ActiveCall, CallDeviceKind, CallDevices, duration as call_duration};
 pub use crate::clock::{Clock, ViewNow};
 pub use crate::core::{Core, CoreConfig, HelperBuilder, HelperPaths};
 pub use intent::{

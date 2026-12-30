@@ -58,8 +58,6 @@ const CAPS: ProtocolCapabilities = ProtocolCapabilities {
     message_search: false,
     mark_read: false,
     calls: false,
-    adapter_call_sound: false,
-    voice_calls_only: false,
 };
 
 /// Short waits, so a restart test takes milliseconds.

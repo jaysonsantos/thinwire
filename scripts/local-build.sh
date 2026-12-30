@@ -6,14 +6,13 @@
 #   nix develop --command scripts/local-build.sh             # debug build
 #   nix develop --command scripts/local-build.sh --release   # extra arguments go to cargo build
 #
-# It builds the app and the helper programs, each in its own cargo run, as
+# It builds the app and both helper programs, each in its own cargo run, as
 # `os-zips.yml` does for a release. The app finds a helper beside its own
-# binary, and all of them land in `target/<profile>/`. The Telegram call
-# helper (ADR 0020) downloads ntgcalls. No release has it yet. On macOS each run turns on
+# binary, and all three land in `target/<profile>/`. On macOS each run turns on
 # the Keychain feature of `thinwire-core`, so the helpers read their store
 # keys through `security` too.
 #
-# Do not merge them into one run. Cargo unifies features across one run,
+# Do not merge the three into one run. Cargo unifies features across one run,
 # so `telegram-tdlib` would reach the helpers: they would link TDLib, and the
 # linker would print a duplicate-symbol warning for `tdlib_rs` against
 # `openssl_sys`.
@@ -76,17 +75,6 @@ if [[ -z "${TELEGRAM_API_ID:-}" || -z "${TELEGRAM_API_HASH:-}" ]]; then
   echo "      The app will show 'credentials missing' until you set an Advanced override." >&2
 fi
 
-# ntgcalls has no release for each platform (Intel macOS has none). With no
-# library, the app has no Telegram calls.
-helpers=(thinwire-whatsapp-helper thinwire-signal-helper)
-if ntgcalls="$(scripts/install-ntgcalls.sh)"; then
-  eval "$ntgcalls"
-  app_features+=",telegram-calls"
-  helpers+=(thinwire-telegram-calls-helper)
-else
-  echo "note: no ntgcalls library, so this build has no Telegram calls." >&2
-fi
-
 cargo build -p thinwire \
   --features "$app_features" \
   --bin thinwire "$@"
@@ -96,11 +84,6 @@ cargo build -p thinwire-whatsapp \
 cargo build -p thinwire-signal \
   --features "signal-local$helper_features" \
   --bin thinwire-signal-helper "$@"
-if [[ -n "${NTGCALLS_LIB_DIR:-}" ]]; then
-  cargo build -p thinwire-telegram-calls \
-    --features telegram-calls \
-    --bin thinwire-telegram-calls-helper "$@"
-fi
 
 profile="debug"
 for arg in "$@"; do
@@ -118,7 +101,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   rm -rf "$app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp crates/thinwire/assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
-  for program in thinwire "${helpers[@]}"; do
+  for program in thinwire thinwire-whatsapp-helper thinwire-signal-helper; do
     # `/bin/cp -c` clones the file on APFS: no second copy of the bytes.
     # The `cp` of the Nix shell is GNU cp, which has no `-c`.
     /bin/cp -c "${out}/${program}" "$app/Contents/MacOS/${program}" 2>/dev/null \
@@ -127,9 +110,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   version="$(sed -nE '/^\[workspace.package\]/,/^\[/s/^version = "([^"]+)"/\1/p' Cargo.toml)"
   sed "s/@version@/${version:-0.0.0}/g" crates/thinwire/assets/Info.plist.in >"$app/Contents/Info.plist"
   # Ad-hoc signatures: the helpers first, then the app around them.
-  for program in "${helpers[@]}"; do
-    codesign --force --sign - "$app/Contents/MacOS/${program}"
-  done
+  codesign --force --sign - "$app/Contents/MacOS/thinwire-whatsapp-helper"
+  codesign --force --sign - "$app/Contents/MacOS/thinwire-signal-helper"
   codesign --force --sign - "$app"
   run="${app}/Contents/MacOS/thinwire"
 fi

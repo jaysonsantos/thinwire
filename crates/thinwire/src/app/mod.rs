@@ -454,14 +454,6 @@ impl ThinwireApp {
                 account_helper_adapter(account, phone, paths, &hub)
             },
         ));
-        #[cfg(feature = "telegram-calls")]
-        let config = {
-            let parts = thinwire_protocol::TelegramCalls::new();
-            // The app has the camera and shows the pictures.
-            #[cfg(feature = "video")]
-            let parts = parts.with_pictures(calls.clone());
-            config.with_telegram_calls(parts)
-        };
         let core = Core::with_replacement_adapters(runtime.handle(), config, |phone, settings| {
             replacement_adapters(phone, settings, &calls)
         });

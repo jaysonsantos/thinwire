@@ -68,22 +68,6 @@ Product lock change (2026-09-23): WhatsApp, Discord, and Slack run in parallel w
 - [ ] #36 — Slack workspace-app OAuth inbox (feature `slack-oauth`, `0008`). Official OAuth v2 only. Not a personal desktop clone.
 - [x] #477 — play Slack voice clips and audio files. It needs the `files:read` scope, so each workspace must install the app again. Telegram, WhatsApp, Signal, and Discord audio is on `main` (85d6657).
 
-### Telegram calls (`0020`)
-
-One-to-one voice and video calls. The media runs in the MIT helper program `thinwire-telegram-calls-helper` with ntgcalls (LGPL-3.0-only). Only `scripts/local-build.sh` turns them on now.
-
-- [x] #495 — voice calls: start, answer, decline, mute, and the choice of the devices. The code is there.
-- [x] #499 — video calls: the camera on and off, also in a voice call. The code is there. One live video call on Linux worked (2026-12-30).
-- [ ] Ship the helper in the release archives: the license text and the notices of ntgcalls, the feature `telegram-calls` in the release list, and the helper in the macOS bundle and in the nix package.
-- [ ] A CI job that builds and tests the helper with its library. A workflow change needs an owner push.
-- [ ] Live tests: an incoming call, a camera that turns on in a voice call, a phone that turns, and a call of 5 minutes in each direction.
-- [ ] macOS: the permission for the microphone in the helper, and a live test. ntgcalls has no prebuilt library for macOS on Intel.
-- [ ] Windows: no pinned library yet, and the Windows archive has no `video` feature, so it would have voice calls only.
-- [ ] Echo removal. ntgcalls does not remove the echo of the speaker, so a call needs a headset.
-- [ ] A camera picture larger than 640x480 at 20 pictures each second.
-- [ ] The shared screen of the other person.
-- [ ] Group calls.
-
 ### AGPL helpers (`0013`)
 
 `0013` (accepted 2026-10-08) supersedes `0011`: release builds ship WhatsApp and Signal in AGPL-3.0-only helper binaries over IPC. The MIT app binary never links AGPL code.

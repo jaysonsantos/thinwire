@@ -207,7 +207,6 @@ pub(crate) fn command_to_wire(
         // The app answers these itself. They never cross the pipe.
         // Topic commands are Telegram-only. A helper never sees them.
         AdapterCommand::Shutdown { .. }
-        | AdapterCommand::SetCallSound { .. }
         | AdapterCommand::RestartHelper { .. }
         | AdapterCommand::ConnectDiscord { .. }
         | AdapterCommand::TelegramAuth { .. }
@@ -465,9 +464,8 @@ fn call_from_wire(call: WireCall) -> CallUpdate {
     }
 }
 
-/// `None`: a picture with no codec. Only an adapter in the app takes one.
-pub(crate) fn media_to_wire(media: CallMedia) -> Option<WireCallMedia> {
-    Some(match media {
+pub(crate) fn media_to_wire(media: CallMedia) -> WireCallMedia {
+    match media {
         CallMedia::Audio(samples) => WireCallMedia::Audio {
             pcm: samples
                 .iter()
@@ -486,8 +484,7 @@ pub(crate) fn media_to_wire(media: CallMedia) -> Option<WireCallMedia> {
             orientation,
         },
         CallMedia::KeyframeNeeded => WireCallMedia::KeyframeNeeded,
-        CallMedia::Picture(_) => return None,
-    })
+    }
 }
 
 pub(crate) fn media_from_wire(media: WireCallMedia) -> CallMedia {
@@ -2173,10 +2170,7 @@ mod tests {
             },
             CallMedia::KeyframeNeeded,
         ] {
-            assert_eq!(
-                media_to_wire(media.clone()).map(media_from_wire),
-                Some(media)
-            );
+            assert_eq!(media_from_wire(media_to_wire(media.clone())), media);
         }
     }
 

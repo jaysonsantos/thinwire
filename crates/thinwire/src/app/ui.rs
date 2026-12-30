@@ -516,7 +516,7 @@ fn settings_menu(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) 
             ui.separator();
             typing_control(ui, snapshot, out);
             ui.separator();
-            if super::call::HAS_DEVICES {
+            if super::call::AVAILABLE {
                 calls_control(ui);
                 ui.separator();
             }
@@ -2334,7 +2334,6 @@ pub(crate) fn icon_button(
 fn header_calls(
     ui: &mut egui::Ui,
     conversation: &thinwire_protocol::Conversation,
-    with_video: bool,
     out: &mut Vec<Intent>,
 ) {
     let ink = theme::palette(ui).text2;
@@ -2342,9 +2341,6 @@ fn header_calls(
         ("Video call", icons::camera as Icon, true),
         ("Voice call", icons::phone as Icon, false),
     ] {
-        if video && !with_video {
-            continue;
-        }
         if icon_button(ui, label, icon, ink)
             .on_hover_text(label)
             .clicked()
@@ -4191,9 +4187,7 @@ fn thread_header(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) 
                         out.push(intent);
                     }
                     if snapshot.can_call(conversation.protocol, &conversation.id) {
-                        let video =
-                            snapshot.can_video_call(conversation.protocol, &conversation.id);
-                        header_calls(ui, conversation, video, out);
+                        header_calls(ui, conversation, out);
                     }
                 },
             );
