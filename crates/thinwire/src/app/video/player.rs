@@ -62,10 +62,16 @@ const MIN_ROUND: Duration = Duration::from_millis(100);
 /// it never opens a sound device.
 const SILENT_FLAGS: &str = "video+soft-colorbalance+deinterlace";
 
+/// Longest wait until a clip is ready to play. GStreamer can lose the error
+/// of a file that it cannot read, and the clip then waits with no end.
+const START_LIMIT: Duration = Duration::from_secs(8);
+
 pub(crate) struct VideoPlayer {
     playbin: gst::Element,
     latest: Arc<Mutex<Option<Frame>>>,
     state: PlayState,
+    /// The start of the clip, until it is ready to play.
+    starting: Option<Instant>,
     /// The last picture of the file is out. Only a looping clip reads it.
     ended: Arc<AtomicBool>,
     /// The start of this round of a clip that plays again and again.
@@ -174,6 +180,7 @@ impl VideoPlayer {
             playbin,
             latest,
             state: PlayState::Playing,
+            starting: Some(Instant::now()),
             ended,
             round: None,
         })
@@ -205,6 +212,7 @@ impl VideoPlayer {
                 _ => {}
             }
         }
+        self.check_start();
         if let Some(round) = self.round
             && self.state == PlayState::Playing
             && round.elapsed() >= MIN_ROUND
@@ -214,6 +222,22 @@ impl VideoPlayer {
             self.round = Some(Instant::now());
         }
         self.state
+    }
+
+    /// Fail a clip that is not ready to play after [`START_LIMIT`]. A clip
+    /// with sound only gets ready too, so this does not wait for a picture.
+    fn check_start(&mut self) {
+        let Some(start) = self.starting else {
+            return;
+        };
+        let (_, reached, _) = self.playbin.state(gst::ClockTime::ZERO);
+        if reached >= gst::State::Paused {
+            self.starting = None;
+        } else if self.state == PlayState::Playing && start.elapsed() >= START_LIMIT {
+            self.starting = None;
+            tracing::warn!("a video did not start in time");
+            self.state = PlayState::Failed;
+        }
     }
 
     /// Pause the clip, or play it from where it is.
@@ -459,11 +483,31 @@ mod tests {
                 return;
             }
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + START_LIMIT * 3;
         while Instant::now() < deadline && player.poll() != PlayState::Failed {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(player.poll(), PlayState::Failed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GStreamer gives no error for a clip that waits for data with no end.
+    /// The time limit fails it, and not before.
+    #[test]
+    fn a_clip_that_never_gets_ready_fails_after_the_limit() {
+        init().expect("gstreamer");
+        let waits = gst::parse::launch("appsrc ! fakesink").expect("pipeline");
+        waits.set_state(gst::State::Playing).expect("start");
+        let mut player = VideoPlayer {
+            playbin: waits,
+            latest: Arc::new(Mutex::new(None)),
+            state: PlayState::Playing,
+            starting: Some(Instant::now()),
+            ended: Arc::new(AtomicBool::new(false)),
+            round: None,
+        };
+        assert_eq!(player.poll(), PlayState::Playing);
+        player.starting = Instant::now().checked_sub(START_LIMIT);
+        assert_eq!(player.poll(), PlayState::Failed);
     }
 }
