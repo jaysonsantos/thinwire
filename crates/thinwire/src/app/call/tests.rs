@@ -172,61 +172,6 @@ fn the_header_offers_a_call_only_where_a_call_works() {
     }));
 }
 
-/// A Telegram call has sound only (ADR 0020): no view of it and no chat
-/// header offers a camera.
-#[test]
-fn a_voice_only_call_offers_no_camera() {
-    let (_runtime, mut harness) = shell(Scenario::VoiceCall);
-    assert_eq!(phase(&harness), Some(CallPhase::Active));
-    harness.get_by_label("Mute microphone");
-    assert!(harness.query_by_label("Turn on camera").is_none());
-    harness.get_by_label("Large call view").click();
-    harness.run_steps(4);
-    harness.get_by_label("Small call view");
-    assert!(harness.query_by_label("Turn on camera").is_none());
-    harness.key_press(egui::Key::Escape);
-    harness.run_steps(4);
-    harness.get_by_label("Hang up").click();
-    harness.run_steps(4);
-    assert!(harness.query_by_label("Video call").is_none());
-    harness.get_by_label("Voice call").click();
-    harness.run_steps(2);
-    assert!(harness.state().sent.contains(&Intent::StartCall {
-        protocol: ProtocolId::Telegram,
-        conversation_id: "telegram:demo-ada".into(),
-        video: false,
-    }));
-}
-
-/// Each camera that turns on in a call leaves the bar, also after the user
-/// made the call small. A change with no new camera leaves the view alone.
-#[test]
-fn a_camera_that_turns_on_opens_the_large_view() {
-    let (_runtime, mut harness) = shell(Scenario::VoiceCall);
-    let shell = harness.state_mut();
-    assert_eq!(shell.call.form, Form::Bar);
-    let mut call = shell.core.view().call().expect("a call").clone();
-    call.kind.voice_only = false;
-    for (camera, peer_camera, form) in [
-        (true, false, Form::Large),
-        (true, true, Form::Large),
-        (true, false, Form::Bar),
-        (true, true, Form::Large),
-        (false, true, Form::Bar),
-        (true, true, Form::Large),
-    ] {
-        shell.call.show(Form::Bar);
-        call.update.camera = camera;
-        call.update.peer_camera = peer_camera;
-        shell.call.follow(Some(&call));
-        assert_eq!(shell.call.form, form, "{camera} {peer_camera}");
-    }
-    // The bar stays when the user makes it small and nothing turns on.
-    shell.call.show(Form::Bar);
-    shell.call.follow(Some(&call));
-    assert_eq!(shell.call.form, Form::Bar);
-}
-
 /// The settings name each device. A saved device that is not there stays
 /// the choice and says so.
 #[test]

@@ -29,8 +29,6 @@ pub(crate) const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_search: false,
     mark_read: false,
     calls: false,
-    adapter_call_sound: false,
-    voice_calls_only: false,
 };
 
 /// Worker-side fake. Deliberately has no egui/eframe imports.

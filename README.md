@@ -180,8 +180,6 @@ nix develop --command scripts/local-build.sh             # debug build
 nix develop --command scripts/local-build.sh --release   # more arguments go to cargo build
 ```
 
-This build also has Telegram voice and video calls (ADR `0020-telegram-calls`, experimental). The script downloads the pinned ntgcalls library for the helper `thinwire-telegram-calls-helper`. The calls are one-to-one. The helper removes no echo, so use a headset. No release has this yet.
-
 The script builds the app and both helpers, each in its own cargo run like a release build (one run would let `telegram-tdlib` reach the helpers). The helpers land beside the app, where it looks for them. It uses two features:
 
 - `all-protocols` turns on every protocol of a release build: `telegram-tdlib`, `slack-oauth`, `discord-bot`, `whatsapp-web`, and `signal-local`. `scripts/check-local-only-features.sh` keeps this list the same as `release_features` in `scripts/test-release-features.sh`.
