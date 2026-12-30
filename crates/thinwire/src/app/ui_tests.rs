@@ -659,18 +659,11 @@ fn notifications_reach_the_os_thread_and_the_title_counts_unread() {
     let app = include_str!("mod.rs");
     let pass = &app[app.find("fn ui(&mut self").expect("ui")..];
     let pass = &pass[..pass.find("\n    }\n").expect("end")];
-    let intents = pass
-        .find("self.notification_intents(")
-        .expect("focus and clicks");
     let dispatch = pass.find("self.core.dispatch(intent)").expect("dispatch");
     let send = pass
         .find("self.notifier.send(self.core.take_notify())")
         .expect("to the OS thread");
-    assert!(
-        intents < dispatch && dispatch < send,
-        "intents, then dispatch, then show"
-    );
-    assert!(pass.contains("self.update_title("));
+    assert!(dispatch < send, "dispatch, then show");
     assert!(app.contains("Intent::WindowFocus(focused)"));
     assert!(
         app.contains("ViewportCommand::Focus"),

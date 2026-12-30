@@ -531,6 +531,7 @@ impl ThinwireApp {
 
     /// Notification clicks become intents (#32).
     /// A show with no click leaves this empty: the window stays put.
+    /// `logic()` calls it, because a hidden window must hear the click too.
     fn notification_intents(&mut self, ctx: &egui::Context) {
         let clicked = std::mem::take(&mut *lock(&self.clicks));
         let (raise, opens) = notification_clicks(&clicked);
@@ -545,7 +546,9 @@ impl ThinwireApp {
                 ));
             }
         }
-        self.intents.extend(opens);
+        for open in opens {
+            self.core.dispatch(open);
+        }
     }
 
     /// "thinwire (3)" while 3 chats that are not muted have unread
@@ -814,6 +817,11 @@ impl eframe::App for ThinwireApp {
         self.run_menu_commands(ctx);
         self.handle_close(ctx, frame);
         self.update_badge();
+        // eframe runs no `ui()` for a hidden or a covered window. So the
+        // notifications, their clicks, and the title go out from here.
+        self.notification_intents(ctx);
+        self.notifier.send(self.core.take_notify());
+        self.update_title(ctx);
         // A call goes on while the window is hidden, but not while it closes.
         let open = self.close_gate == CloseGate::Open;
         for intent in self.call.drive(ctx, &self.core.view(), open) {
@@ -850,12 +858,11 @@ impl eframe::App for ThinwireApp {
             .overlay(ui.ctx(), &self.core.view(), &mut self.intents);
         // Clear a hint only after its widget used it (qa L1).
         hints.settle(&mut self.core);
-        self.notification_intents(ui.ctx());
         for intent in self.intents.drain(..) {
             self.core.dispatch(intent);
         }
+        // A chat that opened in this frame drops its notification now.
         self.notifier.send(self.core.take_notify());
-        self.update_title(ui.ctx());
         update_prompt::draw(ui, &self.updates);
     }
 
@@ -980,6 +987,25 @@ mod tests {
         let finish = &app[app.find("fn finish_exit(").expect("finish")..];
         let finish = &finish[..finish.find("impl Drop").expect("drop")];
         assert!(finish.contains("self.player.shutdown()"));
+    }
+
+    /// eframe 0.38 calls only `logic()` while the window is hidden or
+    /// covered. A notification that waits for `ui()` shows only when the
+    /// user looks at the window again.
+    #[test]
+    fn a_hidden_window_still_notifies_and_hears_the_click() {
+        let app = include_str!("mod.rs");
+        let logic = &app[app.find("fn logic(").expect("logic")..];
+        let logic = &logic[..logic.find("\n    }\n").expect("end")];
+        let pump = logic.find("self.core.pump()").expect("pump");
+        let click = logic
+            .find("self.notification_intents(ctx)")
+            .expect("a click opens its chat");
+        let send = logic
+            .find("self.notifier.send(self.core.take_notify())")
+            .expect("notifications go to the OS");
+        assert!(pump < click && click < send, "after the new messages");
+        assert!(logic.contains("self.update_title(ctx)"));
     }
 
     #[test]
