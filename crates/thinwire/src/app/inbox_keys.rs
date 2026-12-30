@@ -3913,3 +3913,100 @@ fn the_switcher_finds_a_chat_and_enter_opens_it() {
         "Enter in the switcher sends nothing"
     );
 }
+
+/// The frame of the compose field and the text in it.
+fn compose_rects(harness: &Harness<'static, InboxUi>) -> (egui::Rect, egui::Rect) {
+    let frame = harness
+        .ctx
+        .read_response(egui::Id::unique("thread-compose").with("frame"))
+        .expect("frame")
+        .rect;
+    let text = harness
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .rect();
+    (frame, text)
+}
+
+/// The frame of the compose field grows up from a fixed bottom edge, in no
+/// frame of a typed line. A wheel moves only a text that has more rows than
+/// the field shows, and never the frame.
+#[test]
+fn the_compose_field_does_not_wobble_while_typing_or_scrolling() {
+    use egui::accesskit::Role;
+
+    for scale in [1.0, 1.1, 1.25, 1.5, 1.7, 2.0] {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(960.0, 720.0))
+            .with_pixels_per_point(scale)
+            .build_ui_state(draw, InboxUi::ready());
+        theme::install(&harness.ctx);
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::MultilineTextInput, "Message")
+            .click();
+        harness.run();
+        let bottom = compose_rects(&harness).0.bottom();
+        let mut wheel_moved_text = false;
+        for line in 0..7 {
+            if line > 0 {
+                harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+                harness.step();
+            }
+            for word in ["the garden ", "has nine tall ", "lemon trees"] {
+                harness
+                    .get_by_role(Role::MultilineTextInput)
+                    .type_text(word);
+                for _ in 0..4 {
+                    harness.step();
+                    let frame = compose_rects(&harness).0;
+                    assert!(
+                        (frame.bottom() - bottom).abs() <= 1.0,
+                        "scale {scale}, line {line}: the frame ends at {}, not {bottom}",
+                        frame.bottom()
+                    );
+                }
+            }
+            harness.run();
+            let (frame, text) = compose_rects(&harness);
+            // The padding of the frame is more than 24 points.
+            let fits = text.height() <= frame.height() - 24.0;
+            harness.hover_at(frame.center());
+            for up in [30.0, -30.0] {
+                harness.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, up),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                    source: egui::MouseWheelSource::Unknown,
+                });
+                for _ in 0..12 {
+                    harness.step();
+                    let (frame_now, text_now) = compose_rects(&harness);
+                    assert_eq!(frame_now, frame, "the frame does not scroll");
+                    if fits {
+                        assert_eq!(text_now, text, "scale {scale}, line {line}");
+                    } else {
+                        wheel_moved_text |= text_now != text;
+                    }
+                }
+            }
+        }
+        let draft = &harness.state().snapshot.pane.compose;
+        assert_eq!(draft.lines().count(), 7, "scale {scale}");
+        assert!(wheel_moved_text, "scale {scale}: a long draft scrolls");
+    }
+}
+
+/// A click on the padding around the text gives the field the focus.
+#[test]
+fn a_click_on_the_edge_of_the_compose_field_focuses_it() {
+    let mut harness = harness(InboxUi::ready());
+    harness.run();
+    let frame = compose_rects(&harness).0;
+    let edge = frame.left_center() + egui::vec2(4.0, 0.0);
+    harness.hover_at(edge);
+    harness.drag_at(edge);
+    harness.drop_at(edge);
+    harness.run();
+    assert!(compose_has_focus(&harness));
+}

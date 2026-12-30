@@ -622,7 +622,6 @@ impl TdlibRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn send_topic_text(
         &mut self,
         conversation_id: String,

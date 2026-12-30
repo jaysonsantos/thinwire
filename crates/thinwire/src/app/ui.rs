@@ -86,6 +86,10 @@ const COMPOSE_MAX_ROWS: usize = 5;
 const SEND_MIN_HEIGHT: f32 = 40.0;
 /// Focused field border. Unfocused is 1px. The reserve keeps the thicker ring.
 const FIELD_STROKE_MAX: f32 = 2.0;
+/// Extra height of the text area in the compose field. egui rounds each row
+/// to pixels, so at a scale such as 1.25 the rows are a bit higher than their
+/// sum. With no slack, a draft that fits still scrolls by a part of a point.
+const COMPOSE_SLACK: f32 = 2.0;
 /// A message bubble uses at most this share of the thread width.
 const BUBBLE_WIDTH: f32 = 0.78;
 /// Cap so a wide window does not make a line too long to read.
@@ -5168,6 +5172,11 @@ fn compose_field_width(available: f32) -> f32 {
     (available - SEND_MIN_HEIGHT - space::S).max(0.0)
 }
 
+/// Width of the text in a compose field of `field_width`.
+fn compose_wrap_width(field_width: f32) -> f32 {
+    (field_width - space::L * 2.0 - FIELD_STROKE_MAX * 2.0).max(1.0)
+}
+
 /// Rows the compose field shows for `text` in a field of `field_width`: the
 /// typed lines and the lines that wrap. The wrap width is the one of the
 /// text edit (the width less the padding and the focused ring), so a long
@@ -5177,7 +5186,7 @@ fn compose_rows(ui: &egui::Ui, text: &str, field_width: f32) -> usize {
     if text.is_empty() {
         return typed;
     }
-    let wrap = (field_width - space::L * 2.0 - FIELD_STROKE_MAX * 2.0).max(1.0);
+    let wrap = compose_wrap_width(field_width);
     let font = egui::TextStyle::Body.resolve(ui.style());
     let galley = ui
         .painter()
@@ -5299,14 +5308,10 @@ fn compose(
     }
     let focused = ui.memory(|memory| memory.has_focus(compose_id));
     let ring = motion::toggle(ui.ctx(), compose_id.with("ring"), focused, motion::STATE);
-    let field = egui::Frame::new()
-        .fill(palette.input)
-        .stroke(egui::Stroke::new(
-            egui::lerp(1.0..=FIELD_STROKE_MAX, ring),
-            motion::mix(palette.border_strong, palette.accent, ring),
-        ))
-        .corner_radius(radius::FIELD)
-        .inner_margin(egui::Margin::symmetric(space::L as i8, space::M as i8));
+    let stroke = egui::Stroke::new(
+        egui::lerp(1.0..=FIELD_STROKE_MAX, ring),
+        motion::mix(palette.border_strong, palette.accent, ring),
+    );
     egui::Frame::new()
         .fill(palette.bg)
         .inner_margin(egui::Margin::symmetric(THREAD_INSET as i8, space::M as i8))
@@ -5320,18 +5325,50 @@ fn compose(
             }
             ui.horizontal(|ui| {
                 let width = compose_field_width(ui.available_width());
-                let visible = compose_row_height(
-                    ui.text_style_height(&egui::TextStyle::Body),
-                    compose_rows(ui, &snapshot.pane.compose, width),
-                )
-                .min(max_height);
+                let rows = compose_rows(ui, &snapshot.pane.compose, width);
+                let visible =
+                    compose_row_height(ui.text_style_height(&egui::TextStyle::Body), rows)
+                        .min(max_height)
+                        .floor();
+                // The frame has a fixed place, and only the text scrolls in
+                // it. The size does not follow the width of the focus ring,
+                // so the text does not move or wrap again on a focus change.
+                let (_, rect) = ui.allocate_space(egui::vec2(width, visible));
+                let padding = ui.interact(rect, compose_id.with("frame"), egui::Sense::CLICK);
+                ui.painter().rect(
+                    rect.shrink2(egui::vec2(0.0, FIELD_STROKE_MAX - stroke.width)),
+                    radius::FIELD,
+                    palette.input,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                let on_padding = compose_open && padding.clicked();
+                if compose_open {
+                    padding.on_hover_cursor(egui::CursorIcon::Text);
+                }
+                let text_rect = egui::Rect::from_min_size(
+                    rect.min + egui::vec2(space::L + 1.0, space::M + FIELD_STROKE_MAX),
+                    egui::vec2(
+                        compose_wrap_width(width),
+                        visible - (space::M + FIELD_STROKE_MAX) * 2.0 + COMPOSE_SLACK,
+                    ),
+                );
+                let mut field = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(text_rect)
+                        // The row centers its widgets: that moves the text.
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                // The frame has the height of a click target. The text has
+                // the height of its rows, so a short draft does not scroll.
+                field.spacing_mut().interact_size.y = 0.0;
                 egui::ScrollArea::vertical()
                     .id_salt("thread-compose-scroll")
-                    .max_height(visible)
-                    .min_scrolled_height(visible)
-                    .max_width(width)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
+                    .auto_shrink([false, false])
+                    .max_height(text_rect.height())
+                    .min_scrolled_height(text_rect.height())
+                    .stick_to_bottom(rows > COMPOSE_MAX_ROWS)
+                    .show(&mut field, |ui| {
                         let hint = snapshot.compose_hint();
                         let name = if snapshot.edit_target().is_some() {
                             "Edit message"
@@ -5341,9 +5378,9 @@ fn compose(
                         let typed = edited(ui, compose_text, name, |text| {
                             egui::TextEdit::multiline(text)
                                 .id(compose_id)
-                                .frame(field)
+                                .frame(egui::Frame::NONE)
                                 .desired_rows(1)
-                                .desired_width(width)
+                                .desired_width(text_rect.width())
                                 .interactive(compose_open)
                                 .event_filter(mention.event_filter())
                                 .hint_text(RichText::new(hint.clone()).color(palette.text3))
@@ -5361,6 +5398,10 @@ fn compose(
                             });
                         }
                     });
+                // After the field: it gives up the focus on a click beside it.
+                if on_padding {
+                    ui.memory_mut(|memory| memory.request_focus(compose_id));
+                }
                 let can_send = snapshot.can_send();
                 let ready =
                     motion::toggle(ui.ctx(), compose_id.with("send"), can_send, motion::STATE);
