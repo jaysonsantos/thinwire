@@ -323,6 +323,9 @@ struct Live<T> {
     app_id: String,
     team_name: String,
     bot_user_id: String,
+    /// The member id of the person who installed the app: the user of
+    /// thinwire. `None` for an install from before #506.
+    installer_id: Option<String>,
     stream: Option<T>,
     forwarder: Option<AbortHandle>,
     next_cursor: Option<String>,
@@ -684,12 +687,14 @@ where
         } else {
             identity.app_id().to_string()
         };
+        let installer_id = self.deps.vault.get_secret(SlackSecretKey::InstallerId);
         self.live = Some(Live {
             token,
             team_id: identity.team_id().to_string(),
             app_id,
             team_name: identity.team_name().to_string(),
             bot_user_id: identity.bot_user_id().to_string(),
+            installer_id,
             stream: None,
             forwarder: None,
             next_cursor: None,
@@ -832,6 +837,7 @@ where
         self.deps.vault.set_secret(SlackSecretKey::BotToken, "");
         self.deps.vault.set_secret(SlackSecretKey::TeamId, "");
         self.deps.vault.set_secret(SlackSecretKey::AppId, "");
+        self.deps.vault.set_secret(SlackSecretKey::InstallerId, "");
         emit_flush_secrets(&self.events);
         self.account(AccountState::Unlinked);
         self.status(status, detail);
@@ -940,6 +946,7 @@ where
                     placeholder: false,
                     has_topics: false,
                     avatar: Default::default(),
+                    mentions_notify: false,
                 };
                 if let Some(existing) = self.channels.get(&channel.id) {
                     // Keep live preview, unread, order, and time from Socket Mode.
@@ -1376,6 +1383,7 @@ where
                 placeholder: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             };
             if workspace_denied {
                 let would_post = self
@@ -1772,6 +1780,11 @@ where
             emit_user(&self.events, ProtocolId::Slack, sender);
             Some(id)
         };
+        let installer = self
+            .live
+            .as_ref()
+            .and_then(|live| live.installer_id.as_deref());
+        let mentions_me = !outbound && mentions_installer(&post, installer);
         let shown = audio::present(&post.text, &post.channel, &post.ts, &post.files);
         let audio = shown.clip.and_then(|clip| {
             let audio = crate::MessageAudio::new(0, clip.handle, None);
@@ -1808,6 +1821,7 @@ where
             keyboard: None,
             link_preview: None,
             sender_id: sender,
+            mentions_me,
         })
     }
 
@@ -2073,6 +2087,27 @@ fn conversation_id(channel: &str) -> String {
 }
 
 /// `slack:<channel>:<rank>`. The shell parses the last segment as `i64`.
+/// `post` mentions the person who installed the app: `<@U…>` with their
+/// member id, or a mention of the whole channel. With no known member id,
+/// only a mention of the channel counts. An own post is no mention.
+fn mentions_installer(post: &SlackPost, installer: Option<&str>) -> bool {
+    if installer.is_some() && post.user.as_deref() == installer {
+        return false;
+    }
+    // Slack escapes a typed "<" as "&lt;", so each "<" starts a real mention
+    // or a link. A label can follow the target: `<!here|here>`.
+    post.text.split('<').skip(1).any(|part| {
+        let Some((inside, _)) = part.split_once('>') else {
+            return false;
+        };
+        let target = inside.split('|').next().unwrap_or_default();
+        match target.strip_prefix('@') {
+            Some(member) => Some(member) == installer,
+            None => matches!(target, "!channel" | "!here" | "!everyone"),
+        }
+    })
+}
+
 fn message_id_of(channel: &str, ts: &str) -> String {
     format!("{SLACK_CONVERSATION_PREFIX}{channel}:{}", ts_rank(ts))
 }

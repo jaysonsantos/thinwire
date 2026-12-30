@@ -272,6 +272,9 @@ pub struct ProtocolCapabilities {
     /// The adapter answers `LoadMembers` with `ChatMembers`. The compose
     /// field completes a name after "@" only for such a protocol.
     pub mentions: bool,
+    /// The adapter sets [`ChatMessage::mentions_me`]. The shell offers the
+    /// notification level "Only mentions" only for such a protocol (#486).
+    pub finds_mentions: bool,
     /// The adapter answers `SearchMessages` with `MessagesFound` (#514). The
     /// chat list searches the text of messages only for such a protocol.
     pub message_search: bool,
@@ -1744,8 +1747,12 @@ pub struct Conversation {
     /// `OpenChat` for it.
     pub placeholder: bool,
     /// The user muted this chat in the protocol (for example TDLib
-    /// notification settings). A muted chat never notifies (#32).
+    /// notification settings). A muted chat does not notify (#32), but see
+    /// [`Self::mentions_notify`].
     pub muted: bool,
+    /// While the protocol mutes this chat, a message with
+    /// [`ChatMessage::mentions_me`] still notifies (#502).
+    pub mentions_notify: bool,
     /// A forum supergroup, or a chat with a bot that has topics. The sidebar
     /// keeps one row. The center pane lists the topics.
     pub has_topics: bool,
@@ -2118,6 +2125,9 @@ pub struct ChatMessage {
     /// The account that sent the message. [`AdapterEvent::User`] has the name
     /// and the picture. `None` for a message of this account.
     pub sender_id: Option<UserId>,
+    /// The message mentions the user of this app, or replies to a message of
+    /// the user (#486). `false` when the adapter cannot tell.
+    pub mentions_me: bool,
 }
 
 /// The id of an account of a person or a bot: the id that the protocol itself
@@ -2814,6 +2824,7 @@ mod account_tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(crate::UserId::new("Ana")),
+            mentions_me: false,
         };
         let AdapterEvent::MessageReplaced {
             protocol, message, ..

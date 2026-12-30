@@ -620,6 +620,7 @@ mod tests {
                 placeholder,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         }
     }
@@ -683,6 +684,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: None,
+                mentions_me: false,
             },
         };
         let events = [

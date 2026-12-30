@@ -467,6 +467,7 @@ mod tests {
             muted: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 

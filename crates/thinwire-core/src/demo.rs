@@ -30,7 +30,7 @@ use tokio::runtime::Handle;
 
 use crate::secrets::SecretStore;
 use crate::settings::Settings;
-use crate::{AuthField, Clock, Core, CoreConfig, Intent, SecretText, TelegramIntent};
+use crate::{AuthField, Clock, Core, CoreConfig, Intent, NotifyLevel, SecretText, TelegramIntent};
 
 /// 2026-03-02 10:00 UTC: "now" in every scenario.
 const NOW: i64 = 1_772_445_600;
@@ -353,10 +353,15 @@ impl Scenario {
             }
             Self::MutedInbox | Self::MutedHere | Self::MutedByProtocol => {
                 telegram = telegram_linked(muted_rows());
-                setup.intents.push(Intent::SetChatMute {
+                setup.intents.push(Intent::SetNotifyLevel {
                     protocol: ProtocolId::Telegram,
                     conversation_id: MILO.into(),
-                    muted: true,
+                    level: NotifyLevel::Nothing,
+                });
+                setup.intents.push(Intent::SetNotifyLevel {
+                    protocol: ProtocolId::Telegram,
+                    conversation_id: BOOK_CLUB.into(),
+                    level: NotifyLevel::Mentions,
                 });
                 setup.intents.push(select(match self {
                     Self::MutedHere => MILO,
@@ -366,10 +371,10 @@ impl Scenario {
             }
             Self::ForumTopics | Self::OpenForumTopic | Self::ClosedTopic => {
                 telegram = forum_script();
-                setup.intents.push(Intent::SetChatMute {
+                setup.intents.push(Intent::SetNotifyLevel {
                     protocol: ProtocolId::Telegram,
                     conversation_id: topic_mute_id(CAMP, MessageTopic::Forum(3)),
-                    muted: true,
+                    level: NotifyLevel::Nothing,
                 });
                 setup.intents.push(select(CAMP));
                 let topic = match self {
@@ -432,10 +437,10 @@ impl Scenario {
                     ProtocolId::Slack,
                     ProtocolId::Signal,
                 ]);
-                setup.intents.push(Intent::SetChatMute {
+                setup.intents.push(Intent::SetNotifyLevel {
                     protocol: ProtocolId::Telegram,
                     conversation_id: MILO.into(),
-                    muted: true,
+                    level: NotifyLevel::Nothing,
                 });
                 setup.intents.push(select(BOOK_CLUB));
                 if self == Self::AllChats {
@@ -840,6 +845,7 @@ fn row(
         placeholder: false,
         has_topics: false,
         avatar: Default::default(),
+        mentions_notify: false,
     }
 }
 
@@ -872,6 +878,7 @@ fn message(chat: &str, index: usize, sender: &str, body: &str, sent_at: i64) -> 
         link_preview: None,
         // The id is the name, except for people of `DemoScript::people`.
         sender_id: (sender != "You").then(|| UserId::new(sender)),
+        mentions_me: false,
     }
 }
 

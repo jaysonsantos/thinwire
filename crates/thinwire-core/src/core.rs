@@ -25,6 +25,7 @@ use crate::control::{Replier, Reply};
 use crate::intent::{
     AuthField, DiscordIntent, Intent, SignalIntent, SlackIntent, TelegramIntent, WhatsAppIntent,
 };
+use crate::mutes::NotifyLevel;
 use crate::notify::{
     ChatNow, Notification, Notifications, NotifyCommand, NotifyContext, NotifyKey,
 };
@@ -193,14 +194,39 @@ pub struct Core {
     held_topic_notices: Vec<HeldTopicNotice>,
 }
 
-/// One forum topic's latest live message, kept until that topic's row arrives.
+/// The live messages of one forum topic, kept until that topic's row arrives.
 struct HeldTopicNotice {
-    message: ChatMessage,
-    /// Live messages of this topic before `message`.
-    earlier: u32,
+    newest: HeldMessages,
+    /// The ones that mention the user. In a chat where only a mention
+    /// notifies, a later message without one must not hide them (#486).
+    mentions: Option<HeldMessages>,
     /// When the first message of this topic was held. Later messages of the
     /// same topic do not move it, so a burst cannot stretch the wait.
     held_at: Instant,
+}
+
+/// The latest one of some held messages.
+struct HeldMessages {
+    message: ChatMessage,
+    /// The number of messages before `message`.
+    earlier: u32,
+}
+
+impl HeldMessages {
+    const fn new(message: ChatMessage) -> Self {
+        Self {
+            message,
+            earlier: 0,
+        }
+    }
+
+    fn add(&mut self, message: ChatMessage) {
+        self.message = message;
+        self.earlier = self
+            .earlier
+            .saturating_add(1)
+            .min(HELD_TOPIC_NOTICE_COUNT - 1);
+    }
 }
 
 /// While the app closes, a send answer is logged: a failure as a warning.
@@ -852,24 +878,27 @@ impl Core {
         let Some(topic) = message.topic else {
             return;
         };
+        let mention = message.mentions_me.then(|| message.clone());
         if let Some(held) = self.held_topic_notices.iter_mut().find(|held| {
-            held.message.protocol == message.protocol
-                && held.message.conversation_id == message.conversation_id
-                && held.message.topic == Some(topic)
+            let first = &held.newest.message;
+            first.protocol == message.protocol
+                && first.conversation_id == message.conversation_id
+                && first.topic == Some(topic)
         }) {
-            held.message = message;
-            held.earlier = held
-                .earlier
-                .saturating_add(1)
-                .min(HELD_TOPIC_NOTICE_COUNT - 1);
+            held.newest.add(message);
+            match (&mut held.mentions, mention) {
+                (Some(mentions), Some(mention)) => mentions.add(mention),
+                (mentions @ None, Some(mention)) => *mentions = Some(HeldMessages::new(mention)),
+                (_, None) => {}
+            }
             return;
         }
         if self.held_topic_notices.len() >= HELD_TOPIC_NOTICE_CAP {
             self.held_topic_notices.remove(0);
         }
         self.held_topic_notices.push(HeldTopicNotice {
-            message,
-            earlier: 0,
+            newest: HeldMessages::new(message),
+            mentions: mention.map(HeldMessages::new),
             held_at: Instant::now(),
         });
     }
@@ -886,7 +915,7 @@ impl Core {
         let mut keep = Vec::new();
         let mut released = false;
         for held in pending {
-            let message = held.message;
+            let message = &held.newest.message;
             let Some(topic) = message.topic else {
                 continue;
             };
@@ -912,16 +941,19 @@ impl Core {
                 // A topic row that arrives after this wait does not change
                 // the title. The notice already shows the group title. That
                 // is intended.
-                for _ in 0..held.earlier.saturating_add(1) {
-                    self.notify_with_topic(&message);
+                let notice = if self.only_mentions_notify(message) {
+                    held.mentions
+                } else {
+                    Some(held.newest)
+                };
+                if let Some(notice) = notice {
+                    for _ in 0..notice.earlier.saturating_add(1) {
+                        self.notify_with_topic(&notice.message);
+                    }
                 }
                 released = true;
             } else {
-                keep.push(HeldTopicNotice {
-                    message,
-                    earlier: held.earlier,
-                    held_at: held.held_at,
-                });
+                keep.push(held);
             }
         }
         self.held_topic_notices = keep;
@@ -930,7 +962,19 @@ impl Core {
 
     fn drop_held_topic_notices(&mut self, protocol: ProtocolId) {
         self.held_topic_notices
-            .retain(|held| held.message.protocol != protocol);
+            .retain(|held| held.newest.message.protocol != protocol);
+    }
+
+    /// No message without a mention notifies in the chat of `message`.
+    fn only_mentions_notify(&self, message: &ChatMessage) -> bool {
+        self.state
+            .conversation(message.protocol, &message.conversation_id)
+            .is_some_and(|row| row.muted)
+            || self
+                .settings
+                .chat_mutes()
+                .level(message.protocol, &message.conversation_id)
+                != NotifyLevel::All
     }
 
     fn notify_with_topic(&mut self, message: &ChatMessage) {
@@ -955,10 +999,10 @@ impl Core {
             viewed_topic: self.state.viewed_topic(),
             also_shown: self.state.split_other_chat(),
             has_session: self.state.has_session(message.protocol),
-            muted_here: self
+            level: self
                 .settings
                 .chat_mutes()
-                .contains(message.protocol, &message.conversation_id),
+                .level(message.protocol, &message.conversation_id),
             topic_muted,
             topic_name: topic_name.as_deref(),
             sender: self.state.sender_name(message),
@@ -1212,14 +1256,14 @@ impl Core {
                 self.sync_auto_media();
             }
             Intent::UseEmoji(emoji) => self.settings.use_emoji(&emoji),
-            Intent::SetChatMute {
+            Intent::SetNotifyLevel {
                 protocol,
                 conversation_id,
-                muted,
+                level,
             } => {
                 self.settings
-                    .set_chat_muted(protocol, &conversation_id, muted);
-                if muted {
+                    .set_notify_level(protocol, &conversation_id, level);
+                if level == NotifyLevel::Nothing {
                     // A notification of this chat, or of this topic, goes away.
                     self.notify.dismiss_muted(protocol, &conversation_id);
                 }
@@ -2115,7 +2159,7 @@ mod tests {
         let second = ProtocolId::account(ProtocolKind::Telegram, 1).expect("slot");
         let mut settings = temp_settings();
         settings.add_extra_account(second);
-        settings.set_chat_muted(second, "telegram:7", true);
+        settings.set_notify_level(second, "telegram:7", NotifyLevel::Nothing);
         let mut core = Core::new(
             &Handle::current(),
             CoreConfig::new(settings).with_memory_secrets(),
@@ -3545,6 +3589,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Bob")),
+            mentions_me: false,
         });
         assert!(
             matches!(&core.take_notify()[..], [NotifyCommand::Show(note)] if note.title == "Bob"),
@@ -3590,6 +3635,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Bob")),
+            mentions_me: false,
         };
         core.notify_message(&live);
         assert!(
@@ -3650,6 +3696,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Bob")),
+            mentions_me: false,
         };
         // Chat 1 is open and the window has focus: nothing.
         core.notify_message(&live(1, "seen"));
@@ -3745,6 +3792,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         };
         core.notify_message(&live(1, 3, "secret"));
         assert!(
@@ -3835,6 +3883,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         };
         let pump = |core: &mut Core, events: Vec<AdapterEvent>| {
             for event in events {
@@ -3916,6 +3965,158 @@ mod tests {
         );
     }
 
+    /// #502, #503, #506: a mention in a muted Telegram group notifies, and in
+    /// a group or a channel with "Only mentions". A normal message there does
+    /// not. A chat with "Only mentions" stays in the unread badge.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mention_notifies_where_a_normal_message_does_not() {
+        use crate::state::test_support::{ready_with_chats, telegram_chat};
+        use thinwire_protocol::{Conversation, Delivery};
+
+        let mut core = memory_core();
+        core.state = ready_with_chats(&core.secrets);
+        for protocol in [ProtocolId::WhatsApp, ProtocolId::Slack] {
+            core.state.apply(AdapterEvent::Account {
+                protocol,
+                state: thinwire_protocol::AccountState::Linked,
+            });
+        }
+        let group = |protocol, id: &str| Conversation {
+            protocol,
+            id: id.into(),
+            is_group: true,
+            mentions_notify: protocol == ProtocolId::Telegram,
+            unread: 1,
+            ..telegram_chat(1, "Team", 30)
+        };
+        let live = |protocol, chat: &str, mentions_me| ChatMessage {
+            protocol,
+            conversation_id: chat.into(),
+            id: format!("{chat}:{mentions_me}"),
+            body: "hello".into(),
+            outbound: false,
+            delivery: Delivery::Sent,
+            sent_at: unix_now(),
+            arrival: Arrival::Live,
+            topic: None,
+            links: Vec::new(),
+            photo: None,
+            audio: None,
+            video: None,
+            file: None,
+            reactions: Vec::new(),
+            reply_quote: None,
+            reply_to: None,
+            edited: false,
+            keyboard: None,
+            link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me,
+        };
+        let badge = core.view().unread_total();
+        for (protocol, id, muted) in [
+            (ProtocolId::Telegram, "telegram:9", true),
+            (ProtocolId::WhatsApp, "whatsapp:9@g.us", false),
+            (ProtocolId::Slack, "slack:C9", false),
+        ] {
+            core.state.apply(AdapterEvent::ConversationUpsert {
+                conversation: Conversation {
+                    muted,
+                    ..group(protocol, id)
+                },
+            });
+            if !muted {
+                core.dispatch(Intent::SetNotifyLevel {
+                    protocol,
+                    conversation_id: id.into(),
+                    level: NotifyLevel::Mentions,
+                });
+            }
+            core.notify_message(&live(protocol, id, false));
+            assert!(core.take_notify().is_empty(), "{id}: no mention");
+            core.notify_message(&live(protocol, id, true));
+            assert_eq!(core.take_notify().len(), 1, "{id}: a mention");
+        }
+        assert_eq!(
+            core.view().unread_total(),
+            badge + 2,
+            "the muted chat is out, and the chats with only mentions count"
+        );
+
+        core.dispatch(Intent::SetNotifyLevel {
+            protocol: ProtocolId::Telegram,
+            conversation_id: "telegram:9".into(),
+            level: NotifyLevel::Nothing,
+        });
+        let _ = core.take_notify();
+        core.notify_message(&live(ProtocolId::Telegram, "telegram:9", true));
+        assert!(core.take_notify().is_empty(), "Nothing stops a mention");
+    }
+
+    /// #502: a mention in a topic of a muted forum waits for the topic row,
+    /// and a later message with no mention does not hide it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_mention_of_a_muted_forum_is_not_lost() {
+        use crate::notify::NotifyCommand;
+        use crate::state::test_support::{ready_with_chats, telegram_chat};
+        use thinwire_protocol::{Delivery, MessageTopic};
+
+        let mut core = memory_core();
+        core.state = ready_with_chats(&core.secrets);
+        let mut camp = telegram_chat(9, "Camp forum", 30);
+        camp.has_topics = true;
+        camp.is_group = true;
+        camp.muted = true;
+        camp.mentions_notify = true;
+        core.state
+            .apply(AdapterEvent::ConversationUpsert { conversation: camp });
+        for (id, body, mentions_me) in [
+            (1, "one", false),
+            (2, "you there?", true),
+            (3, "three", false),
+        ] {
+            core.notify_message(&ChatMessage {
+                protocol: ProtocolId::Telegram,
+                conversation_id: "telegram:9".into(),
+                id: format!("telegram:9:{id}"),
+                body: body.into(),
+                outbound: false,
+                delivery: Delivery::Sent,
+                sent_at: unix_now(),
+                arrival: Arrival::Live,
+                topic: Some(MessageTopic::Forum(2)),
+                links: Vec::new(),
+                photo: None,
+                audio: None,
+                video: None,
+                file: None,
+                reactions: Vec::new(),
+                reply_quote: None,
+                reply_to: None,
+                edited: false,
+                keyboard: None,
+                link_preview: None,
+                sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me,
+            });
+        }
+        assert!(core.take_notify().is_empty(), "the topic row is not here");
+        for held in &mut core.held_topic_notices {
+            held.held_at = Instant::now()
+                .checked_sub(HELD_TOPIC_NOTICE_WAIT)
+                .expect("the wait fits");
+        }
+        core.release_held_topic_notices();
+        let shown = core.take_notify();
+        assert!(
+            matches!(
+                &shown[..],
+                [NotifyCommand::Show(note)] if note.count == 1 && note.preview == "you there?"
+            ),
+            "{shown:?}"
+        );
+    }
+
     /// A topic row that never arrives must not swallow the notice. After the
     /// wait, the next pump uses the group title. Each topic keeps its own
     /// count. A row that shows up in that same pump still decides the mute.
@@ -3956,6 +4157,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         };
         let pump = |core: &mut Core, events: Vec<AdapterEvent>| {
             for event in events {
@@ -4111,6 +4313,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         };
         let general = |muted: bool| ChatTopic {
             protocol: ProtocolId::Telegram,
@@ -4226,10 +4429,10 @@ mod tests {
         // The chat's own unread is not the badge. The account chip counts
         // the forum as one unread chat.
         assert_eq!(badges(&core), (7, 1));
-        core.dispatch(Intent::SetChatMute {
+        core.dispatch(Intent::SetNotifyLevel {
             protocol: ProtocolId::Telegram,
             conversation_id: topic_mute_id("telegram:9", MessageTopic::Forum(3)),
-            muted: true,
+            level: NotifyLevel::Nothing,
         });
         assert_eq!(badges(&core), (3, 1), "Food leaves the badge");
         {
@@ -4247,10 +4450,10 @@ mod tests {
                 .expect("archive");
             assert_eq!(view.topic_mute(archive), ChatMute::Protocol);
         }
-        core.dispatch(Intent::SetChatMute {
+        core.dispatch(Intent::SetNotifyLevel {
             protocol: ProtocolId::Telegram,
             conversation_id: topic_mute_id("telegram:9", MessageTopic::Forum(3)),
-            muted: false,
+            level: NotifyLevel::All,
         });
         assert_eq!(badges(&core), (7, 1), "unmuting Food puts it back");
     }
@@ -4404,21 +4607,22 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Bob")),
+            mentions_me: false,
         };
         let key = NotifyKey {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:2".into(),
             topic: None,
         };
-        let mute = |muted| Intent::SetChatMute {
+        let set_level = |level| Intent::SetNotifyLevel {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:2".into(),
-            muted,
+            level,
         };
         core.notify_message(&live);
         assert_eq!(core.take_notify().len(), 1);
 
-        core.dispatch(mute(true));
+        core.dispatch(set_level(NotifyLevel::Nothing));
         assert_eq!(
             core.take_notify(),
             vec![NotifyCommand::Dismiss(key)],
@@ -4460,7 +4664,7 @@ mod tests {
         core.state.apply(AdapterEvent::ConversationUpsert {
             conversation: Conversation { muted: true, ..row },
         });
-        core.dispatch(mute(false));
+        core.dispatch(set_level(NotifyLevel::All));
         assert_eq!(
             core.view().chat_mute(ProtocolId::Telegram, "telegram:2"),
             ChatMute::Protocol
@@ -4499,10 +4703,10 @@ mod tests {
             (ProtocolId::Telegram, "telegram:2"),
             (ProtocolId::Slack, "slack:C1"),
         ] {
-            core.dispatch(Intent::SetChatMute {
+            core.dispatch(Intent::SetNotifyLevel {
                 protocol,
                 conversation_id: id.into(),
-                muted: true,
+                level: NotifyLevel::Nothing,
             });
         }
         wait_for_mutes(&path, |mutes| {
@@ -4587,10 +4791,10 @@ mod tests {
 
         let (mut core, events_tx, path) = core_with_written_mutes("account-ended").await;
         let jid = "whatsapp:4915550100@s.whatsapp.net";
-        core.dispatch(Intent::SetChatMute {
+        core.dispatch(Intent::SetNotifyLevel {
             protocol: ProtocolId::WhatsApp,
             conversation_id: jid.into(),
-            muted: true,
+            level: NotifyLevel::Nothing,
         });
         wait_for_mutes(&path, |mutes| mutes.contains(ProtocolId::WhatsApp, jid)).await;
         events_tx
@@ -4758,6 +4962,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Bob")),
+            mentions_me: false,
         };
         core.notify_message(&live(2));
         assert_eq!(core.take_notify().len(), 1);
@@ -4832,6 +5037,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         });
         assert_eq!(
             core.take_notify().len(),
@@ -4884,6 +5090,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         };
         for id in [90, 91] {
             core.apply_event(AdapterEvent::MessageReceived { message: live(id) });
@@ -5019,10 +5226,10 @@ mod tests {
         assert!(core.view().unread_badge(), "the default is on");
         // Two unread chats: the badge counts chats, not messages.
         assert_eq!(core.view().badge_count(), 2, "a protocol mute is out");
-        core.dispatch(Intent::SetChatMute {
+        core.dispatch(Intent::SetNotifyLevel {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:3".into(),
-            muted: true,
+            level: NotifyLevel::Nothing,
         });
         assert_eq!(core.view().badge_count(), 1, "a thinwire mute is out");
         core.dispatch(Intent::SetUnreadBadge(false));
@@ -5767,6 +5974,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: None,
+                mentions_me: false,
             },
         };
         events_tx.send(row(Delivery::Pending)).expect("queue");

@@ -50,6 +50,7 @@ pub use intent::{
 };
 pub use media_auto::{MediaDownload, NetworkCost};
 pub use message_search::SEARCH_MIN_CHARS;
+pub use mutes::NotifyLevel;
 pub use secret_text::SecretText;
 pub use signal::{ChangeNotifier, ChangeSignal, change_channel};
 pub use state::{

@@ -1709,6 +1709,7 @@ impl Owner {
                         keyboard: None,
                         link_preview: None,
                         sender_id: None,
+                        mentions_me: false,
                     },
                 );
                 (body, message_id, SendRow::Pending)
@@ -1756,6 +1757,7 @@ impl Owner {
                         keyboard: None,
                         link_preview: None,
                         sender_id: None,
+                        mentions_me: false,
                     },
                 );
                 (body, message_id, SendRow::Pending)

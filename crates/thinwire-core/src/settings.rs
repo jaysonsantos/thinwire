@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use thinwire_protocol::ProtocolId;
 
 use crate::ThemeMode;
-use crate::mutes::ChatMutes;
+use crate::mutes::{ChatMutes, NotifyLevel};
 
 /// Disk write queued after a settings change. Run on a worker, never the UI thread.
 pub struct PersistJob {
@@ -625,29 +625,29 @@ impl Settings {
         }
     }
 
-    /// The chats muted in thinwire.
+    /// The notification level of each chat in thinwire.
     #[must_use]
     pub const fn chat_mutes(&self) -> &ChatMutes {
         &self.mutes
     }
 
-    /// Mute or unmute a chat in thinwire. Returns `true` when it changed.
+    /// Set the notification level of a chat. Returns `true` when it changed.
     /// Disk persist is queued.
-    pub fn set_chat_muted(
+    pub fn set_notify_level(
         &mut self,
         protocol: ProtocolId,
         conversation_id: &str,
-        muted: bool,
+        level: NotifyLevel,
     ) -> bool {
-        self.mutes.set(protocol, conversation_id, muted)
+        self.mutes.set(protocol, conversation_id, level)
     }
 
-    /// The chat `from` has the id `to` now: its thinwire mute goes with it.
+    /// The chat `from` has the id `to` now: its thinwire level goes with it.
     pub fn move_chat_mute(&mut self, protocol: ProtocolId, from: &str, to: &str) {
         self.mutes.move_chat(protocol, from, to);
     }
 
-    /// Drop every thinwire mute of `protocol`: its account ended for good
+    /// Drop every thinwire level of `protocol`: its account ended for good
     /// (#153 review). Disk persist is queued.
     pub fn forget_chat_mutes(&mut self, protocol: ProtocolId) {
         self.mutes.forget(protocol);

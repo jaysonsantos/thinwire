@@ -226,6 +226,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: (!outbound).then(|| thinwire_protocol::UserId::new(sender)),
+            mentions_me: false,
         }
     }
 

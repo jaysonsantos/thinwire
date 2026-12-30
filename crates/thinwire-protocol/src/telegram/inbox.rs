@@ -77,6 +77,9 @@ pub(super) struct InboxMessage {
     pub delivery: Delivery,
     pub sent_at: i64,
     pub topic: Option<crate::MessageTopic>,
+    /// TDLib `contains_unread_mention`: a mention of this account, or a
+    /// reply to its message, that is not read.
+    pub mentions_me: bool,
 }
 
 /// What the shell should do after a chat-list mutation.
@@ -103,6 +106,19 @@ pub(super) struct ChatMute {
     pub use_default: bool,
     /// Seconds left of the mute. Zero is not muted.
     pub mute_for: i32,
+    /// Follow the scope setting for mentions.
+    pub use_default_mentions: bool,
+    /// TDLib `disable_mention_notifications`: a mention follows the mute
+    /// (#502).
+    pub mentions_off: bool,
+}
+
+/// The mute setting of a scope, from TDLib `scopeNotificationSettings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct ScopeMute {
+    pub muted: bool,
+    /// TDLib `disable_mention_notifications`.
+    pub mentions_off: bool,
 }
 
 impl Default for ChatMute {
@@ -110,6 +126,8 @@ impl Default for ChatMute {
         Self {
             use_default: true,
             mute_for: 0,
+            use_default_mentions: true,
+            mentions_off: false,
         }
     }
 }
@@ -170,8 +188,8 @@ pub(super) enum TopicOwner {
 #[derive(Debug, Default)]
 pub(super) struct ChatDirectory {
     chats: HashMap<i64, ChatRecord>,
-    /// Scopes that TDLib reports as muted (`updateScopeNotificationSettings`).
-    muted_scopes: HashMap<MuteScope, bool>,
+    /// The settings of each scope (`updateScopeNotificationSettings`).
+    scopes: HashMap<MuteScope, ScopeMute>,
     /// Bots and forum supergroups whose chats have topics.
     topic_owners: std::collections::HashSet<TopicOwner>,
 }
@@ -181,16 +199,26 @@ impl ChatDirectory {
         Self::default()
     }
 
-    fn muted(&self, chat: &ChatRecord) -> bool {
-        if chat.mute.use_default {
-            self.muted_scopes.get(&chat.scope).copied().unwrap_or(false)
-        } else {
-            chat.mute.mute_for > 0
+    /// The mute that acts for a chat of `scope`: each setting is its own, or
+    /// the one of the scope.
+    fn mute_in(scope: ScopeMute, chat: &ChatRecord) -> ScopeMute {
+        ScopeMute {
+            muted: if chat.mute.use_default {
+                scope.muted
+            } else {
+                chat.mute.mute_for > 0
+            },
+            mentions_off: if chat.mute.use_default_mentions {
+                scope.mentions_off
+            } else {
+                chat.mute.mentions_off
+            },
         }
     }
 
     fn row(&self, chat_id: i64, chat: &ChatRecord) -> Conversation {
-        conversation_from(chat_id, chat, self.muted(chat))
+        let scope = self.scopes.get(&chat.scope).copied().unwrap_or_default();
+        conversation_from(chat_id, chat, Self::mute_in(scope, chat))
     }
 
     /// New mute setting of one chat (`updateChatNotificationSettings`).
@@ -203,15 +231,17 @@ impl ChatDirectory {
     }
 
     /// New mute setting of a scope. Every listed chat of that scope that
-    /// follows the default gets a new row.
-    pub(super) fn set_scope_mute(&mut self, scope: MuteScope, muted: bool) -> Vec<ChatEffect> {
-        if self.muted_scopes.insert(scope, muted) == Some(muted) {
-            return Vec::new();
-        }
+    /// changes with it gets a new row.
+    pub(super) fn set_scope_mute(&mut self, scope: MuteScope, mute: ScopeMute) -> Vec<ChatEffect> {
+        let old = self.scopes.insert(scope, mute).unwrap_or_default();
         let mut rows: Vec<Conversation> = self
             .chats
             .iter()
-            .filter(|(_, chat)| chat.order > 0 && chat.scope == scope && chat.mute.use_default)
+            .filter(|(_, chat)| {
+                chat.order > 0
+                    && chat.scope == scope
+                    && Self::mute_in(old, chat) != Self::mute_in(mute, chat)
+            })
             .map(|(chat_id, chat)| self.row(*chat_id, chat))
             .collect();
         rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1054,10 +1084,11 @@ pub(super) fn to_chat_message(message: &InboxMessage) -> ChatMessage {
         keyboard: None,
         link_preview: None,
         sender_id: (!message.outgoing).then(|| message.party.id()),
+        mentions_me: message.mentions_me,
     }
 }
 
-fn conversation_from(chat_id: i64, chat: &ChatRecord, muted: bool) -> Conversation {
+fn conversation_from(chat_id: i64, chat: &ChatRecord, mute: ScopeMute) -> Conversation {
     Conversation {
         protocol: ProtocolId::Telegram,
         id: conversation_id(chat_id),
@@ -1070,7 +1101,8 @@ fn conversation_from(chat_id: i64, chat: &ChatRecord, muted: bool) -> Conversati
         is_group: chat.is_group,
         writable: true,
         placeholder: false,
-        muted,
+        muted: mute.muted,
+        mentions_notify: !mute.mentions_off,
         has_topics: chat.has_topics,
         avatar: crate::media::ChatAvatar {
             file_id: chat.photo_file_id,
@@ -1487,6 +1519,7 @@ mod tests {
         let own = ChatMute {
             use_default: false,
             mute_for: 3600,
+            ..ChatMute::default()
         };
         assert!(muted_row(directory.set_mute(1, own)));
         // The private scope is muted: chat 2 follows it, chat 1 keeps its own.
@@ -1498,7 +1531,11 @@ mod tests {
                 ..seed("Team", 7, 0, "")
             },
         );
-        let changed = directory.set_scope_mute(MuteScope::Private, true);
+        let muted = ScopeMute {
+            muted: true,
+            mentions_off: false,
+        };
+        let changed = directory.set_scope_mute(MuteScope::Private, muted);
         let ids: Vec<String> = changed
             .iter()
             .map(|effect| match effect {
@@ -1512,7 +1549,7 @@ mod tests {
         assert_eq!(ids, vec!["telegram:2"], "only chats that follow the scope");
         assert!(
             directory
-                .set_scope_mute(MuteScope::Private, true)
+                .set_scope_mute(MuteScope::Private, muted)
                 .is_empty()
         );
         assert!(!muted_row(directory.set_preview(3, "hi", 1)), "other scope");
@@ -1520,8 +1557,60 @@ mod tests {
         let unmuted = ChatMute {
             use_default: false,
             mute_for: 0,
+            ..ChatMute::default()
         };
         assert!(!muted_row(directory.set_mute(1, unmuted)));
+    }
+
+    /// #502: a mention notifies in a muted chat unless
+    /// `disable_mention_notifications` is on: the value of the chat, or of
+    /// its scope when the chat follows the scope.
+    #[test]
+    fn mentions_notify_by_the_chat_setting_or_by_its_scope() {
+        fn mentions(effect: Option<ChatEffect>) -> (bool, bool) {
+            match effect {
+                Some(ChatEffect::Upsert(row)) => (row.muted, row.mentions_notify),
+                other => panic!("expected an upsert, got {other:?}"),
+            }
+        }
+        let group = |title| ChatSeed {
+            scope: MuteScope::Group,
+            ..seed(title, 9, 0, "")
+        };
+        let muted = ChatMute {
+            use_default: false,
+            mute_for: 3600,
+            ..ChatMute::default()
+        };
+        let mut directory = ChatDirectory::new();
+        directory.upsert(1, group("Team"));
+        assert_eq!(mentions(directory.set_mute(1, muted)), (true, true));
+        let own_off = ChatMute {
+            use_default_mentions: false,
+            mentions_off: true,
+            ..muted
+        };
+        assert_eq!(mentions(directory.set_mute(1, own_off)), (true, false));
+
+        // Chat 1 has its own mute and follows the scope for mentions. Chat 2
+        // has its own value for mentions, so the scope does not change it.
+        directory.set_mute(1, muted);
+        directory.upsert(2, group("Club"));
+        directory.set_mute(
+            2,
+            ChatMute {
+                use_default_mentions: false,
+                ..muted
+            },
+        );
+        let scope_off = ScopeMute {
+            muted: false,
+            mentions_off: true,
+        };
+        let changed = directory.set_scope_mute(MuteScope::Group, scope_off);
+        assert_eq!(changed.len(), 1, "only the chat that follows the scope");
+        assert_eq!(mentions(changed.into_iter().next()), (true, false));
+        assert_eq!(mentions(directory.set_preview(2, "hi", 1)), (true, true));
     }
 
     #[test]
@@ -1710,6 +1799,7 @@ mod tests {
             delivery: Delivery::Sent,
             sent_at: 1_700_000_000,
             topic: None,
+            mentions_me: true,
         };
         let mapped = to_chat_message(&message);
         assert_eq!(mapped.sender_id, Some(names.user(7).id));
@@ -1717,6 +1807,7 @@ mod tests {
         assert_eq!(names.user(7).id.as_str(), conversation_id(7));
         assert_eq!(mapped.sent_at, 1_700_000_000);
         assert!(!mapped.outbound);
+        assert!(mapped.mentions_me);
         assert_eq!(mapped.id, "telegram:9:3");
         let mine = InboxMessage {
             outgoing: true,
@@ -1738,6 +1829,7 @@ mod tests {
             delivery: Delivery::Failed,
             sent_at: 0,
             topic: None,
+            mentions_me: false,
         };
         assert_eq!(to_chat_message(&failed).delivery, Delivery::Failed);
         let inbound = InboxMessage {

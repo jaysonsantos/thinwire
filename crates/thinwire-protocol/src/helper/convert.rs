@@ -1157,6 +1157,7 @@ fn conversation_from_wire(protocol: ProtocolId, conversation: WireConversation) 
         muted: conversation.muted,
         has_topics: false,
         avatar: Default::default(),
+        mentions_notify: false,
     }
 }
 
@@ -1182,6 +1183,7 @@ fn message_to_wire(message: ChatMessage) -> Box<WireMessage> {
         mentions: mentions_to_wire(&message.links),
         link_preview: message.link_preview.map(link_preview_to_wire),
         sender_id: message.sender_id.map(|id| id.as_str().to_owned()),
+        mentions_me: message.mentions_me,
     })
 }
 
@@ -1386,6 +1388,7 @@ fn message_from_wire(protocol: ProtocolId, message: Box<WireMessage>) -> ChatMes
         keyboard: None,
         link_preview: message.link_preview.and_then(link_preview_from_wire),
         sender_id: message.sender_id.map(crate::UserId::new),
+        mentions_me: message.mentions_me,
     }
 }
 
@@ -1539,6 +1542,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(crate::UserId::new("ana")),
+            mentions_me: true,
         }
     }
 
@@ -1558,6 +1562,7 @@ mod tests {
             muted: true,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 

@@ -275,7 +275,7 @@ Theme preference is `System` (follow the OS, including live `ThemeChanged` updat
 
 Desktop notifications (#32) show a new message when you do not look at its chat. They are on by default. The "⋯" menu has two switches: "Show notifications" and "Hide message text".
 
-- The core rules are the same for each protocol. A muted chat, your own message (also from another device), an open chat in a focused window, and a message older than 5 minutes do not notify.
+- The core rules are the same for each protocol. A muted chat, your own message (also from another device), an open chat in a focused window, and a message older than 5 minutes do not notify. In a muted Telegram chat, a mention of you or a reply to you notifies, unless you turned that off in Telegram.
 - A protocol notifies only for a message that it marks as new (live). A history page never notifies. A protocol can also report whether you muted a chat. The table says what each protocol does today:
 
 | Protocol | Notifies for new messages | Reads your mute |
@@ -286,7 +286,8 @@ Desktop notifications (#32) show a new message when you do not look at its chat.
 | Discord (`discord-bot`) | No: the bot inbox has no gateway yet, so no message arrives live | No: the bot cannot see your personal mute |
 | Signal (`signal-local`, helper process) | Yes (the receive stream) | No: the Signal library does not expose chat mute |
 
-- You can also mute a chat in thinwire, in every protocol (#153). Use the "Mute" button in the chat header, or right-click the chat in the inbox. A thinwire mute works like a protocol mute: the chat does not notify and its unread count is not in the window title. The inbox row shows "muted".
+- You can also mute a chat in thinwire, in every protocol (#153). Use the "Mute" button in the chat header, or right-click the chat in the inbox and select "Nothing". A thinwire mute works like a protocol mute: the chat does not notify and its unread count is not in the window title. The inbox row shows "muted".
+  - In a group of Telegram, WhatsApp, or Slack, the same menu has "Only mentions" (#486): only a message that mentions you or replies to you notifies. The chat still counts as unread. In Slack, a message to the whole channel (`@channel`, `@here`, `@everyone`) is a mention, and a reply is not. A Slack app that you installed before this version does not know your member id: only a message to the whole channel counts there until you install the app again.
   - A protocol mute wins. A chat that the protocol mutes shows "Muted in Telegram" (or its protocol), and only that protocol can unmute it.
   - The thinwire mute stays on this computer. It does not change the mute on your phone or in other apps.
   - The muted chats are stored in `muted_chats` in the platform data dir (`~/.local/share/thinwire/muted_chats` on Linux), with file mode 0600. Chat ids can hold personal data (a WhatsApp id holds a phone number), so the file is not next to `settings.toml`.

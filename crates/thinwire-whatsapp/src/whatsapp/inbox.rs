@@ -462,6 +462,9 @@ pub(super) struct WaMessage {
     /// view-once file, or a file larger than the helper keeps. The body is
     /// then only its caption or its label, so the row does not forward.
     pub lost_media: bool,
+    /// The message mentions this account, or replies to a message of it.
+    /// It is not saved: only a live message notifies.
+    pub mentions_me: bool,
 }
 
 impl WaMessage {
@@ -1210,6 +1213,7 @@ impl Inbox {
                         reactions: message.reactions,
                         mentions: message.mentions,
                         link: message.link,
+                        mentions_me: false,
                     })
                     .collect(),
                 ..ChatRecord::default()
@@ -1924,6 +1928,7 @@ impl Inbox {
             reply_to: None,
             mentions: Vec::new(),
             link: None,
+            mentions_me: false,
         };
         let record = self.chats.entry(jid.to_string()).or_default();
         record.timestamp = record.timestamp.max(now);
@@ -2183,6 +2188,7 @@ impl Inbox {
                 muted: record.mute.is_on(now_ms()),
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         })
     }
@@ -2853,6 +2859,7 @@ impl Inbox {
                 .map(Link::preview)
                 .filter(|card| !card.is_empty()),
             sender_id: (!message.from_me).then(|| user_id(self.account_jid(message.sender()))),
+            mentions_me: message.mentions_me,
         }
     }
 }
@@ -3087,6 +3094,22 @@ pub(super) mod tests {
             mentions: mentions.iter().map(|jid| (*jid).to_string()).collect(),
             ..message(GROUP, id, body, 10)
         }
+    }
+
+    /// #503: a live mention of this account goes to the shell with its mark.
+    #[test]
+    fn a_live_mention_of_this_account_has_its_mark() {
+        let mut inbox = Inbox::default();
+        let plain = message(GROUP, "m1", "hi", 10);
+        let mention = WaMessage {
+            mentions_me: true,
+            ..message(GROUP, "m2", "hi", 11)
+        };
+        let marks: Vec<bool> = rows_of(&inbox.apply_messages(vec![plain, mention]))
+            .iter()
+            .map(|row| row.mentions_me)
+            .collect();
+        assert_eq!(marks, [false, true]);
     }
 
     fn rows_of(events: &[AdapterEvent]) -> Vec<ChatMessage> {
@@ -3372,6 +3395,7 @@ pub(super) mod tests {
             reply_to: None,
             mentions: Vec::new(),
             link: None,
+            mentions_me: false,
         }
     }
 

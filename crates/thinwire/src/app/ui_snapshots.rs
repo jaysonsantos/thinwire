@@ -635,6 +635,7 @@ mod bot_buttons {
                         ],
                     ],
                 }),
+                mentions_me: false,
             },
         });
         built.core.apply_event(AdapterEvent::ChatKeyboard {
@@ -1344,6 +1345,7 @@ mod signal_removed {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         });
         core.apply_event(AdapterEvent::User {
@@ -1373,6 +1375,7 @@ mod signal_removed {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         core.dispatch(Intent::SelectConversation {

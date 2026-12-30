@@ -35,6 +35,7 @@ const CLIENT_ID: &str = "client-id-fake";
 const CLIENT_SECRET: &str = "client-secret-fake";
 const CODE: &str = "oauth-code-fake";
 const BOT_USER: &str = "U0BOT";
+const INSTALLER: &str = "U9INSTALLER";
 const SECRETS: &[&str] = &[BOT_TOKEN, APP_TOKEN, CLIENT_SECRET, CODE];
 
 #[derive(Default)]
@@ -168,7 +169,8 @@ impl SlackWebApi for FakeApi {
             state.exchanged.push(exchange);
         });
         Ok(SlackInstallGrant {
-            workspace: SlackInstalledWorkspace::new("T1", "Fake Co", BOT_USER, "A1"),
+            workspace: SlackInstalledWorkspace::new("T1", "Fake Co", BOT_USER, "A1")
+                .with_installer(INSTALLER),
             bot_token: SlackBotToken::new(BOT_TOKEN),
         })
     }
@@ -628,6 +630,10 @@ async fn install_exchanges_the_code_stores_the_bot_token_and_lists_channels() {
     assert_eq!(
         h.vault.get_secret(SlackSecretKey::TeamId).as_deref(),
         Some("T1")
+    );
+    assert_eq!(
+        h.vault.get_secret(SlackSecretKey::InstallerId).as_deref(),
+        Some(INSTALLER)
     );
     assert_eq!(h.vault.get_secret(SlackSecretKey::OAuthCode), None);
     assert_eq!(h.vault.get_secret(SlackSecretKey::OAuthState), None);
@@ -2801,6 +2807,46 @@ async fn socket_mode_messages_update_preview_and_unread_and_stop_on_disconnect()
     );
 }
 
+/// #506: a live post mentions the installer by their member id or with a
+/// mention of the whole channel. An install from before #506 has no member
+/// id: it works, and there only a mention of the channel counts.
+#[tokio::test]
+async fn a_mention_of_the_installer_is_found_and_an_old_install_still_works() {
+    for installer in [Some(INSTALLER), None] {
+        let vault = installed_vault();
+        vault.set_secret(SlackSecretKey::AppToken, APP_TOKEN);
+        if let Some(id) = installer {
+            vault.set_secret(SlackSecretKey::InstallerId, id);
+        }
+        let mut h = Harness::new(FakeApi::workspace(), vault, true);
+        h.start();
+        h.status(AdapterStatus::Ready).await;
+        h.conversation("slack:C1").await;
+        let known = installer.is_some();
+        let cases = [
+            ("U1", format!("hi <@{INSTALLER}>"), known),
+            ("U1", format!("hi <@{INSTALLER}|ada>, look"), known),
+            ("U1", format!("typed &lt;@{INSTALLER}&gt;"), false),
+            ("U1", format!("plain {INSTALLER}"), false),
+            ("U1", "hi <@U1>".to_owned(), false),
+            ("U1", "see <https://example.com|@here>".to_owned(), false),
+            ("U1", "<!subteam^S1|@team> hi".to_owned(), false),
+            ("U1", "<!here> lunch".to_owned(), true),
+            ("U1", "<!channel|channel> lunch".to_owned(), true),
+            ("U1", "a < b and <!everyone>".to_owned(), true),
+            (INSTALLER, "<!here> from me".to_owned(), !known),
+            (BOT_USER, "<!here> from the app".to_owned(), false),
+        ];
+        for (index, (user, text, expected)) in cases.into_iter().enumerate() {
+            let ts = format!("17000003{index:02}.000100");
+            h.socket
+                .push(SlackInbound::Message(post("C1", &ts, user, &text)));
+            let live = h.message(&text).await;
+            assert_eq!(live.mentions_me, expected, "{text} (known: {known})");
+        }
+    }
+}
+
 /// An unlink stops Socket Mode and removes the workspace tokens of the
 /// account. The flush event lets the shell remove them from the keychain.
 /// The keys of the Slack app stay, so the user can install again.
@@ -2809,6 +2855,7 @@ async fn unlink_removes_the_workspace_tokens_and_keeps_the_app_keys() {
     let vault = installed_vault();
     vault.set_secret(SlackSecretKey::AppToken, APP_TOKEN);
     vault.set_secret(SlackSecretKey::AppId, "A1");
+    vault.set_secret(SlackSecretKey::InstallerId, INSTALLER);
     let mut h = Harness::new(FakeApi::workspace(), vault, true);
     h.start();
     h.status(AdapterStatus::Ready).await;
@@ -2824,6 +2871,7 @@ async fn unlink_removes_the_workspace_tokens_and_keeps_the_app_keys() {
         SlackSecretKey::BotToken,
         SlackSecretKey::TeamId,
         SlackSecretKey::AppId,
+        SlackSecretKey::InstallerId,
     ] {
         assert_eq!(h.vault.get_secret(key), None, "{key:?}");
     }

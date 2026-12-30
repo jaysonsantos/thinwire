@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, AtomExt, RichText};
 use thinwire_core::ViewNow;
-use thinwire_core::mutes::ChatMute;
+use thinwire_core::mutes::{ChatMute, NotifyLevel};
 use thinwire_protocol::ProtocolKind;
 use thinwire_protocol::{
     AccountState, AdapterStatus, ChatAvatar, ChatMessage, Delivery, MessageLink, MessagePhoto,
@@ -198,9 +198,9 @@ impl Hints {
         self.used_scroll_to_message
     }
 
-    /// Open the row menu once for each mute state. The app leaves this off.
+    /// Open the row menus of [`claim_menu`]. The app leaves this off.
     /// The mute-menu snapshot turns it on (#206). egui keeps one memory popup,
-    /// so the snapshot cannot right-click three rows and keep every menu.
+    /// so the snapshot cannot right-click two rows and keep both menus.
     #[cfg_attr(not(all(test, feature = "ui-snapshots")), allow(dead_code))]
     pub(crate) fn show_open_mute_menus(&mut self) {
         self.open_mute_menus = true;
@@ -2023,6 +2023,7 @@ fn inbox(
             unread: snapshot.display_unread(row),
             time: view_list_time(row.last_at, now),
             mute: snapshot.chat_mute(row.protocol, &row.id),
+            level: LevelMenu::of(snapshot, row),
             avatar: row.avatar.clone(),
         })
         .collect();
@@ -2072,7 +2073,7 @@ fn inbox(
     let mut focus_from_widget: Option<String> = None;
     let mut under_pointer = None;
     let mut first_visible = None;
-    let mut menu_state_open = [false; 3];
+    let mut menus_open = [false; 2];
     let selected_key = snapshot.selected_row_key();
     for row in rows {
         let InboxRow {
@@ -2085,6 +2086,7 @@ fn inbox(
             unread,
             time,
             mute,
+            level,
             avatar,
         } = row;
         let selected = selected_key.as_deref() == Some(key.as_str());
@@ -2104,7 +2106,9 @@ fn inbox(
             &avatar,
             out,
         );
-        let force_open = open_mute_menus && claim_menu_state(&mut menu_state_open, mute);
+        let force_open = open_mute_menus
+            .then(|| claim_menu(&mut menus_open, mute, level))
+            .flatten();
         let mark_read = snapshot.can_mark_read(protocol, &id);
         let add_menu = |ui: &mut egui::Ui| {
             if mark_read && ui.button("Mark as read").clicked() {
@@ -2114,18 +2118,18 @@ fn inbox(
                 });
                 ui.close();
             }
-            if let Some(intent) = mute_control(ui, protocol, &id, mute, "chat") {
+            if let Some(intent) = level_control(ui, protocol, &id, mute, level) {
                 out.push(intent);
                 ui.close();
             }
         };
-        if force_open {
-            // Beside the row, not on the pointer: three states stay visible
+        if let Some(align) = force_open {
+            // Beside the row, not on the pointer: both menus stay visible
             // in one frame. `Popup::menu` is the context menu before it
             // anchors to the pointer.
             egui::Popup::menu(&response)
                 .open(true)
-                .align(egui::RectAlign::RIGHT_START)
+                .align(align)
                 .align_alternatives(&[])
                 .gap(space::S)
                 .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
@@ -2225,22 +2229,43 @@ struct InboxRow {
     unread: u32,
     time: String,
     mute: ChatMute,
+    level: LevelMenu,
     avatar: ChatAvatar,
 }
 
-/// First row of each mute state in a snapshot that shows every menu at once.
-fn claim_menu_state(seen: &mut [bool; 3], mute: ChatMute) -> bool {
-    let slot = match mute {
-        ChatMute::None => 0,
-        ChatMute::Here => 1,
-        ChatMute::Protocol => 2,
-    };
-    if seen[slot] {
-        false
-    } else {
-        seen[slot] = true;
-        true
+/// What the notification choice of a chat row shows (#486).
+#[derive(Clone, Copy)]
+struct LevelMenu {
+    level: NotifyLevel,
+    /// "Only mentions" is a choice.
+    offers_mentions: bool,
+    /// While the protocol mutes the chat, a mention still notifies.
+    mentions_pass_mute: bool,
+}
+
+impl LevelMenu {
+    fn of(snapshot: &View<'_>, row: &thinwire_protocol::Conversation) -> Self {
+        let offers_mentions = snapshot.offers_only_mentions(row);
+        Self {
+            level: snapshot.notify_level(row.protocol, &row.id),
+            offers_mentions,
+            mentions_pass_mute: offers_mentions && row.mentions_notify,
+        }
     }
+}
+
+/// The rows whose menu a snapshot shows, and where: the first group with
+/// "Only mentions", and the first chat that the protocol mutes. The menu of
+/// the group ends at its row, so it does not cover the other menu.
+fn claim_menu(seen: &mut [bool; 2], mute: ChatMute, level: LevelMenu) -> Option<egui::RectAlign> {
+    let (slot, align) = if mute == ChatMute::Protocol {
+        (0, egui::RectAlign::RIGHT_START)
+    } else if level.offers_mentions {
+        (1, egui::RectAlign::RIGHT_END)
+    } else {
+        return None;
+    };
+    (!std::mem::replace(&mut seen[slot], true)).then_some(align)
 }
 
 /// Why a protocol mute cannot be toggled in thinwire.
@@ -2264,48 +2289,101 @@ fn protocol_mute_button(ui: &mut egui::Ui, title: &str) -> egui::Response {
     response
 }
 
-/// The mute item of a row menu (#153): Mute, Unmute, or a disabled "Muted
-/// in <protocol>" when the protocol mutes it. A protocol mute wins, so only
-/// the protocol can unmute it. `what` follows the verb: "chat" or "topic". The
-/// menu puts the reason beside the disabled item. Returns the intent of a
-/// click. The thread header has its own icon button: [`header_mute`].
-fn mute_control(
+/// The disabled "Muted in <protocol>" item of a row menu, with the reason
+/// beside it. Only the protocol can unmute the chat or the topic.
+fn protocol_mute_item(ui: &mut egui::Ui, protocol: ProtocolId) {
+    let name = protocol.display_name();
+    let title = format!("Muted in {name}");
+    let response = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S;
+            let response = protocol_mute_button(ui, &title);
+            let ink = theme::protocol_mute_ink(theme::palette(ui));
+            ui.label(
+                RichText::new(protocol_mute_reason(name))
+                    .small()
+                    .color(ink.reason),
+            );
+            response
+        })
+        .inner;
+    response.on_disabled_hover_text(format!("Unmute it in {name}."));
+}
+
+/// The mute item of a topic row menu (#153): Mute, Unmute, or a disabled
+/// "Muted in <protocol>". Returns the intent of a click. The thread header
+/// has its own icon button: [`header_mute`].
+fn topic_mute_control(
     ui: &mut egui::Ui,
     protocol: ProtocolId,
     id: &str,
     mute: ChatMute,
-    what: &str,
 ) -> Option<Intent> {
-    let (verb, muted) = match mute {
-        ChatMute::None => ("Mute", true),
-        ChatMute::Here => ("Unmute", false),
+    let (label, level) = match mute {
+        ChatMute::None => ("Mute topic", NotifyLevel::Nothing),
+        ChatMute::Here => ("Unmute topic", NotifyLevel::All),
         ChatMute::Protocol => {
-            let name = protocol.display_name();
-            let title = format!("Muted in {name}");
-            let response = ui
-                .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = space::S;
-                    let response = protocol_mute_button(ui, &title);
-                    let ink = theme::protocol_mute_ink(theme::palette(ui));
-                    ui.label(
-                        RichText::new(protocol_mute_reason(name))
-                            .small()
-                            .color(ink.reason),
-                    );
-                    response
-                })
-                .inner;
-            response.on_disabled_hover_text(format!("Unmute it in {name}."));
+            protocol_mute_item(ui, protocol);
             return None;
         }
     };
-    ui.button(format!("{verb} {what}"))
-        .clicked()
-        .then(|| Intent::SetChatMute {
-            protocol,
-            conversation_id: id.to_owned(),
-            muted,
-        })
+    ui.button(label).clicked().then(|| Intent::SetNotifyLevel {
+        protocol,
+        conversation_id: id.to_owned(),
+        level,
+    })
+}
+
+/// The notification level in the menu of a chat row (#486): All messages,
+/// Only mentions, or Nothing. "Only mentions" shows only for a chat that
+/// offers it. A chat that the protocol mutes shows the disabled "Muted in
+/// <protocol>", and a choice only when a mention passes that mute. Returns
+/// the intent of a click.
+fn level_control(
+    ui: &mut egui::Ui,
+    protocol: ProtocolId,
+    id: &str,
+    mute: ChatMute,
+    menu: LevelMenu,
+) -> Option<Intent> {
+    let in_protocol = mute == ChatMute::Protocol;
+    if in_protocol {
+        protocol_mute_item(ui, protocol);
+        if !menu.mentions_pass_mute {
+            return None;
+        }
+    }
+    // While the protocol mutes the chat, All lets through mentions only.
+    let now = if in_protocol {
+        menu.level.max(NotifyLevel::Mentions)
+    } else {
+        menu.level
+    };
+    ui.label(
+        RichText::new("Notifications")
+            .small()
+            .color(theme::palette(ui).text2),
+    );
+    theme::outline_choices(ui);
+    let mut chosen = None;
+    for (level, label, shows) in [
+        (NotifyLevel::All, "All messages", !in_protocol),
+        (
+            NotifyLevel::Mentions,
+            "Only mentions",
+            menu.offers_mentions || now == NotifyLevel::Mentions,
+        ),
+        (NotifyLevel::Nothing, "Nothing", true),
+    ] {
+        if shows && ui.radio(now == level, label).clicked() {
+            chosen = Some(level);
+        }
+    }
+    chosen.map(|level| Intent::SetNotifyLevel {
+        protocol,
+        conversation_id: id.to_owned(),
+        level: if level == now { menu.level } else { level },
+    })
 }
 
 /// A quiet round button with a painted icon, 36 px, with no fill until the
@@ -2370,10 +2448,10 @@ fn header_mute(
 ) -> Option<Intent> {
     let palette = theme::palette(ui);
     let what = if topic { "topic" } else { "chat" };
-    let intent = |muted| Intent::SetChatMute {
+    let intent = |level| Intent::SetNotifyLevel {
         protocol,
         conversation_id: id.to_owned(),
-        muted,
+        level,
     };
     match mute {
         ChatMute::None => {
@@ -2381,14 +2459,14 @@ fn header_mute(
             icon_button(ui, label, icons::bell, palette.text2)
                 .on_hover_text(format!("Mute {what}"))
                 .clicked()
-                .then(|| intent(true))
+                .then(|| intent(NotifyLevel::Nothing))
         }
         ChatMute::Here => {
             let label = if topic { "Unmute topic" } else { "Unmute" };
             icon_button(ui, label, icons::bell_off, palette.text)
                 .on_hover_text(format!("Unmute {what}"))
                 .clicked()
-                .then(|| intent(false))
+                .then(|| intent(NotifyLevel::All))
         }
         ChatMute::Protocol => {
             let name = protocol.display_name();
@@ -3872,7 +3950,7 @@ fn topic_list(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
             let protocol = topic.protocol;
             let mute_id = topic_mute_id(&topic.conversation_id, topic.topic);
             response.context_menu(|ui| {
-                if let Some(intent) = mute_control(ui, protocol, &mute_id, mute, "topic") {
+                if let Some(intent) = topic_mute_control(ui, protocol, &mute_id, mute) {
                     out.push(intent);
                     ui.close();
                 }
@@ -6782,6 +6860,7 @@ mod tests {
                     muted: false,
                     has_topics: false,
                     avatar: Default::default(),
+                    mentions_notify: false,
                 },
             });
         }

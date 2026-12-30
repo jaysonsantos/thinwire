@@ -71,6 +71,7 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: thinwire_protocol::MessageActions::NONE,
     typing: false,
     mentions: false,
+    finds_mentions: false,
     message_search: false,
     mark_read: true,
     calls: false,
@@ -942,6 +943,7 @@ mod tests {
             placeholder: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -968,6 +970,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         }
     }
 

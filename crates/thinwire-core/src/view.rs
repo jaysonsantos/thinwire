@@ -6,7 +6,7 @@ use thinwire_protocol::{ChatTopic, Conversation, ProtocolId, topic_mute_id};
 
 use crate::ThemeMode;
 use crate::clock::{Clock, ViewNow};
-use crate::mutes::ChatMute;
+use crate::mutes::{ChatMute, NotifyLevel};
 use crate::secrets::{Persistence, SecretStore};
 use crate::settings::Settings;
 use crate::state::Snapshot;
@@ -117,6 +117,25 @@ impl View<'_> {
             .chat_mutes()
             .contains(protocol, conversation_id);
         ChatMute::of(protocol_muted, muted_here)
+    }
+
+    /// Which messages of one chat notify, as the user chose in thinwire
+    /// (#486).
+    #[must_use]
+    pub fn notify_level(&self, protocol: ProtocolId, conversation_id: &str) -> NotifyLevel {
+        self.settings.chat_mutes().level(protocol, conversation_id)
+    }
+
+    /// The level "Only mentions" is a choice for this chat: a group of an
+    /// account whose adapter finds a mention of the user.
+    #[must_use]
+    pub fn offers_only_mentions(&self, row: &Conversation) -> bool {
+        row.is_group
+            && self
+                .state
+                .accounts
+                .iter()
+                .any(|account| account.caps.id == row.protocol && account.caps.finds_mentions)
     }
 
     /// The chats with unread messages that are not muted, in every

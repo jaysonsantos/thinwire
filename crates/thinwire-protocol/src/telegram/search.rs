@@ -65,6 +65,7 @@ mod tests {
             delivery: Delivery::Sent,
             sent_at: 1_700_000_000,
             topic: None,
+            mentions_me: false,
         }
     }
 

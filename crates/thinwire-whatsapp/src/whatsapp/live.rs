@@ -240,10 +240,15 @@ async fn build_bot(
     let mut builder = Bot::builder()
         .with_backend(backend)
         .with_device_props(device_props())
-        .on_event_for(INBOX_EVENTS, move |event, _client| {
+        .on_event_for(INBOX_EVENTS, move |event, client| {
             let callbacks = callbacks.clone();
             async move {
-                if let Some(link_event) = map_event(&event) {
+                let own: Vec<String> = [client.pn(), client.lid()]
+                    .into_iter()
+                    .flatten()
+                    .map(|jid| jid.to_non_ad().to_string())
+                    .collect();
+                if let Some(link_event) = map_event(&event, &own) {
                     callbacks.send(link_event);
                 }
                 if let Some(news) = super::live_call::news_of(&event) {
@@ -272,7 +277,9 @@ fn device_props() -> DevicePropsOverride {
     DevicePropsOverride::new().with_os(DEVICE_NAME)
 }
 
-fn map_event(event: &Event) -> Option<LinkEvent> {
+/// The event for the link. `own` has the JIDs of this account: its phone JID
+/// and its LID, with no device part.
+fn map_event(event: &Event, own: &[String]) -> Option<LinkEvent> {
     Some(match event {
         Event::PairingQrCode(qr) => LinkEvent::Qr(RedactedPairingSecret::new(qr.code.clone())),
         Event::PairingCode(code) => {
@@ -356,6 +363,7 @@ fn map_event(event: &Event) -> Option<LinkEvent> {
                         quote: quote_of(&inbound.message),
                         mentions: mentions_of(&inbound.message),
                         link: link_of(&inbound.message),
+                        mentions_me: !info.source.is_from_me && mentions_own(&inbound.message, own),
                     })
                 })
                 .collect(),
@@ -497,6 +505,7 @@ fn map_history_message(chat_jid: &str, info: &wa::WebMessageInfo) -> Option<WaMe
             .map(mentions_of)
             .unwrap_or_default(),
         link: info.message.as_option().and_then(link_of),
+        mentions_me: false,
     })
 }
 
@@ -538,10 +547,7 @@ fn quote_of(message: &wa::Message) -> Option<Quote> {
             .participant
             .as_deref()
             .and_then(non_empty)
-            .map(|jid| {
-                jid.parse::<Jid>()
-                    .map_or(jid, |parsed| parsed.to_non_ad().to_string())
-            }),
+            .map(|jid| without_device(&jid)),
         text: body_of(quoted)?,
     })
 }
@@ -583,6 +589,26 @@ fn link_of(message: &wa::Message) -> Option<Link> {
         thumbnail,
         video: text.preview_type == Some(PreviewType::VIDEO),
     })
+}
+
+/// `jid` with no device part. A text that is no JID stays as it is.
+fn without_device(jid: &str) -> String {
+    jid.parse::<Jid>()
+        .map_or_else(|_| jid.to_owned(), |parsed| parsed.to_non_ad().to_string())
+}
+
+/// `message` mentions this account, or replies to a message of it (#503).
+/// `own` is the same list as in [`map_event`].
+fn mentions_own(message: &wa::Message, own: &[String]) -> bool {
+    let is_own = |jid: &str| own.contains(&without_device(jid.trim()));
+    let replied = message.context_info().is_some_and(|context| {
+        context
+            .stanza_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+            && context.participant.as_deref().is_some_and(is_own)
+    });
+    replied || mentions_of(message).iter().any(|jid| is_own(jid))
 }
 
 /// The JIDs that `message` mentions. An empty or repeated JID is left out.
@@ -1665,6 +1691,55 @@ mod tests {
         let mut plain = wa::Message::default();
         plain.conversation = Some("https://example.com".into());
         assert!(link_of(&plain).is_none());
+    }
+
+    /// #503: a mention can have the phone JID or the LID of this account,
+    /// with or without a device part.
+    #[test]
+    fn a_mention_of_this_account_and_a_reply_to_it_are_found() {
+        use whatsapp_rust::waproto::protobuf::MessageField;
+
+        let own = [
+            "5511999990000@s.whatsapp.net".to_owned(),
+            "223853863252019@lid".to_owned(),
+        ];
+        let with = |edit: &dyn Fn(&mut wa::ContextInfo)| {
+            let mut context = wa::ContextInfo::default();
+            edit(&mut context);
+            let mut text = wa::message::ExtendedTextMessage::default();
+            text.text = Some("hi".into());
+            text.context_info = MessageField::some(context);
+            let mut message = wa::Message::default();
+            message.extended_text_message = MessageField::some(text);
+            message
+        };
+        let mention = |jid: &str| {
+            let jid = jid.to_owned();
+            with(&move |context| context.mentioned_jid = vec!["1@lid".into(), jid.clone()])
+        };
+        assert!(mentions_own(&mention("5511999990000@s.whatsapp.net"), &own));
+        assert!(mentions_own(&mention("223853863252019@lid"), &own));
+        assert!(mentions_own(&mention("223853863252019:7@lid"), &own));
+        assert!(!mentions_own(
+            &mention("223853863252019@s.whatsapp.net"),
+            &own
+        ));
+        assert!(!mentions_own(&mention("2@lid"), &own));
+        assert!(!mentions_own(&mention("2@lid"), &[]), "own JIDs not known");
+
+        let reply = |author: &str| {
+            let author = author.to_owned();
+            with(&move |context| {
+                context.stanza_id = Some("3EB0OLD".into());
+                context.participant = Some(author.clone());
+            })
+        };
+        assert!(mentions_own(&reply("5511999990000:3@s.whatsapp.net"), &own));
+        assert!(mentions_own(&reply("223853863252019@lid"), &own));
+        assert!(!mentions_own(&reply("2@lid"), &own));
+        let mut plain = wa::Message::default();
+        plain.conversation = Some("@223853863252019".into());
+        assert!(!mentions_own(&plain, &own));
     }
 
     #[test]

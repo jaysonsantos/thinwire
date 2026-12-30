@@ -9993,6 +9993,7 @@ pub mod test_support {
             muted: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -11651,6 +11652,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         }
     }
 
@@ -11871,6 +11873,7 @@ mod tests {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         });
         snapshot.select_conversation("telegram:1".into());
@@ -13421,6 +13424,7 @@ mod tests {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         });
         snapshot.select_conversation("telegram:1".into());
@@ -13607,6 +13611,7 @@ mod tests {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         });
         snapshot.select_conversation("telegram:1".into());
@@ -13689,6 +13694,7 @@ mod tests {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         });
         snapshot.select_conversation("telegram:1".into());
@@ -13747,6 +13753,7 @@ mod tests {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         });
         snapshot.select_conversation("telegram:1".into());
@@ -14400,7 +14407,7 @@ mod tests {
         mutes.set(
             ProtocolId::Telegram,
             &topic_mute_id("telegram:9", MessageTopic::Forum(3)),
-            true,
+            crate::NotifyLevel::Nothing,
         );
         let row = snapshot
             .conversation(ProtocolId::Telegram, "telegram:9")
@@ -14649,7 +14656,7 @@ mod tests {
         mutes.set(
             ProtocolId::Telegram,
             &topic_mute_id("telegram:9", MessageTopic::Forum(2)),
-            true,
+            crate::NotifyLevel::Nothing,
         );
         assert_eq!(
             snapshot.account_display_unread(ProtocolId::Telegram, &mutes),
@@ -15093,6 +15100,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: None,
+            mentions_me: false,
         }
     }
 
@@ -15163,7 +15171,11 @@ mod tests {
                 .conversation(ProtocolId::Telegram, "telegram:2")
                 .is_some_and(|row| row.muted)
         );
-        mutes.set(ProtocolId::Telegram, "telegram:3", true);
+        mutes.set(
+            ProtocolId::Telegram,
+            "telegram:3",
+            crate::NotifyLevel::Nothing,
+        );
         assert_eq!(
             snapshot.unread_total(&mutes),
             1,
@@ -15874,6 +15886,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         snapshot.apply(AdapterEvent::OlderHistoryLoaded {
@@ -15918,6 +15931,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         assert_eq!(snapshot.older_state(), OlderState::Idle);
@@ -15947,6 +15961,7 @@ mod tests {
                 placeholder: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         });
         assert_eq!(snapshot.unread_for(ProtocolId::Signal), 1);
@@ -15971,6 +15986,7 @@ mod tests {
                 placeholder: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         });
         assert_eq!(snapshot.unread_for(ProtocolId::Signal), 0);
@@ -17279,6 +17295,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         snapshot.select_conversation("ada".into());
@@ -17402,6 +17419,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         snapshot.select_conversation("ada".into());
@@ -17506,6 +17524,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         };
         snapshot.apply(AdapterEvent::ConversationUpsert {
             conversation: conversation.clone(),
@@ -17614,6 +17633,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         };
         snapshot.apply(AdapterEvent::ConversationUpsert {
             conversation: previous,
@@ -17681,6 +17701,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Bea")),
+                mentions_me: false,
             },
         });
 
@@ -17881,6 +17902,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         snapshot.pane.protocol = ProtocolId::Signal;
@@ -17939,6 +17961,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         };
         let pages = [
             [(base + 4, "e"), (base + 5, "f")],
@@ -18061,6 +18084,7 @@ mod tests {
                     keyboard: None,
                     link_preview: None,
                     sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                    mentions_me: false,
                 },
             });
         }
@@ -18112,6 +18136,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         snapshot.pane.protocol = ProtocolId::Signal;
@@ -18200,6 +18225,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         snapshot.select_retained_signal(1);
@@ -18346,6 +18372,7 @@ mod tests {
                     keyboard: None,
                     link_preview: None,
                     sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                    mentions_me: false,
                 },
             });
             snapshot.apply(AdapterEvent::Status {
@@ -18468,6 +18495,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         snapshot.select_retained_signal(1);
@@ -18654,6 +18682,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         snapshot.select_retained_signal(1);
@@ -18987,6 +19016,7 @@ mod tests {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         };
         // A row before Ready is from a cancelled or ended client: dropped.
@@ -19458,6 +19488,7 @@ mod tests {
             muted: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -19577,6 +19608,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("worker")),
+                mentions_me: false,
             },
         });
         assert_eq!(
@@ -19633,6 +19665,7 @@ mod tests {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         });
         snapshot
@@ -19832,6 +19865,7 @@ mod tests {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         });
         snapshot.apply(AdapterEvent::ConversationUpsert {
@@ -19850,6 +19884,7 @@ mod tests {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         });
         let ids: Vec<_> = snapshot
@@ -19901,6 +19936,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         snapshot.apply(AdapterEvent::MessageReceived {
@@ -19926,6 +19962,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         snapshot.apply(AdapterEvent::MessageReceived {
@@ -19951,6 +19988,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         let bodies: Vec<_> = snapshot
@@ -19985,6 +20023,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: None,
+                mentions_me: false,
             },
         });
         snapshot.apply(AdapterEvent::MessageBody {
@@ -20034,6 +20073,7 @@ mod tests {
                     keyboard: None,
                     link_preview: None,
                     sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                    mentions_me: false,
                 },
             });
         }
@@ -20076,6 +20116,7 @@ mod tests {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         });
         snapshot.apply(AdapterEvent::MessageReceived {
@@ -20101,6 +20142,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         let _ = snapshot.take_commands();
@@ -20297,6 +20339,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+                mentions_me: false,
             },
         });
         snapshot.apply(AdapterEvent::ChatListLoaded {
@@ -20585,6 +20628,7 @@ mod tests {
                     keyboard: None,
                     link_preview: None,
                     sender_id: Some(thinwire_protocol::UserId::new("Ana")),
+                    mentions_me: false,
                 },
             });
             snapshot.apply(AdapterEvent::HistoryLoaded {
@@ -20673,6 +20717,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: None,
+                mentions_me: false,
             },
         });
         snapshot.apply(AdapterEvent::MessageDelivery {
@@ -20708,6 +20753,7 @@ mod tests {
             muted: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -21620,6 +21666,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: None,
+                mentions_me: false,
             },
         });
         snapshot.take_commands();
@@ -21675,6 +21722,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: None,
+                mentions_me: false,
             },
         });
         snapshot.take_commands();
@@ -22236,6 +22284,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: None,
+                mentions_me: false,
             },
         });
         snapshot.retry_send("discord:pending:2:1");
@@ -22314,6 +22363,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: None,
+                mentions_me: false,
             },
         });
         snapshot.retry_send("discord:row-b");
@@ -23484,6 +23534,7 @@ mod tests {
                 keyboard: None,
                 link_preview: None,
                 sender_id: None,
+                mentions_me: false,
             },
         });
         snapshot.retry_send("slack:C1:m1");
@@ -23550,6 +23601,7 @@ mod tests {
             muted: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -23576,6 +23628,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         }
     }
 

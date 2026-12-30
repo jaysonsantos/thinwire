@@ -64,6 +64,7 @@ impl InboxChannel {
             placeholder: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 }
@@ -309,6 +310,7 @@ pub(crate) fn chat_message(
         keyboard: None,
         link_preview: None,
         sender_id: (message.author_id != bot_id).then(|| author(message).id),
+        mentions_me: false,
     }
 }
 

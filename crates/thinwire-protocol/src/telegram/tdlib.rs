@@ -16,7 +16,7 @@ use super::credentials::{TelegramApiSource, parse_resolved_api_id, require_resol
 use super::data_dir;
 use super::inbox::{
     self, ChatDirectory, ChatEffect, ChatMute, ChatSeed, InboxMessage, MessageParty, MuteScope,
-    NameBook, OlderHistory, OlderStep, PageOutcome,
+    NameBook, OlderHistory, OlderStep, PageOutcome, ScopeMute,
 };
 use super::lifecycle::{
     CloseKind, ClosingFlag, DoneFlag, LateReady, LoginEvents, WorkerSlots, all_done, close_kind,
@@ -2068,10 +2068,13 @@ async fn apply_chat_update(
             live.publish(events, emit, effect);
         }
         tdlib_rs::enums::Update::ScopeNotificationSettings(update) => {
-            let muted = update.notification_settings.mute_for > 0;
+            let mute = ScopeMute {
+                muted: update.notification_settings.mute_for > 0,
+                mentions_off: update.notification_settings.disable_mention_notifications,
+            };
             let effects = live
                 .directory
-                .set_scope_mute(mute_scope(&update.scope), muted);
+                .set_scope_mute(mute_scope(&update.scope), mute);
             for effect in effects {
                 live.publish(events, emit, Some(effect));
             }
@@ -2745,6 +2748,7 @@ async fn search_messages(
                 sent_at: i64::from(message.date),
                 delivery: Delivery::Sent,
                 topic,
+                mentions_me: false,
             },
             &text,
         ));
@@ -2989,6 +2993,8 @@ fn chat_mute(settings: &tdlib_rs::types::ChatNotificationSettings) -> ChatMute {
     ChatMute {
         use_default: settings.use_default_mute_for,
         mute_for: settings.mute_for,
+        use_default_mentions: settings.use_default_disable_mention_notifications,
+        mentions_off: settings.disable_mention_notifications,
     }
 }
 
@@ -3059,6 +3065,7 @@ fn emit_mapped_message_as(
             live.directory.last_read_outbox(message.chat_id),
         ),
         topic: chat_topic(&live.directory, message.chat_id, message.topic_id.as_ref()),
+        mentions_me: message.contains_unread_mention && !message.is_outgoing,
     });
     let mut mapped = ChatMessage { arrival, ..mapped };
     mapped.links = media.links;

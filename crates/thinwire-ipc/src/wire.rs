@@ -41,7 +41,8 @@ use crate::SecretText;
 /// Version 20 moves the sender names from [`WireMessage`] and [`WireQuote`]
 /// to [`WireUser::name`], and adds [`WireEvent::ConversationMoved`].
 /// Version 21 adds [`WireCommand::LoadChatPicture`].
-pub const PROTOCOL_VERSION: u32 = 21;
+/// Version 22 adds [`WireMessage::mentions_me`].
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// One unreadable stretch on a history page.
 ///
@@ -472,6 +473,10 @@ pub struct WireMessage {
     /// Absent for a message of this account (version 19).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_id: Option<String>,
+    /// The message mentions this account, or replies to a message of it
+    /// (version 22).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mentions_me: bool,
 }
 
 /// An account that sends messages: a person or a bot. `Debug` shows no
@@ -1009,6 +1014,7 @@ mod tests {
             mentions: Vec::new(),
             link_preview: None,
             sender_id: Some("Ana".into()),
+            mentions_me: false,
         }
     }
 

@@ -19,6 +19,7 @@ pub const SLACK_SECRET_APP_TOKEN: &str = "slack.app_token";
 pub const SLACK_SECRET_BOT_TOKEN: &str = "slack.bot_token";
 pub const SLACK_SECRET_TEAM_ID: &str = "slack.team_id";
 pub const SLACK_SECRET_APP_ID: &str = "slack.app_id";
+pub const SLACK_SECRET_INSTALLER_ID: &str = "slack.installer_id";
 pub const SLACK_SECRET_OAUTH_CODE: &str = "slack.oauth_code";
 pub const SLACK_SECRET_OAUTH_STATE: &str = "slack.oauth_state";
 
@@ -34,30 +35,35 @@ pub enum SlackSecretKey {
     TeamId,
     /// Slack app id (`A…`) from the install. Not the client id.
     AppId,
+    /// Slack member id (`U…`) of the person who installed the app. An
+    /// install from before #506 has none.
+    InstallerId,
     OAuthCode,
     OAuthState,
 }
 
 impl SlackSecretKey {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ClientId,
         Self::ClientSecret,
         Self::AppToken,
         Self::BotToken,
         Self::TeamId,
         Self::AppId,
+        Self::InstallerId,
         Self::OAuthCode,
         Self::OAuthState,
     ];
 
     /// Keys that may be flushed to the OS keychain.
-    pub const PERSISTENT: [Self; 6] = [
+    pub const PERSISTENT: [Self; 7] = [
         Self::ClientId,
         Self::ClientSecret,
         Self::AppToken,
         Self::BotToken,
         Self::TeamId,
         Self::AppId,
+        Self::InstallerId,
     ];
 
     /// Keys that stay in the process map only.
@@ -72,6 +78,7 @@ impl SlackSecretKey {
             Self::BotToken => SLACK_SECRET_BOT_TOKEN,
             Self::TeamId => SLACK_SECRET_TEAM_ID,
             Self::AppId => SLACK_SECRET_APP_ID,
+            Self::InstallerId => SLACK_SECRET_INSTALLER_ID,
             Self::OAuthCode => SLACK_SECRET_OAUTH_CODE,
             Self::OAuthState => SLACK_SECRET_OAUTH_STATE,
         }
@@ -87,6 +94,7 @@ impl SlackSecretKey {
                 | Self::BotToken
                 | Self::TeamId
                 | Self::AppId
+                | Self::InstallerId
         )
     }
 }
@@ -100,6 +108,7 @@ impl fmt::Debug for SlackSecretKey {
             Self::BotToken => "BotToken",
             Self::TeamId => "TeamId",
             Self::AppId => "AppId",
+            Self::InstallerId => "InstallerId",
             Self::OAuthCode => "OAuthCode",
             Self::OAuthState => "OAuthState",
         })
@@ -175,7 +184,7 @@ mod tests {
         for key in SlackSecretKey::EPHEMERAL {
             assert!(!key.persist_to_os(), "{key:?}");
         }
-        assert_eq!(SlackSecretKey::ALL.len(), 8);
+        assert_eq!(SlackSecretKey::ALL.len(), 9);
         assert!(SlackSecretKey::BotToken.persist_to_os());
         assert!(!SlackSecretKey::OAuthCode.persist_to_os());
         let accounts: Vec<_> = SlackSecretKey::ALL

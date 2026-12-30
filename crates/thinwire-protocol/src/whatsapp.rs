@@ -35,6 +35,7 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: crate::MessageActions::NONE,
     typing: false,
     mentions: false,
+    finds_mentions: true,
     message_search: false,
     mark_read: true,
     calls: false,
@@ -67,6 +68,7 @@ const HELPER_CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     // The helper has no typing yet (#524).
     typing: false,
     mentions: false,
+    finds_mentions: true,
     message_search: false,
     mark_read: true,
     calls: false,

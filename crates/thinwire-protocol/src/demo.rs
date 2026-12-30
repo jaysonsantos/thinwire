@@ -401,6 +401,7 @@ impl DemoAdapter {
                     keyboard: None,
                     link_preview: None,
                     sender_id: None,
+                    mentions_me: false,
                 },
             },
         );
@@ -633,6 +634,7 @@ mod tests {
             placeholder: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -659,6 +661,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(crate::UserId::new("Demo")),
+            mentions_me: false,
         }
     }
 

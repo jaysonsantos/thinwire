@@ -275,14 +275,14 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
                 .send_keyboard_text(protocol, &conversation_id, &text),
             Intent::CloseButtonNotice => state.snapshot.close_button_notice(),
             Intent::SeenNewest => state.snapshot.see_newest(),
-            Intent::SetChatMute {
+            Intent::SetNotifyLevel {
                 protocol,
                 conversation_id,
-                muted,
+                level,
             } => {
                 state
                     .settings
-                    .set_chat_muted(protocol, &conversation_id, muted);
+                    .set_notify_level(protocol, &conversation_id, level);
             }
             _ => {}
         }
@@ -1031,6 +1031,68 @@ fn the_row_menu_marks_a_chat_read() {
     );
 }
 
+/// #486: the menu of a group row has the three levels. A chat with one
+/// person has no "Only mentions". In a chat that Telegram mutes, the menu
+/// still has a choice when Telegram lets mentions through.
+#[test]
+fn the_row_menu_sets_the_notification_level() {
+    use egui::accesskit::Role::{Button, RadioButton};
+    use thinwire_core::NotifyLevel;
+
+    let mut state = InboxUi::ready();
+    for (id, title, muted) in [(3, "Club", false), (4, "Team", true)] {
+        let mut group = telegram_chat(id, title, 1);
+        group.is_group = true;
+        group.muted = muted;
+        group.mentions_notify = muted;
+        state.snapshot.apply(AdapterEvent::ConversationUpsert {
+            conversation: group,
+        });
+    }
+    let mut harness = harness(state);
+    harness.run();
+    let level = |harness: &Harness<'_, InboxUi>, id: &str| {
+        let mutes = harness.state().settings.chat_mutes();
+        mutes.level(ProtocolId::Telegram, id)
+    };
+
+    harness
+        .get_by_role_and_label(Button, "Bob")
+        .click_secondary();
+    harness.run();
+    harness.get_by_role_and_label(RadioButton, "All messages");
+    assert!(harness.query_by_label("Only mentions").is_none());
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+
+    harness
+        .get_by_role_and_label(Button, "Club")
+        .click_secondary();
+    harness.run();
+    harness
+        .get_by_role_and_label(RadioButton, "Only mentions")
+        .click();
+    harness.run();
+    assert_eq!(level(&harness, "telegram:3"), NotifyLevel::Mentions);
+    assert!(
+        harness.query_by_label("Only mentions").is_none(),
+        "the menu closes"
+    );
+    harness.get_by_role_and_label(Button, "Club");
+
+    harness
+        .get_by_role_and_label(Button, "Team, muted")
+        .click_secondary();
+    harness.run();
+    harness.get_by_role_and_label(Button, "Muted in Telegram");
+    assert!(harness.query_by_label("All messages").is_none());
+    harness
+        .get_by_role_and_label(RadioButton, "Nothing")
+        .click();
+    harness.run();
+    assert_eq!(level(&harness, "telegram:4"), NotifyLevel::Nothing);
+}
+
 /// #153: a right click on a row mutes that chat. A chat muted in the
 /// protocol shows a disabled "Muted in Telegram": only Telegram unmutes it.
 #[test]
@@ -1048,7 +1110,7 @@ fn the_row_menu_mutes_a_chat_and_a_protocol_mute_wins() {
         .click_secondary();
     harness.run();
     harness
-        .get_by_role_and_label(egui::accesskit::Role::Button, "Mute chat")
+        .get_by_role_and_label(egui::accesskit::Role::RadioButton, "Nothing")
         .click();
     harness.run();
     assert!(
@@ -1270,6 +1332,7 @@ fn chat_message(id: &str, body: &str, sent_at: i64) -> ChatMessage {
         keyboard: None,
         link_preview: None,
         sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+        mentions_me: false,
     }
 }
 

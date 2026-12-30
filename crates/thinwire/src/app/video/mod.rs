@@ -491,6 +491,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         }
     }
 

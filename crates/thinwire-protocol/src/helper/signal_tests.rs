@@ -63,6 +63,7 @@ const fn caps(protocol: ProtocolId) -> ProtocolCapabilities {
         message_actions: crate::MessageActions::NONE,
         typing: false,
         mentions: false,
+        finds_mentions: false,
         message_search: false,
         mark_read: false,
         calls: false,
@@ -169,6 +170,7 @@ impl FakeClient {
             muted: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -267,6 +269,7 @@ impl ProtocolAdapter for FakeClient {
                         keyboard: None,
                         link_preview: None,
                         sender_id: None,
+                        mentions_me: false,
                     },
                 );
                 emit_send_accepted(events, protocol, conversation_id, request);

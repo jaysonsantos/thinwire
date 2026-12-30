@@ -26,6 +26,7 @@ pub(crate) const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: crate::MessageActions::NONE,
     typing: false,
     mentions: false,
+    finds_mentions: false,
     message_search: false,
     mark_read: false,
     calls: false,
@@ -93,6 +94,7 @@ impl ProtocolAdapter for FakeAdapter {
                         muted: false,
                         has_topics: false,
                         avatar: Default::default(),
+                        mentions_notify: false,
                     },
                 );
                 let sender = User::named(UserId::new("worker"), "worker");
@@ -121,6 +123,7 @@ impl ProtocolAdapter for FakeAdapter {
                         keyboard: None,
                         link_preview: None,
                         sender_id: Some(sender.id),
+                        mentions_me: false,
                     },
                 );
                 Ok(())

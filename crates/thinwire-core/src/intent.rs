@@ -220,12 +220,13 @@ pub enum Intent {
     /// in the recent emoji. The reaction is a separate [`Self::React`]. Disk
     /// I/O runs off the caller thread.
     UseEmoji(String),
-    /// Mute or unmute one chat in thinwire (#153). A protocol mute wins:
-    /// an unmute here never unmutes it. Disk I/O runs off the caller thread.
-    SetChatMute {
+    /// Which messages of one chat, or of one topic, notify (#153, #486). A
+    /// protocol mute wins: no level here unmutes it. Disk I/O runs off the
+    /// caller thread.
+    SetNotifyLevel {
         protocol: ProtocolId,
         conversation_id: String,
-        muted: bool,
+        level: crate::NotifyLevel,
     },
     /// When photos and videos download with no click (Settings > Chats).
     /// Disk I/O runs off the caller thread.

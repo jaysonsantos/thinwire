@@ -1,16 +1,19 @@
-//! Chats muted in thinwire (#153), for every protocol.
+//! The notification level of each chat in thinwire (#153, #486), for every
+//! protocol.
 //!
 //! A protocol mute comes from the adapter (`Conversation::muted`). Slack,
 //! Discord, and Signal cannot read the user's mute, so thinwire keeps its
-//! own set here. The notification rules treat both the same, and a protocol
-//! mute wins: a thinwire unmute never unmutes it.
+//! own levels here. A chat with the level [`NotifyLevel::Nothing`] is muted
+//! in thinwire. A protocol mute wins: no thinwire level unmutes it.
 //!
-//! The set is stored in `<data dir>/thinwire/muted_chats`, one
-//! `<protocol> <conversation_id>` per line, with mode 0600 on Unix. A chat
-//! id can hold personal data (a WhatsApp id holds a phone number), so the
-//! file is not in the config dir, and no log line names an id.
+//! The levels are stored in `<data dir>/thinwire/muted_chats`, with mode
+//! 0600 on Unix. A muted chat is the line `<protocol> <conversation_id>`,
+//! as before the levels, and a chat with only mentions is the same line
+//! after `mentions `. A chat id can hold personal data (a WhatsApp id holds
+//! a phone number), so the file is not in the config dir, and no log line
+//! names an id.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,10 +27,27 @@ use crate::settings::PersistJob;
 const FILE_NAME: &str = "muted_chats";
 
 /// The first line of the file. A line that starts with `#` is skipped.
-const HEADER: &str = "# Chats muted in thinwire. One '<protocol> <conversation_id>' per line.";
+const HEADER: &str = "# Chats muted in thinwire. One '<protocol> <conversation_id>' per line. 'mentions' before it: only mentions notify.";
 
-/// Muted chat ids of each protocol.
-type Chats = HashMap<ProtocolId, HashSet<String>>;
+/// The first word of a line for a chat with [`NotifyLevel::Mentions`]. It is
+/// no protocol name, so an older version skips the line.
+const MENTIONS_WORD: &str = "mentions ";
+
+/// The level of each chat that does not have [`NotifyLevel::All`].
+type Chats = HashMap<ProtocolId, HashMap<String, NotifyLevel>>;
+
+/// Which new messages of one chat notify: the choice of the user in thinwire
+/// (#486). A later value lets fewer messages through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum NotifyLevel {
+    /// Every message.
+    #[default]
+    All,
+    /// Only a message with `ChatMessage::mentions_me`.
+    Mentions,
+    /// No message: the chat is muted in thinwire (#153).
+    Nothing,
+}
 
 /// The mute of one chat, as the view shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +81,7 @@ impl ChatMute {
     }
 }
 
-/// The chats muted in thinwire, and the queued write of the file.
+/// The level of each chat in thinwire, and the queued write of the file.
 #[derive(Debug, Clone)]
 pub struct ChatMutes {
     chats: Chats,
@@ -127,39 +147,51 @@ impl ChatMutes {
         }
     }
 
-    /// The chat is muted in thinwire.
+    /// The chat is muted in thinwire: its level is [`NotifyLevel::Nothing`].
     #[must_use]
     pub fn contains(&self, protocol: ProtocolId, conversation_id: &str) -> bool {
-        self.chats
-            .get(&protocol)
-            .is_some_and(|ids| ids.contains(conversation_id))
+        self.level(protocol, conversation_id) == NotifyLevel::Nothing
     }
 
-    /// Mute or unmute a chat. Returns `true` when the set changed. A disk
+    /// The level of a chat. A chat with no saved level has
+    /// [`NotifyLevel::All`].
+    #[must_use]
+    pub fn level(&self, protocol: ProtocolId, conversation_id: &str) -> NotifyLevel {
+        self.chats
+            .get(&protocol)
+            .and_then(|chats| chats.get(conversation_id))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Set the level of a chat. Returns `true` when it changed. A disk
     /// write is queued.
-    pub fn set(&mut self, protocol: ProtocolId, conversation_id: &str, muted: bool) -> bool {
-        let changed = if muted {
-            self.chats
-                .entry(protocol)
-                .or_default()
-                .insert(conversation_id.to_owned())
-        } else {
-            self.chats
-                .get_mut(&protocol)
-                .is_some_and(|ids| ids.remove(conversation_id))
-        };
+    pub fn set(&mut self, protocol: ProtocolId, conversation_id: &str, level: NotifyLevel) -> bool {
+        let changed = self.level(protocol, conversation_id) != level;
+        if changed {
+            let chats = self.chats.entry(protocol).or_default();
+            if level == NotifyLevel::All {
+                chats.remove(conversation_id);
+            } else {
+                chats.insert(conversation_id.to_owned(), level);
+            }
+        }
         self.persist_pending |= changed;
         changed
     }
 
-    /// The chat `from` has the id `to` now: its mute goes with it.
+    /// The chat `from` has the id `to` now: its level goes with it. When
+    /// both have a level, the quieter one stays.
     pub fn move_chat(&mut self, protocol: ProtocolId, from: &str, to: &str) {
-        if from != to && self.set(protocol, from, false) {
-            self.set(protocol, to, true);
+        if from == to {
+            return;
         }
+        let level = self.level(protocol, from).max(self.level(protocol, to));
+        self.set(protocol, from, NotifyLevel::All);
+        self.set(protocol, to, level);
     }
 
-    /// Drop every mute of `protocol`: its account ended for good (#153
+    /// Drop every level of `protocol`: its account ended for good (#153
     /// review). A disk write is queued when one was set.
     pub fn forget(&mut self, protocol: ProtocolId) {
         let changed = self
@@ -199,8 +231,9 @@ fn protocol_of(key_text: &str) -> Option<ProtocolId> {
     ProtocolId::from_key(key_text)
 }
 
-/// The mutes in the file. A line that is empty, a comment, not UTF-8, or
-/// not `<known protocol> <id>` is skipped. One bad byte skips its line
+/// The levels in the file. A line that is empty, a comment, not UTF-8, or
+/// not `<known protocol> <id>`, with or without `mentions ` before it, is
+/// skipped. One bad byte skips its line
 /// only. Only a count goes to the log.
 fn parse(contents: &[u8]) -> Chats {
     let mut skipped = 0_usize;
@@ -210,17 +243,19 @@ fn parse(contents: &[u8]) -> Chats {
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
         .filter(|line| !line.trim_ascii().is_empty() && !line.starts_with(b"#"))
         .filter_map(|line| {
-            let parsed = std::str::from_utf8(line)
-                .ok()
-                .and_then(|line| line.split_once(' '))
-                .and_then(|(protocol, id)| Some((protocol_of(protocol)?, id)))
-                .filter(|(_, id)| !id.is_empty())
-                .map(|(protocol, id)| (protocol, id.to_owned()));
+            let parsed = std::str::from_utf8(line).ok().and_then(|line| {
+                let (level, chat) = match line.strip_prefix(MENTIONS_WORD) {
+                    Some(chat) => (NotifyLevel::Mentions, chat),
+                    None => (NotifyLevel::Nothing, line),
+                };
+                let (protocol, id) = chat.split_once(' ')?;
+                (!id.is_empty()).then_some((protocol_of(protocol)?, id.to_owned(), level))
+            });
             skipped += usize::from(parsed.is_none());
             parsed
         });
-    for (protocol, id) in lines {
-        chats.entry(protocol).or_default().insert(id);
+    for (protocol, id, level) in lines {
+        chats.entry(protocol).or_default().insert(id, level);
     }
     if skipped > 0 {
         tracing::warn!(skipped, "muted chats: bad lines were skipped");
@@ -228,8 +263,8 @@ fn parse(contents: &[u8]) -> Chats {
     chats
 }
 
-/// The file text, sorted. An id with a line break stays muted in memory
-/// only: it cannot be one line.
+/// The file text, sorted. The level of an id with a line break stays in
+/// memory only: it cannot be one line.
 fn render(chats: &Chats) -> String {
     let mut text = format!("{HEADER}\n");
     let mut accounts: Vec<ProtocolId> = chats.keys().copied().collect();
@@ -244,10 +279,13 @@ fn render(chats: &Chats) -> String {
         let Some(ids) = chats.get(&protocol) else {
             continue;
         };
-        let sorted: BTreeSet<&String> = ids.iter().collect();
-        for id in sorted {
-            if id.contains(['\n', '\r']) {
+        let sorted: BTreeMap<&String, &NotifyLevel> = ids.iter().collect();
+        for (id, level) in sorted {
+            if id.contains(['\n', '\r']) || *level == NotifyLevel::All {
                 continue;
+            }
+            if *level == NotifyLevel::Mentions {
+                text.push_str(MENTIONS_WORD);
             }
             text.push_str(&key(protocol));
             text.push(' ');
@@ -344,8 +382,8 @@ mod tests {
         let second =
             ProtocolId::account(thinwire_protocol::ProtocolKind::Telegram, 1).expect("slot");
         let mut mutes = ChatMutes::load_from(path.clone());
-        assert!(mutes.set(second, "telegram:1", true));
-        assert!(mutes.set(ProtocolId::Telegram, "telegram:2", true));
+        assert!(mutes.set(second, "telegram:1", NotifyLevel::Nothing));
+        assert!(mutes.set(ProtocolId::Telegram, "telegram:2", NotifyLevel::Nothing));
         mutes.take_persist_job().expect("a write").run();
         let text = fs::read_to_string(&path).expect("file");
         assert!(
@@ -371,10 +409,10 @@ mod tests {
             (ProtocolId::Discord, "discord:1 2"),
         ];
         for (protocol, id) in ids {
-            assert!(mutes.set(protocol, id, true));
+            assert!(mutes.set(protocol, id, NotifyLevel::Nothing));
         }
         assert!(
-            !mutes.set(ProtocolId::Slack, "slack:T1:C1", true),
+            !mutes.set(ProtocolId::Slack, "slack:T1:C1", NotifyLevel::Nothing),
             "no change"
         );
         mutes.take_persist_job().expect("a write").run();
@@ -407,7 +445,7 @@ mod tests {
         assert!(loaded.set(
             ProtocolId::WhatsApp,
             "whatsapp:4915550100@s.whatsapp.net",
-            false
+            NotifyLevel::All
         ));
         loaded.take_persist_job().expect("a write").run();
         let again = ChatMutes::load_from(path);
@@ -440,7 +478,7 @@ mod tests {
         let mut mutes = ChatMutes::load_from(path.clone());
         assert!(mutes.contains(ProtocolId::Telegram, "telegram:1"));
         assert!(mutes.contains(ProtocolId::Slack, "slack:C1"));
-        assert!(mutes.set(ProtocolId::Discord, "discord:9", true));
+        assert!(mutes.set(ProtocolId::Discord, "discord:9", NotifyLevel::Nothing));
         mutes.take_persist_job().expect("a write").run();
         let again = ChatMutes::load_from(path);
         assert!(again.contains(ProtocolId::Telegram, "telegram:1"));
@@ -456,7 +494,7 @@ mod tests {
         let path = temp_file("unreadable");
         fs::create_dir_all(&path).expect("dir");
         let mut mutes = ChatMutes::load_from(path.clone());
-        assert!(mutes.set(ProtocolId::Telegram, "telegram:1", true));
+        assert!(mutes.set(ProtocolId::Telegram, "telegram:1", NotifyLevel::Nothing));
         assert!(mutes.contains(ProtocolId::Telegram, "telegram:1"));
         assert!(mutes.take_persist_job().is_none(), "no write");
         assert!(path.is_dir(), "the path is not replaced");
@@ -466,8 +504,8 @@ mod tests {
     #[test]
     fn forget_drops_one_protocol_and_queues_a_write() {
         let mut mutes = ChatMutes::load_from(temp_file("forget"));
-        mutes.set(ProtocolId::Telegram, "telegram:1", true);
-        mutes.set(ProtocolId::Slack, "slack:C1", true);
+        mutes.set(ProtocolId::Telegram, "telegram:1", NotifyLevel::Nothing);
+        mutes.set(ProtocolId::Slack, "slack:C1", NotifyLevel::Nothing);
         let _ = mutes.take_persist_job();
         mutes.forget(ProtocolId::Telegram);
         assert!(!mutes.contains(ProtocolId::Telegram, "telegram:1"));
@@ -477,12 +515,71 @@ mod tests {
         assert!(mutes.take_persist_job().is_none(), "nothing to drop");
     }
 
+    /// #486: a level stays after a restart, and a file from before the
+    /// levels keeps its mutes.
+    #[test]
+    fn levels_round_trip_and_an_old_file_keeps_its_mutes() {
+        let path = temp_file("levels");
+        fs::create_dir_all(path.parent().expect("dir")).expect("dir");
+        fs::write(&path, b"telegram telegram:1\n").expect("file");
+        let mut mutes = ChatMutes::load_from(path.clone());
+        assert_eq!(
+            mutes.level(ProtocolId::Telegram, "telegram:1"),
+            NotifyLevel::Nothing
+        );
+        assert!(mutes.set(ProtocolId::Slack, "slack:C1", NotifyLevel::Mentions));
+        assert!(!mutes.contains(ProtocolId::Slack, "slack:C1"), "not muted");
+        mutes.take_persist_job().expect("a write").run();
+        assert_eq!(
+            fs::read_to_string(&path).expect("file"),
+            format!("{HEADER}\ntelegram telegram:1\nmentions slack slack:C1\n")
+        );
+        let mut mutes = ChatMutes::load_from(path);
+        for (protocol, id, level) in [
+            (ProtocolId::Telegram, "telegram:1", NotifyLevel::Nothing),
+            (ProtocolId::Slack, "slack:C1", NotifyLevel::Mentions),
+            (ProtocolId::Slack, "slack:C2", NotifyLevel::All),
+        ] {
+            assert_eq!(mutes.level(protocol, id), level, "{id}");
+        }
+        assert!(mutes.set(ProtocolId::Slack, "slack:C1", NotifyLevel::All));
+        assert_eq!(
+            render(&mutes.chats),
+            format!("{HEADER}\ntelegram telegram:1\n")
+        );
+    }
+
+    /// A moved chat keeps its level, and the quieter of two levels stays.
+    #[test]
+    fn a_moved_chat_keeps_the_quieter_level() {
+        use NotifyLevel::{All, Mentions, Nothing};
+        for (from, to, after) in [
+            (Nothing, All, Nothing),
+            (Mentions, All, Mentions),
+            (Mentions, Nothing, Nothing),
+            (Nothing, Mentions, Nothing),
+            (All, Mentions, Mentions),
+            (All, All, All),
+        ] {
+            let mut mutes = ChatMutes::in_memory();
+            mutes.set(ProtocolId::WhatsApp, "old", from);
+            mutes.set(ProtocolId::WhatsApp, "new", to);
+            mutes.move_chat(ProtocolId::WhatsApp, "old", "new");
+            assert_eq!(mutes.level(ProtocolId::WhatsApp, "old"), All);
+            assert_eq!(
+                mutes.level(ProtocolId::WhatsApp, "new"),
+                after,
+                "{from:?} to {to:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_missing_file_means_no_mute_and_memory_mutes_never_write() {
         let missing = ChatMutes::load_from(temp_file("missing"));
         assert!(!missing.contains(ProtocolId::Telegram, "telegram:1"));
         let mut memory = ChatMutes::in_memory();
-        assert!(memory.set(ProtocolId::Telegram, "telegram:1", true));
+        assert!(memory.set(ProtocolId::Telegram, "telegram:1", NotifyLevel::Nothing));
         assert!(memory.contains(ProtocolId::Telegram, "telegram:1"));
         assert!(memory.take_persist_job().is_none());
     }
@@ -490,10 +587,9 @@ mod tests {
     #[test]
     fn an_id_with_a_line_break_is_not_written() {
         let mut chats = Chats::new();
-        chats
-            .entry(ProtocolId::Slack)
-            .or_default()
-            .extend(["slack:bad\nline".to_owned(), "slack:C1".to_owned()]);
+        chats.entry(ProtocolId::Slack).or_default().extend(
+            ["slack:bad\nline", "slack:C1"].map(|id| (id.to_owned(), NotifyLevel::Nothing)),
+        );
         assert_eq!(render(&chats), format!("{HEADER}\nslack slack:C1\n"));
     }
 }

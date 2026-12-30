@@ -56,6 +56,7 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: thinwire_protocol::MessageActions::NONE,
     typing: false,
     mentions: false,
+    finds_mentions: true,
     message_search: false,
     mark_read: true,
     calls: false,

@@ -145,6 +145,7 @@ mod tests {
             placeholder: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         };
         let message = ChatMessage {
             protocol,
@@ -168,6 +169,7 @@ mod tests {
             keyboard: None,
             link_preview: None,
             sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         };
         let commands = [
             AdapterCommand::Connect { protocol },

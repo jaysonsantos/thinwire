@@ -115,6 +115,7 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     // needs the gateway (#487, #526).
     typing: cfg!(feature = "discord-bot"),
     mentions: false,
+    finds_mentions: false,
     message_search: false,
     mark_read: true,
     calls: false,

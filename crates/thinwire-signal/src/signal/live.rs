@@ -3943,6 +3943,7 @@ fn conversation_from_contact(contact: &Contact, names: &HashMap<String, String>)
         placeholder: false,
         has_topics: false,
         avatar: Default::default(),
+        mentions_notify: false,
     }
 }
 
@@ -3963,6 +3964,7 @@ fn conversation_from_group(key: &[u8], group: &Group) -> Conversation {
         placeholder: false,
         has_topics: false,
         avatar: Default::default(),
+        mentions_notify: false,
     }
 }
 
@@ -4143,6 +4145,7 @@ fn row_and_message(
         keyboard: None,
         link_preview: None,
         sender_id: (!shown.outbound).then(|| UserId::new(contact_id(&content.metadata.sender))),
+        mentions_me: false,
     };
     if let Some(media) = media
         && !view_once
@@ -4164,6 +4167,7 @@ fn row_and_message(
         placeholder: false,
         has_topics: false,
         avatar: Default::default(),
+        mentions_notify: false,
     };
     Some((conversation, message))
 }
@@ -4265,6 +4269,7 @@ async fn send_text(
             keyboard: None,
             link_preview: None,
             sender_id: None,
+            mentions_me: false,
         },
     );
     // A media row keeps no files, so it cannot be sent again.
@@ -4572,6 +4577,7 @@ fn sent_conversation(
         placeholder: false,
         has_topics: false,
         avatar: Default::default(),
+        mentions_notify: false,
     }
 }
 
@@ -11417,6 +11423,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             placeholder: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -11759,6 +11766,7 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
             placeholder: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 

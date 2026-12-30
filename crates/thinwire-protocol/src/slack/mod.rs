@@ -107,6 +107,7 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: crate::MessageActions::NONE,
     typing: false,
     mentions: false,
+    finds_mentions: true,
     message_search: false,
     mark_read: true,
     calls: false,
@@ -164,6 +165,7 @@ impl SlackAdapter {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         );
         emit_message(
@@ -190,6 +192,7 @@ impl SlackAdapter {
     keyboard: None,
     link_preview: None,
     sender_id: None,
+    mentions_me: false,
 },
         );
     }

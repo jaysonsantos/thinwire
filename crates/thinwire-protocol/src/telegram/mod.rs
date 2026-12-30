@@ -76,6 +76,7 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: crate::MessageActions::ALL,
     typing: true,
     mentions: true,
+    finds_mentions: true,
     message_search: true,
     mark_read: true,
     calls: false,

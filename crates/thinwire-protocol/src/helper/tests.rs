@@ -55,6 +55,7 @@ const CAPS: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: crate::MessageActions::NONE,
     typing: false,
     mentions: false,
+    finds_mentions: false,
     message_search: false,
     mark_read: false,
     calls: false,
@@ -361,6 +362,7 @@ impl GatedFake {
             muted: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -387,6 +389,7 @@ impl GatedFake {
             keyboard: None,
             link_preview: None,
             sender_id: (!outbound).then(|| crate::UserId::new("Ana")),
+            mentions_me: false,
         }
     }
 
