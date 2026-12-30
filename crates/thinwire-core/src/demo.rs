@@ -153,11 +153,13 @@ pub enum Scenario {
     IncomingCall,
     /// A video call runs, and the other person shows a camera.
     VideoCall,
+    /// A Telegram voice call runs (ADR 0020). It has no camera.
+    VoiceCall,
 }
 
 impl Scenario {
     /// Every scenario, in a fixed order.
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::FirstRun,
         Self::EmptyInbox,
         Self::LongChat,
@@ -193,6 +195,7 @@ impl Scenario {
         Self::UnsavedSenders,
         Self::IncomingCall,
         Self::VideoCall,
+        Self::VoiceCall,
     ];
 
     /// A stable snake_case name, for example for a snapshot file.
@@ -234,6 +237,7 @@ impl Scenario {
             Self::UnsavedSenders => "unsaved_senders",
             Self::IncomingCall => "incoming_call",
             Self::VideoCall => "video_call",
+            Self::VoiceCall => "voice_call",
         }
     }
 
@@ -283,6 +287,11 @@ impl Scenario {
             state.extra_visible.extend(setup.visible);
             for row in &mut state.accounts {
                 row.caps.calls |= setup.calls && row.caps.id == ProtocolId::WhatsApp;
+                if setup.voice_calls && row.caps.id == ProtocolId::Telegram {
+                    row.caps.calls = true;
+                    row.caps.adapter_call_sound = true;
+                    row.caps.voice_calls_only = true;
+                }
             }
             state.set_api_source(TelegramApiSource::with_publisher("12345", "demo-api-hash"));
         }
@@ -423,6 +432,16 @@ impl Scenario {
                 setup.calls = true;
                 setup.intents.push(select(ADA));
             }
+            Self::VoiceCall => {
+                telegram.start.extend(call_events(
+                    ProtocolId::Telegram,
+                    (ADA, "Ada"),
+                    &[CallPhase::Calling, CallPhase::Connecting, CallPhase::Active],
+                    false,
+                ));
+                setup.voice_calls = true;
+                setup.intents.push(select(ADA));
+            }
             Self::Showcase | Self::AllChats => {
                 telegram = showcase_telegram();
                 setup.scripts.extend(showcase_others());
@@ -464,6 +483,8 @@ struct Setup {
     intents: Vec<Intent>,
     /// The WhatsApp account has the devices of a call.
     calls: bool,
+    /// The Telegram account makes voice calls.
+    voice_calls: bool,
     /// Use a store whose keychain read failed: the Try again screen.
     keychain_failed: bool,
 }
@@ -950,27 +971,43 @@ fn calls_demo(running: bool) -> DemoScript {
     } else {
         &[CallPhase::Ringing]
     };
-    script.start.extend(phases.iter().map(|&phase| {
-        let active = phase == CallPhase::Active;
+    script.start.extend(call_events(
+        ProtocolId::WhatsApp,
+        (CHAT, "Noor Haddad"),
+        phases,
+        true,
+    ));
+    script
+}
+
+/// The states of one call with the person of a chat (its id and name).
+fn call_events(
+    protocol: ProtocolId,
+    (chat, title): (&str, &str),
+    phases: &[CallPhase],
+    video: bool,
+) -> Vec<AdapterEvent> {
+    let state = |&phase: &CallPhase| {
+        let camera = video && phase == CallPhase::Active;
         AdapterEvent::Call {
-            protocol: ProtocolId::WhatsApp,
+            protocol,
             update: CallUpdate {
                 call: 1,
-                conversation_id: CHAT.into(),
-                title: "Noor Haddad".into(),
-                outbound: running,
-                video: true,
+                conversation_id: chat.into(),
+                title: title.into(),
+                outbound: phases.first() != Some(&CallPhase::Ringing),
+                video,
                 phase,
                 muted: false,
-                camera: active,
+                camera,
                 peer_muted: false,
-                peer_camera: active,
+                peer_camera: camera,
                 video_asked: false,
                 rings: false,
             },
         }
-    }));
-    script
+    };
+    phases.iter().map(state).collect()
 }
 
 /// The thread of [`Scenario::LinkPreview`]. The names and the pages are
@@ -1666,9 +1703,10 @@ mod tests {
                     assert_eq!(view.selected_messages().len(), 8, "{name}");
                     assert!(view.person_colors(), "{name}");
                 }
-                Scenario::IncomingCall | Scenario::VideoCall => {
+                Scenario::IncomingCall | Scenario::VideoCall | Scenario::VoiceCall => {
                     let call = view.call().expect("a call");
-                    let running = scenario == Scenario::VideoCall;
+                    let running = scenario != Scenario::IncomingCall;
+                    assert_eq!(call.kind.voice_only, scenario == Scenario::VoiceCall);
                     assert_eq!(call.has_media(), running, "{name}");
                     assert_eq!(call.since.is_some(), running, "{name}");
                     assert!(!view.can_call(call.protocol, &call.update.conversation_id));
@@ -1867,6 +1905,78 @@ mod tests {
                 assert!(view.shows_in_switcher(ProtocolId::Slack), "{name}");
             }
         }
+    }
+
+    /// An account whose adapter opens the sound devices hears the choice
+    /// before each call. It never gets a video call, and a video call of
+    /// another person rings as a voice call (ADR 0020).
+    #[test]
+    fn a_voice_only_account_gets_its_devices_and_no_video() {
+        use thinwire_protocol::{AdapterCommand, CallSound};
+        let runtime = runtime();
+        let mut core = Scenario::VoiceCall.build(runtime.handle());
+        let telegram = ProtocolId::Telegram;
+        let devices = crate::CallDevices {
+            speaker: Some("Headset".into()),
+            ..Default::default()
+        };
+        let mut ringing = core.view().call().expect("a call").update.clone();
+        let state = core.state_mut();
+        state.end_call();
+        state.take_commands();
+
+        assert!(state.can_call(telegram, ADA));
+        assert!(!state.can_video_call(telegram, ADA));
+        state.send_call_sound(telegram, &devices);
+        state.start_call(telegram, ADA, true);
+        assert_eq!(
+            state.take_commands(),
+            [
+                AdapterCommand::SetCallSound {
+                    protocol: telegram,
+                    sound: CallSound {
+                        microphone: None,
+                        speaker: Some("Headset".into()),
+                    },
+                },
+                AdapterCommand::StartCall {
+                    protocol: telegram,
+                    conversation_id: ADA.into(),
+                    video: false,
+                },
+            ]
+        );
+
+        ringing.call += 1;
+        ringing.outbound = false;
+        ringing.video = true;
+        ringing.phase = CallPhase::Ringing;
+        state.apply(AdapterEvent::Call {
+            protocol: telegram,
+            update: ringing,
+        });
+        assert!(!state.call().expect("it rings").update.video);
+
+        // With the camera of the app, the same account has video calls.
+        state.end_call();
+        for row in &mut state.accounts {
+            row.caps.voice_calls_only = false;
+        }
+        state.take_commands();
+        assert!(state.can_video_call(telegram, ADA));
+        state.start_call(telegram, ADA, true);
+        assert_eq!(
+            state.take_commands(),
+            [AdapterCommand::StartCall {
+                protocol: telegram,
+                conversation_id: ADA.into(),
+                video: true,
+            }]
+        );
+
+        // The app opens the devices of a WhatsApp call by itself.
+        state.send_call_sound(ProtocolId::WhatsApp, &devices);
+        assert!(state.take_commands().is_empty());
     }
 
     /// A call that rings shows a desktop notification while the window has

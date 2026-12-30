@@ -25,8 +25,14 @@ use thinwire_protocol::{CallHub, CallPhase, CallUpdate, ChatAvatar, ProtocolId};
 use super::icons;
 use super::theme::{self, space};
 
-/// This build has the devices of a call and a protocol that calls.
+/// This build can carry the media of a WhatsApp call.
+#[cfg_attr(not(feature = "whatsapp-web"), allow(dead_code))]
 pub(crate) const AVAILABLE: bool = cfg!(all(feature = "whatsapp-web", feature = "video"));
+/// This build can list the devices of a call, and a protocol of it calls.
+pub(crate) const HAS_DEVICES: bool = cfg!(all(
+    any(feature = "whatsapp-web", feature = "telegram-calls"),
+    feature = "video"
+));
 
 const BAR_AVATAR: f32 = 36.0;
 const STAGE_AVATAR: f32 = 120.0;
@@ -178,6 +184,8 @@ pub(crate) struct CallWindow {
     shown: Option<(ProtocolId, u64)>,
     /// The devices of this call were open one time.
     answered: bool,
+    /// The camera of this side and of the other side were on.
+    cameras: [bool; 2],
     form: Form,
     /// The form of a video call: the last of Large and Float that the user
     /// took.
@@ -197,6 +205,7 @@ impl CallWindow {
             look: Look::default(),
             shown: None,
             answered: false,
+            cameras: [false; 2],
             form: Form::Bar,
             big: Form::Large,
             floating: Arc::default(),
@@ -278,6 +287,7 @@ impl CallWindow {
         if self.shown != id {
             self.shown = id;
             self.answered = false;
+            self.cameras = [false; 2];
             self.look.remote = None;
             self.look.preview = None;
             let video = call.is_some_and(|call| call.update.outbound && call.update.video);
@@ -291,6 +301,21 @@ impl CallWindow {
             if call.update.video && self.form == Form::Bar {
                 self.form = self.big;
             }
+        }
+        // Each camera that turns on, here or at the other side, needs a view
+        // that shows it.
+        let cameras = call
+            .filter(|call| call.has_media())
+            .map_or([false; 2], |call| {
+                [call.update.camera, call.update.peer_camera]
+            });
+        let turned_on = cameras
+            .iter()
+            .zip(self.cameras)
+            .any(|(now, before)| *now && !before);
+        self.cameras = cameras;
+        if turned_on && self.form == Form::Bar {
+            self.form = self.big;
         }
     }
 
@@ -315,7 +340,7 @@ impl CallWindow {
         call: Option<&ActiveCall>,
         settings: bool,
     ) {
-        let media = call.filter(|call| call.has_media());
+        let media = call.filter(|call| call.has_media() && !call.kind.voice_only);
         if media.is_none() && !settings {
             // The end of the engine closes every device.
             if self.engine.take().is_some() {
@@ -334,9 +359,12 @@ impl CallWindow {
                 target: Some(engine::CallTarget {
                     call: call.update.call,
                     bus: self.hub.bus(call.protocol),
+                    raw: call.kind.helper_sound,
                 }),
                 camera: call.update.camera,
-                microphone: true,
+                // The helper of a Telegram call has the sound devices (ADR
+                // 0020). The settings still show the meter.
+                microphone: !call.kind.helper_sound || settings,
                 devices,
             },
             None => engine::Want {
@@ -514,15 +542,18 @@ impl CallWindow {
             self.show(form);
         }
         let update = &call.update;
-        ui.add_enabled_ui(update.phase == CallPhase::Active, |ui| {
-            let (name, icon) = camera_face(update);
-            if super::ui::icon_button(ui, name, icon, palette.text2)
-                .on_hover_text(name)
-                .clicked()
-            {
-                out.push(Intent::SetCallCamera(!update.camera));
-            }
-        });
+        // A voice-only account never sends a picture (ADR 0020).
+        if !call.kind.voice_only {
+            ui.add_enabled_ui(update.phase == CallPhase::Active, |ui| {
+                let (name, icon) = camera_face(update);
+                if super::ui::icon_button(ui, name, icon, palette.text2)
+                    .on_hover_text(name)
+                    .clicked()
+                {
+                    out.push(Intent::SetCallCamera(!update.camera));
+                }
+            });
+        }
         ui.add_enabled_ui(call.has_media(), |ui| {
             let (name, icon) = microphone_face(update);
             if super::ui::icon_button(ui, name, icon, palette.text2)
@@ -831,7 +862,8 @@ fn stage_buttons(
     let palette = theme::palette(ui);
     let update = &scene.call.update;
     let gap = space::S;
-    let count = if form == Form::Float { 5.0 } else { 6.0 };
+    let camera = !scene.call.kind.voice_only;
+    let count = if form == Form::Float { 4.0 } else { 5.0 } + if camera { 1.0 } else { 0.0 };
     let width = ROUND * count + gap * (count - 1.0);
     let row = egui::Rect::from_min_size(
         egui::pos2(
@@ -852,11 +884,13 @@ fn stage_buttons(
         if round(ui, name, icon, colors, scene.call.has_media()).clicked() {
             acts.push(Act::Ask(Intent::SetCallMuted(!update.muted)));
         }
-        let (name, icon) = camera_face(update);
-        let colors = if update.camera { plain } else { off };
-        let active = update.phase == CallPhase::Active;
-        if round(ui, name, icon, colors, active).clicked() {
-            acts.push(Act::Ask(Intent::SetCallCamera(!update.camera)));
+        if camera {
+            let (name, icon) = camera_face(update);
+            let colors = if update.camera { plain } else { off };
+            let active = update.phase == CallPhase::Active;
+            if round(ui, name, icon, colors, active).clicked() {
+                acts.push(Act::Ask(Intent::SetCallCamera(!update.camera)));
+            }
         }
         if round(ui, "Camera and microphone", icons::gear, plain, true).clicked() {
             acts.push(Act::Devices);

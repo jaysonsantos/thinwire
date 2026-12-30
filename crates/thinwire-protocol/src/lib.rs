@@ -99,11 +99,12 @@ pub use store_protect::{
     whatsapp_key_wrong_kept, whatsapp_keychain_unavailable, whatsapp_session_kept,
 };
 pub use telegram::{
-    TELEGRAM_CHATS_NOT_LOADED, TELEGRAM_MESSAGES_NOT_LOADED, TELEGRAM_NOT_MARKED_READ,
-    TelegramAdapter, TelegramApiOrigin, TelegramApiSource, parse_telegram_chat_id,
-    resolve_telegram_api, telegram_api_available, telegram_database_exists,
+    TELEGRAM_CALLS_HELPER_PROGRAM, TELEGRAM_CHATS_NOT_LOADED, TELEGRAM_MESSAGES_NOT_LOADED,
+    TELEGRAM_NOT_MARKED_READ, TelegramAdapter, TelegramApiOrigin, TelegramApiSource, TelegramCalls,
+    parse_telegram_chat_id, resolve_telegram_api, telegram_api_available, telegram_database_exists,
     telegram_failure_shown_elsewhere,
 };
+pub use thinwire_ipc::{CallSound, Picture, picture_bytes};
 pub use whatsapp::{
     WHATSAPP_HELPER_PROGRAM, WHATSAPP_QR_EXHAUSTED, WhatsAppAdapter, WhatsAppPhoneVault,
     whatsapp_helper_adapter, whatsapp_helper_adapter_for,
@@ -126,14 +127,18 @@ pub(crate) fn registry(
     slack: std::sync::Arc<dyn SlackSecretVault>,
     whatsapp_phone: std::sync::Arc<WhatsAppPhoneVault>,
     login_epoch: adapter::LoginEpoch,
+    telegram_calls: Option<TelegramCalls>,
     replacements: Vec<Box<dyn ProtocolAdapter>>,
 ) -> Vec<Box<dyn ProtocolAdapter>> {
     let mut adapters: Vec<Box<dyn ProtocolAdapter>> = vec![
-        Box::new(TelegramAdapter::with_login_epoch(
-            secrets,
-            crate::telegram::TelegramApiSource::from_build(),
-            login_epoch,
-        )),
+        Box::new(
+            TelegramAdapter::with_login_epoch(
+                secrets,
+                crate::telegram::TelegramApiSource::from_build(),
+                login_epoch,
+            )
+            .with_calls(telegram_calls.map(|calls| calls.for_account(ProtocolId::Telegram))),
+        ),
         Box::new(WhatsAppAdapter::new(whatsapp_phone)),
         Box::new(DiscordAdapter::new(discord)),
         slack::registry_adapter(slack),
@@ -239,6 +244,7 @@ mod tests {
             std::sync::Arc::new(MemorySlackVault::new()),
             std::sync::Arc::new(WhatsAppPhoneVault::new()),
             std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            None,
             vec![
                 replaced(ProtocolId::Signal, "signal replacement"),
                 replaced(ProtocolId::WhatsApp, "whatsapp replacement"),

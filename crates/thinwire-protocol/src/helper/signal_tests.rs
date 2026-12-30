@@ -66,6 +66,8 @@ const fn caps(protocol: ProtocolId) -> ProtocolCapabilities {
         message_search: false,
         mark_read: false,
         calls: false,
+        adapter_call_sound: false,
+        voice_calls_only: false,
     }
 }
 
