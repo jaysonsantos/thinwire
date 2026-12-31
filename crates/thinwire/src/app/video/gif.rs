@@ -503,7 +503,8 @@ mod tests {
 
         let bad = Clip::new("gif-bad", b"not a video");
         let video = gif(Some(&bad.path()));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Longer than the start limit of the player.
+        let deadline = Instant::now() + Duration::from_secs(24);
         while Instant::now() < deadline && !gifs.clips[&key()].failed {
             frame(&ctx, &mut gifs, &video, true, Vec::new());
             std::thread::sleep(Duration::from_millis(20));
