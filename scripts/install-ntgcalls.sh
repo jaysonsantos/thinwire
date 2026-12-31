@@ -6,6 +6,9 @@
 # The script checks the SHA-256 of the release. In GitHub Actions the next
 # steps get NTGCALLS_LIB_DIR. Elsewhere the script prints the export line.
 #
+# The Windows library uses the static C runtime. Build the helper there with
+# RUSTFLAGS="-C target-feature=+crt-static", so that it has one C runtime.
+#
 # Environment:
 #   NTGCALLS_DIR  where to put the release (default: the user cache folder)
 set -euo pipefail
@@ -23,6 +26,10 @@ case "$(uname -s)-$(uname -m)" in
   Darwin-arm64)
     asset=macos-arm64
     sha256=9776715b22f810b13c57a43757ceae562c62779c54e8b683a5d36c0ce52f2140
+    ;;
+  MINGW*-x86_64 | MSYS*-x86_64)
+    asset=windows-x86_64
+    sha256=f2367a3ab9cbe845608fb701cd854b17255edeadbedafb9cb59353d8721d502e
     ;;
   *)
     echo "::error::No pinned ntgcalls release for $(uname -s) $(uname -m)."
@@ -50,6 +57,10 @@ if [[ "$(cat "$dest/.sha256" 2>/dev/null || true)" != "$sha256" ]]; then
   printf '%s\n' "$sha256" >"$dest/.sha256"
 fi
 
+# The linker of Windows needs a Windows path: C:/..., not /c/...
+if command -v cygpath >/dev/null 2>&1; then
+  dest="$(cygpath -m "$dest")"
+fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   echo "NTGCALLS_LIB_DIR=${dest}/lib" >>"$GITHUB_ENV"
 else

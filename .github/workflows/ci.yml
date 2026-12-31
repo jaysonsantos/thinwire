@@ -88,8 +88,8 @@ jobs:
         run: nix develop --command scripts/check-release-tree.sh
 
   # ADR 0013: CI builds and tests the protocol features that a release
-  # ships, and the AGPL WhatsApp and Signal helpers with their clients. The
-  # other jobs stay feature-off.
+  # ships, the AGPL WhatsApp and Signal helpers with their clients, and the
+  # Telegram call helper (ADR 0020). The other jobs stay feature-off.
   release-features:
     name: release-features
     runs-on: ubuntu-26.04
@@ -166,10 +166,10 @@ jobs:
             exit 0
           fi
           shared='Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$'
-          notify="^(crates/thinwire-notify/|scripts/stage-os-artifact\.sh$|scripts/notarize-macos-app\.sh$|scripts/bundle-gstreamer-macos\.sh$|scripts/stage-helper\.sh$|scripts/install-protoc\.sh$|${shared})"
+          notify="^(crates/thinwire-notify/|scripts/stage-os-artifact\.sh$|scripts/notarize-macos-app\.sh$|scripts/bundle-gstreamer-macos\.sh$|scripts/stage-helper\.sh$|scripts/install-protoc\.sh$|scripts/install-ntgcalls\.sh$|crates/thinwire/assets/entitlements|${shared})"
           # The helper adapter is in thinwire-protocol: its manifest (tokio
           # process support), the adapter contract, and the helper module.
-          helpers="^(crates/thinwire-ipc/|crates/thinwire-whatsapp/|crates/thinwire-signal/|crates/thinwire-protocol/Cargo\.toml$|crates/thinwire-protocol/src/(helper/|adapter\.rs$|lib\.rs$|whatsapp\.rs$|signal\.rs$)|scripts/stage-helper\.sh$|scripts/install-protoc\.sh$|${shared})"
+          helpers="^(crates/thinwire-ipc/|crates/thinwire-whatsapp/|crates/thinwire-signal/|crates/thinwire-telegram-calls/|crates/thinwire-protocol/Cargo\.toml$|crates/thinwire-protocol/src/(helper/|adapter\.rs$|lib\.rs$|whatsapp\.rs$|signal\.rs$)|scripts/stage-helper\.sh$|scripts/install-protoc\.sh$|scripts/install-ntgcalls\.sh$|${shared})"
           changed="$(git diff --name-only "$BASE" HEAD)"
           if grep -Eq "$notify" <<<"$changed"; then
             echo "notify=true" >> "$GITHUB_OUTPUT"
@@ -207,12 +207,17 @@ jobs:
       # The notification center needs a signed bundle. Stage Thinwire.app
       # from a debug build (no publisher secrets) with the release script,
       # so its signature step is proven before main (#161). The bundle also
-      # holds the WhatsApp and Signal helpers, with the same ad-hoc
-      # signature (ADR 0013). The Signal helper needs `protoc` to build.
+      # holds the WhatsApp, Signal, and Telegram call helpers, with the same
+      # ad-hoc signature (ADR 0013, 0020). The Signal helper needs `protoc`
+      # to build, and the call helper needs ntgcalls.
       - name: Install protoc
         if: runner.os == 'macOS'
         shell: bash
         run: scripts/install-protoc.sh
+      - name: Install ntgcalls
+        if: runner.os == 'macOS'
+        shell: bash
+        run: scripts/install-ntgcalls.sh
       - name: Stage and check Thinwire.app
         if: runner.os == 'macOS'
         shell: bash
@@ -221,24 +226,28 @@ jobs:
           THINWIRE_BIN: target/debug/thinwire
           THINWIRE_WHATSAPP_HELPER_BIN: target/debug/thinwire-whatsapp-helper
           THINWIRE_SIGNAL_HELPER_BIN: target/debug/thinwire-signal-helper
+          THINWIRE_TELEGRAM_CALLS_HELPER_BIN: target/debug/thinwire-telegram-calls-helper
         run: |
           cargo build -p thinwire --locked
           cargo build -p thinwire-whatsapp --features whatsapp-web --bin thinwire-whatsapp-helper --locked
           cargo build -p thinwire-signal --features signal-local --bin thinwire-signal-helper --locked
+          cargo build -p thinwire-telegram-calls --features telegram-calls --bin thinwire-telegram-calls-helper --locked
           scripts/stage-os-artifact.sh
           mkdir -p unpacked
           tar -xzf thinwire-macos-arm64-check.tar.gz -C unpacked
           codesign --verify --strict --verbose=2 unpacked/Thinwire.app
           codesign --verify --strict --verbose=2 unpacked/Thinwire.app/Contents/MacOS/thinwire-whatsapp-helper
           codesign --verify --strict --verbose=2 unpacked/Thinwire.app/Contents/MacOS/thinwire-signal-helper
+          codesign --verify --strict --verbose=2 unpacked/Thinwire.app/Contents/MacOS/thinwire-telegram-calls-helper
           codesign --display --verbose=2 unpacked/Thinwire.app 2>&1 | tee codesign.txt
           grep -qx 'Identifier=dev.jaysonsantos.thinwire' codesign.txt
           grep -q '^Info.plist entries=' codesign.txt
 
-  # ADR 0013: each release archive holds the WhatsApp helper and the Signal
-  # helper for its OS. The app starts each one as a child process, and that
-  # differs by OS. So Windows and macOS build each helper with its client,
-  # run the process tests, and stage both, before main.
+  # ADR 0013, 0020: each release archive holds the WhatsApp helper, the Signal
+  # helper, and the Telegram call helper for its OS. The app starts each one
+  # as a child process, and that differs by OS. So Windows and macOS build
+  # each helper with its client, run the process tests, and stage them,
+  # before main.
   helper-os:
     name: helper-${{ matrix.os }}
     needs: changes
@@ -261,6 +270,9 @@ jobs:
       - name: Install protoc
         shell: bash
         run: scripts/install-protoc.sh
+      - name: Install ntgcalls
+        shell: bash
+        run: scripts/install-ntgcalls.sh
       - name: Test the wire protocol
         run: cargo test -p thinwire-ipc --locked
       - name: Test the helper adapter
@@ -269,6 +281,15 @@ jobs:
         run: cargo test -p thinwire-whatsapp --features whatsapp-web --locked
       - name: Test the Signal helper process
         run: cargo test -p thinwire-signal --features signal-local --locked
+      # Two real helpers call each other, with sound and pictures. The
+      # Windows library of ntgcalls uses the static C runtime.
+      - name: Test and build the Telegram call helper
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: |
+          cargo test -p thinwire-telegram-calls --features telegram-calls --locked
+          cargo build -p thinwire-telegram-calls --features telegram-calls --bin thinwire-telegram-calls-helper --locked
       - name: Stage the helpers next to a debug app
         shell: bash
         env:
@@ -283,6 +304,7 @@ jobs:
           fi
           THINWIRE_WHATSAPP_HELPER_BIN="target/debug/thinwire-whatsapp-helper${suffix}" \
             THINWIRE_SIGNAL_HELPER_BIN="target/debug/thinwire-signal-helper${suffix}" \
+            THINWIRE_TELEGRAM_CALLS_HELPER_BIN="target/debug/thinwire-telegram-calls-helper${suffix}" \
             scripts/stage-helper.sh "$RUNNER_TEMP/payload" "target/debug/thinwire${suffix}"
 
   ui-snapshot-comment:

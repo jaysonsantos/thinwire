@@ -9,7 +9,7 @@
 # It builds the app and the helper programs, each in its own cargo run, as
 # `os-zips.yml` does for a release. The app finds a helper beside its own
 # binary, and all of them land in `target/<profile>/`. The Telegram call
-# helper (ADR 0020) downloads ntgcalls. No release has it yet. On macOS each run turns on
+# helper (ADR 0020) downloads ntgcalls. On macOS each run turns on
 # the Keychain feature of `thinwire-core`, so the helpers read their store
 # keys through `security` too.
 #

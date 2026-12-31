@@ -12,6 +12,7 @@
   openssl,
   pkg-config,
   unzip,
+  zlib,
   glib,
   gst_all_1,
   llvmPackages,
@@ -62,6 +63,10 @@ let
           unzip -q ${package.tdlib} -d "$TMPDIR"
           export LOCAL_TDLIB_PATH="$TMPDIR/tdlib"
         '';
+      };
+      ntgcalls-sys = _: {
+        env.NTGCALLS_LIB_DIR = "${package.ntgcalls}/lib";
+        propagatedBuildInputs = [ zlib ];
       };
       opusic-sys = _: {
         nativeBuildInputs = [ cmake ];
@@ -121,6 +126,7 @@ let
   app = build "thinwire" "all-protocols";
   whatsapp = build "thinwire-whatsapp" "whatsapp-web";
   signal = build "thinwire-signal" "signal-local";
+  telegramCalls = build "thinwire-telegram-calls" "telegram-calls";
 in
 stdenv.mkDerivation {
   passthru.cargoDeps = package.cargoDeps;
@@ -139,5 +145,6 @@ stdenv.mkDerivation {
     ln -s ${app}/bin/thinwire target/release/
     ln -s ${whatsapp}/bin/thinwire-whatsapp-helper target/release/
     ln -s ${signal}/bin/thinwire-signal-helper target/release/
+    ln -s ${telegramCalls}/bin/thinwire-telegram-calls-helper target/release/
   '';
 }

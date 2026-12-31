@@ -56,14 +56,16 @@ cat >"${tree}/HELPER-SOURCE.md" <<SOURCE_README
 # Source of the thinwire helper programs
 
 This tarball is the Corresponding Source of the helper programs of thinwire
-at ${ref} (commit ${commit}). The helper programs are AGPL-3.0-only. The
-license text is in crates/thinwire-whatsapp/LICENSE and in
-crates/thinwire-signal/LICENSE.
+at ${ref} (commit ${commit}). The WhatsApp helper and the Signal helper are
+AGPL-3.0-only. The license text is in crates/thinwire-whatsapp/LICENSE and in
+crates/thinwire-signal/LICENSE. The Telegram call helper is MIT and links the
+library ntgcalls, which is LGPL-3.0-only.
 
 It holds:
 
 - The thinwire source of ${ref}. The helper crates are
-  crates/thinwire-whatsapp and crates/thinwire-signal.
+  crates/thinwire-whatsapp, crates/thinwire-signal, and
+  crates/thinwire-telegram-calls.
 - Every dependency in vendor/, from cargo vendor. This includes whatsapp-rust,
   wacore-libsignal, presage, and libsignal. vendor/ also holds the SQLCipher
   amalgamation (sqlcipher-src) and the OpenSSL source (openssl-src). The
@@ -88,6 +90,19 @@ protobuf compiler protoc on the PATH:
 The program is target/release/thinwire-signal-helper. Put it next to the
 thinwire binary, or name its path in the thinwire settings file with the key
 signal_helper.
+
+Build the Telegram call helper with the same toolchain. It links the static
+library of ntgcalls, which is not in this tarball. scripts/install-ntgcalls.sh
+downloads the pinned release and prints the line that sets NTGCALLS_LIB_DIR.
+To use your own ntgcalls, set NTGCALLS_LIB_DIR to the folder of its static
+library:
+
+    cargo build --release --offline -p thinwire-telegram-calls \\
+      --features telegram-calls --bin thinwire-telegram-calls-helper
+
+On Windows, also set RUSTFLAGS to "-C target-feature=+crt-static". The program
+is target/release/thinwire-telegram-calls-helper. Put it next to the thinwire
+binary.
 SOURCE_README
 
 rm -f "$archive"
@@ -100,6 +115,7 @@ for needed in \
   "${name}/crates/thinwire-whatsapp/src/bin/helper.rs" \
   "${name}/crates/thinwire-signal/LICENSE" \
   "${name}/crates/thinwire-signal/src/bin/helper.rs" \
+  "${name}/crates/thinwire-telegram-calls/src/main.rs" \
   "${name}/HELPER-SOURCE.md" \
   "${name}/Cargo.lock"; do
   if ! grep -qxF "$needed" <<<"$listing"; then
@@ -107,7 +123,7 @@ for needed in \
     exit 1
   fi
 done
-for vendored in wacore-libsignal whatsapp-rust presage presage-store-sqlite libsignal-protocol libsignal-service; do
+for vendored in wacore-libsignal whatsapp-rust presage presage-store-sqlite libsignal-protocol libsignal-service ntgcalls ntgcalls-sys; do
   if ! grep -qE "^${name}/vendor/${vendored}-[^/]+/Cargo\.toml$" <<<"$listing"; then
     echo "the source tarball is missing the vendored ${vendored} crate" >&2
     exit 1

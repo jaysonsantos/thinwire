@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Stage the helper programs into a payload folder (ADR 0013): the WhatsApp
-# helper (#246) and the Signal helper (#248).
+# Stage the helper programs into a payload folder: the WhatsApp helper (#246)
+# and the Signal helper (#248) of ADR 0013, and the Telegram call helper of
+# ADR 0020.
 #
 #   scripts/stage-helper.sh <payload-dir> <app-binary>
 #
-# It copies each helper next to the app binary, with the AGPL-3.0 text, the
+# It copies each helper next to the app binary, with its license texts, the
 # offer of the helper source, and the notices of the protocol code. It
 # refuses a helper with no client, and an app binary that has AGPL code.
 # scripts/stage-os-artifact.sh calls it for each OS archive. Pull-request CI
@@ -13,6 +14,11 @@
 # Environment:
 #   THINWIRE_WHATSAPP_HELPER_BIN  the WhatsApp helper (default: target/release)
 #   THINWIRE_SIGNAL_HELPER_BIN    the Signal helper (default: target/release)
+#   THINWIRE_TELEGRAM_CALLS_HELPER_BIN
+#                                 the call helper (default: target/release)
+#   NTGCALLS_LIB_DIR              the library of the call helper, from
+#                                 scripts/install-ntgcalls.sh. Its license
+#                                 texts are in the folder above
 #   SOURCE_REF                    commit or tag of this build (default: HEAD)
 #   REQUIRE_AGPL_MARKER=1         fail if a helper shows no AGPL marker
 set -euo pipefail
@@ -58,7 +64,39 @@ copy_notice third_party/tdlib-rs/LICENSE-APACHE tdlib-rs-LICENSE-APACHE.txt
 copy_notice third_party/tdlib-rs/LICENSE-MIT tdlib-rs-LICENSE-MIT.txt
 copy_notice third_party/twilight/LICENSE.md twilight-LICENSE-ISC.md
 
-# Stage one helper program.
+# Copy one helper program into the payload. Set `helper` and `helper_version`.
+#
+#   $1  protocol name, for messages
+#   $2  file name of the helper, without `.exe`
+#   $3  crate folder of the helper
+#   $4  cargo feature that links the client
+#   $5  path of the helper binary, or empty for target/release
+stage_binary() {
+  local protocol="$1" helper_name="$2" crate="$3" feature="$4" helper_source="$5"
+  if [[ -z "$helper_source" ]]; then
+    if [[ -f "target/release/${helper_name}.exe" ]]; then
+      helper_source="target/release/${helper_name}.exe"
+    else
+      helper_source="target/release/${helper_name}"
+    fi
+  fi
+  if [[ ! -f "$helper_source" ]]; then
+    echo "::error::Missing the ${protocol} helper at ${helper_source}. Build it with: cargo build --release -p ${crate} --features ${feature} --bin ${helper_name}"
+    exit 1
+  fi
+  helper="${payload}/$(basename "$helper_source")"
+  cp "$helper_source" "$helper"
+  chmod 755 "$helper"
+  # A helper that was built without its client feature has no client.
+  # Refuse it.
+  helper_version="$("$helper" --version)"
+  if [[ "$helper_version" != *"(${feature})"* ]]; then
+    echo "::error::The ${protocol} helper has no client (${helper_version}). Build it with --features ${feature}."
+    exit 1
+  fi
+}
+
+# Stage one AGPL helper program.
 #
 #   $1  protocol name, for messages
 #   $2  file name of the helper, without `.exe`
@@ -97,31 +135,7 @@ SOURCE_OFFER
 
   # endregion: notices
 
-  # region: helper binary
-
-  if [[ -z "$helper_source" ]]; then
-    if [[ -f "target/release/${helper_name}.exe" ]]; then
-      helper_source="target/release/${helper_name}.exe"
-    else
-      helper_source="target/release/${helper_name}"
-    fi
-  fi
-  if [[ ! -f "$helper_source" ]]; then
-    echo "::error::Missing the ${protocol} helper at ${helper_source}. Build it with: cargo build --release -p ${crate} --features ${feature} --bin ${helper_name}"
-    exit 1
-  fi
-  helper="${payload}/$(basename "$helper_source")"
-  cp "$helper_source" "$helper"
-  chmod 755 "$helper"
-  # A helper that was built without its client feature has no client.
-  # Refuse it.
-  helper_version="$("$helper" --version)"
-  if [[ "$helper_version" != *"(${feature})"* ]]; then
-    echo "::error::The ${protocol} helper has no client (${helper_version}). Build it with --features ${feature}."
-    exit 1
-  fi
-
-  # endregion: helper binary
+  stage_binary "$protocol" "$helper_name" "$crate" "$feature" "$helper_source"
 
   # region: binary check
 
@@ -157,3 +171,44 @@ stage_one Signal thinwire-signal-helper thinwire-signal signal-local \
   "${THINWIRE_SIGNAL_HELPER_BIN:-}" \
   "presage and libsignal" \
   'presage[/\\]src|presage_store_sqlite|libsignal_(protocol|service|core)'
+
+# The Telegram call helper (ADR 0020) is MIT, and it links ntgcalls
+# (LGPL-3.0-only) statically. LGPL-3.0 section 4 asks for the notice, both
+# license texts, and the means to link the helper again with another ntgcalls.
+calls_name=thinwire-telegram-calls-helper
+if [[ -z "${NTGCALLS_LIB_DIR:-}" ]]; then
+  echo "::error::NTGCALLS_LIB_DIR is not set. Run scripts/install-ntgcalls.sh first: the notices of ntgcalls come from there."
+  exit 1
+fi
+copy_notice "${NTGCALLS_LIB_DIR}/../LICENSE" ntgcalls-LICENSE-LGPL-3.0.txt
+copy_notice "${NTGCALLS_LIB_DIR}/../THIRD_PARTY_NOTICES.md" ntgcalls-THIRD_PARTY_NOTICES.md
+copy_notice third_party/ntgcalls/GPL-3.0.txt ntgcalls-GPL-3.0.txt
+ntgcalls_version="$(sed -nE 's/^ntgcalls = .*version = "=([0-9.]+)".*/\1/p' crates/thinwire-telegram-calls/Cargo.toml)"
+if [[ -z "$ntgcalls_version" ]]; then
+  echo "::error::No ntgcalls version in crates/thinwire-telegram-calls/Cargo.toml."
+  exit 1
+fi
+cat >"${notices}/${calls_name}-SOURCE.md" <<SOURCE_OFFER
+# Source of ${calls_name}
+
+${calls_name} is a separate program for the media of a Telegram call. Its own
+code is MIT, as the app. It links the library ntgcalls ${ntgcalls_version}, which is
+LGPL-3.0-only. The license texts are ntgcalls-LICENSE-LGPL-3.0.txt and
+ntgcalls-GPL-3.0.txt in this folder. The notices of the parts of ntgcalls are
+in ntgcalls-THIRD_PARTY_NOTICES.md.
+
+The source of the helper is in thinwire-helpers-${source_ref}-source.tar.gz.
+Get it from the same place as this archive: the same GitHub Actions run, or
+the same release. The same source is at
+https://github.com/jaysonsantos/thinwire/tree/${source_ref}
+
+The source of ntgcalls is at
+https://github.com/pytgcalls/ntgcalls/tree/v${ntgcalls_version}
+
+You can change ntgcalls and link the helper with it again. Build the static
+library of ntgcalls, set NTGCALLS_LIB_DIR to its folder, and read
+HELPER-SOURCE.md in the source tarball.
+SOURCE_OFFER
+stage_binary "Telegram call" "$calls_name" thinwire-telegram-calls telegram-calls \
+  "${THINWIRE_TELEGRAM_CALLS_HELPER_BIN:-}"
+echo "Staged ${helper} (${helper_version}) with its notices in ${notices}."

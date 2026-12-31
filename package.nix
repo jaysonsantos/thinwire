@@ -3,11 +3,13 @@
   stdenv,
   rustPlatform,
   fetchurl,
+  runCommand,
   cmake,
   pkg-config,
   protobuf,
   perl,
   unzip,
+  zlib,
   makeWrapper,
   rcodesign,
   buildInputs,
@@ -29,6 +31,24 @@ let
       }
       .${host.system};
   };
+  # The media library of the Telegram call helper (ADR 0020). The version and
+  # the hashes are the ones of scripts/install-ntgcalls.sh.
+  ntgcallsArchive = fetchurl {
+    url = "https://github.com/pytgcalls/ntgcalls/releases/download/v3.0.7/ntgcalls.${os}-${
+      if host.isAarch64 then "arm64" else arch
+    }-static_libs.zip";
+    sha256 =
+      {
+        aarch64-darwin = "9776715b22f810b13c57a43757ceae562c62779c54e8b683a5d36c0ce52f2140";
+        aarch64-linux = "d60d9a6c971b4e18d490a23b69e0a3294fe2b70620657bfecc28dae38883224d";
+        x86_64-linux = "8b4b2d1421780f626b231e607134d9bfe752211ea7bbf753b4cd259223727d01";
+      }
+      .${host.system};
+  };
+  ntgcalls = runCommand "ntgcalls-3.0.7" { nativeBuildInputs = [ unzip ]; } ''
+    unzip -q ${ntgcallsArchive} -d "$out"
+    cp ${./third_party/ntgcalls/GPL-3.0.txt} "$out/GPL-3.0.txt"
+  '';
 in
 rustPlatform.buildRustPackage {
   pname = "thinwire";
@@ -63,10 +83,11 @@ rustPlatform.buildRustPackage {
     unzip
   ]
   ++ (if host.isDarwin then [ rcodesign ] else [ makeWrapper ]);
-  inherit buildInputs;
-  passthru.tdlib = tdlib;
+  buildInputs = buildInputs ++ [ zlib ];
+  passthru = { inherit tdlib ntgcalls; };
   dontUseCmakeConfigure = true;
   env.GST_PLUGIN_SYSTEM_PATH_1_0 = pluginPath;
+  env.NTGCALLS_LIB_DIR = "${ntgcalls}/lib";
 
   postPatch = ''
     substituteInPlace crates/thinwire-protocol/Cargo.toml \
@@ -82,13 +103,17 @@ rustPlatform.buildRustPackage {
     cargo build --offline --release -p thinwire --features all-protocols --bin thinwire
     cargo build --offline --release -p thinwire-whatsapp --features whatsapp-web --bin thinwire-whatsapp-helper
     cargo build --offline --release -p thinwire-signal --features signal-local --bin thinwire-signal-helper
+    cargo build --offline --release -p thinwire-telegram-calls --features telegram-calls --bin thinwire-telegram-calls-helper
     runHook postBuild
   '';
   doCheck = false;
   installPhase = ''
     runHook preInstall
     mkdir -p "$out/bin"
-    install -m755 target/release/{thinwire,thinwire-whatsapp-helper,thinwire-signal-helper} "$out/bin/"
+    install -m755 target/release/{thinwire,thinwire-whatsapp-helper,thinwire-signal-helper,thinwire-telegram-calls-helper} "$out/bin/"
+    # The call helper links ntgcalls (LGPL-3.0-only).
+    install -Dm644 -t "$out/share/licenses/thinwire/ntgcalls" \
+      ${ntgcalls}/{LICENSE,GPL-3.0.txt,THIRD_PARTY_NOTICES.md}
   ''
   + lib.optionalString host.isDarwin ''
     app="$out/Applications/Thinwire.app"
