@@ -817,6 +817,9 @@ pub struct Snapshot {
     /// Protocols the shell shows even with their feature off: the demo
     /// adapters (#120), and tests of the shell with more than Telegram.
     pub(crate) extra_visible: HashSet<ProtocolId>,
+    /// The accounts whose saved gate acceptance started their helper: the
+    /// user linked them, or started to, in an earlier run.
+    gate_restored: HashSet<ProtocolId>,
     /// Test hook: protocols the shell hides even with their feature on, so a
     /// test holds in every feature build (qa on #111).
     #[cfg(any(test, feature = "test-support"))]
@@ -1384,6 +1387,7 @@ impl Snapshot {
             open_on_link: None,
             sessions: HashSet::new(),
             extra_visible: HashSet::new(),
+            gate_restored: HashSet::new(),
             #[cfg(any(test, feature = "test-support"))]
             hidden_for_test: HashSet::new(),
             scroll_to_selected: false,
@@ -2287,6 +2291,7 @@ impl Snapshot {
         }
         #[cfg(not(feature = "signal-local"))]
         let _ = forget_gate;
+        self.gate_restored.remove(&account);
         self.status_text = format!("{} is unlinked.", account.label());
     }
 
@@ -4951,12 +4956,67 @@ impl Snapshot {
         }
     }
 
-    /// The account sidebar lists every account this build shows. Picking one
+    /// The account sidebar has a row for this account. Picking one account
     /// does not hide the others. The middle column is still only the
     /// selected account ([`Self::visible_conversations`]).
     #[must_use]
     pub fn shows_in_switcher(&self, protocol: ProtocolId) -> bool {
-        self.account_surface_visible(protocol)
+        self.accounts
+            .iter()
+            .any(|row| row.caps.id == protocol && self.row_in_sidebar(row))
+    }
+
+    /// The account sidebar shows this row: an account that the user has. A
+    /// service that the user never added has no row, only its entry in Add
+    /// account. An account that is not linked keeps its row while a login
+    /// runs, while it has a problem to show, and while it is open.
+    #[must_use]
+    pub fn row_in_sidebar(&self, row: &AccountRow) -> bool {
+        let id = row.caps.id;
+        if !self.account_surface_visible(id) {
+            return false;
+        }
+        // An account after account 0 has Link and Remove on its row. A
+        // previous Signal number is history on this computer.
+        if id.slot() != 0 || row.signal_retained.is_some() {
+            return true;
+        }
+        if row.state != AccountState::Unlinked || self.has_session(id) {
+            return true;
+        }
+        // Every start reports a missing helper program. It is a problem only
+        // for an account that the user has.
+        if row.helper_missing() {
+            return self.gate_restored.contains(&id);
+        }
+        // Telegram has this status with no login too: it waits for a phone
+        // number.
+        let connecting = row.status == AdapterStatus::Connecting && id != ProtocolId::Telegram;
+        connecting
+            || matches!(row.status, AdapterStatus::Error | AdapterStatus::Refused)
+            || row.helper_label().is_some()
+            || row.store_access.is_some()
+            || self.login_of(id)
+            // First run has no open account: the default one is not a choice.
+            || self.any_linked() && self.account_row_selected(row)
+    }
+
+    /// A login or a resume of `account` runs.
+    fn login_of(&self, account: ProtocolId) -> bool {
+        match account.kind() {
+            ProtocolKind::Telegram => {
+                account == self.telegram_login_account
+                    && (self.auth != AuthScreen::Idle || self.resume == Resume::Connecting)
+            }
+            #[cfg(feature = "whatsapp-web")]
+            ProtocolKind::WhatsApp => self.whatsapp_screen_of(account) && self.whatsapp_gate_open(),
+            #[cfg(feature = "signal-local")]
+            ProtocolKind::Signal => {
+                self.signal_screen_of(account)
+                    && (self.signal_gate_open() || self.signal_checking || self.signal_removed)
+            }
+            _ => false,
+        }
     }
 
     /// The accounts whose chats are in the list of every account: each
@@ -9442,6 +9502,7 @@ impl Snapshot {
     /// a new link still shows the gate.
     #[cfg(feature = "whatsapp-web")]
     pub(crate) fn restore_whatsapp_gate(&mut self) {
+        self.gate_restored.insert(ProtocolId::WhatsApp);
         if self.helper_missing(ProtocolId::WhatsApp) {
             return;
         }
@@ -9658,6 +9719,7 @@ impl Snapshot {
     /// screen.
     #[cfg(feature = "signal-local")]
     pub(crate) fn restore_signal_notice(&mut self) {
+        self.gate_restored.insert(ProtocolId::Signal);
         self.signal_notice_acknowledged = true;
         self.push(AdapterCommand::SignalAcknowledgeNotice);
     }
@@ -17086,21 +17148,21 @@ mod tests {
             cfg!(feature = "signal-local")
         );
         let snapshot = Snapshot::new();
-        assert!(snapshot.shows_in_switcher(ProtocolId::Telegram));
+        assert!(snapshot.account_surface_visible(ProtocolId::Telegram));
         assert_eq!(
-            snapshot.shows_in_switcher(ProtocolId::WhatsApp),
+            snapshot.account_surface_visible(ProtocolId::WhatsApp),
             cfg!(feature = "whatsapp-web")
         );
         assert_eq!(
-            snapshot.shows_in_switcher(ProtocolId::Discord),
+            snapshot.account_surface_visible(ProtocolId::Discord),
             DiscordAdapter::bot_inbox_compiled()
         );
         assert_eq!(
-            snapshot.shows_in_switcher(ProtocolId::Slack),
+            snapshot.account_surface_visible(ProtocolId::Slack),
             cfg!(feature = "slack-oauth")
         );
         assert_eq!(
-            snapshot.shows_in_switcher(ProtocolId::Signal),
+            snapshot.account_surface_visible(ProtocolId::Signal),
             cfg!(feature = "signal-local")
         );
     }
@@ -19623,26 +19685,105 @@ mod tests {
         }
     }
 
+    /// The user did not add an account yet: the sidebar has no row. A
+    /// linked account has one, and the other services stay in Add account.
     #[test]
-    fn the_account_sidebar_lists_every_account_of_this_build() {
-        let view = Snapshot::new();
-        assert_eq!(
-            view.shows_in_switcher(ProtocolId::WhatsApp),
-            cfg!(feature = "whatsapp-web")
-        );
-        assert_eq!(
-            view.shows_in_switcher(ProtocolId::Discord),
-            DiscordAdapter::bot_inbox_compiled()
-        );
-        assert_eq!(
-            view.shows_in_switcher(ProtocolId::Slack),
-            cfg!(feature = "slack-oauth")
-        );
-        assert_eq!(
-            view.shows_in_switcher(ProtocolId::Signal),
-            cfg!(feature = "signal-local")
-        );
-        assert!(view.shows_in_switcher(ProtocolId::Telegram));
+    fn the_account_sidebar_lists_the_accounts_that_the_user_has() {
+        let mut snapshot = Snapshot::new();
+        for protocol in ProtocolId::ALL {
+            test_support::show_protocol(&mut snapshot, protocol);
+            assert!(!snapshot.shows_in_switcher(protocol), "{protocol}");
+        }
+        link(&mut snapshot, ProtocolId::WhatsApp);
+        for protocol in ProtocolId::ALL {
+            assert_eq!(
+                snapshot.shows_in_switcher(protocol),
+                protocol == ProtocolId::WhatsApp,
+                "{protocol}"
+            );
+        }
+        // A reconnect keeps the row.
+        snapshot.apply(AdapterEvent::Account {
+            protocol: ProtocolId::WhatsApp,
+            state: AccountState::Linking,
+        });
+        assert!(snapshot.shows_in_switcher(ProtocolId::WhatsApp));
+        // After an unlink the row goes.
+        link(&mut snapshot, ProtocolId::Slack);
+        snapshot.apply(AdapterEvent::Account {
+            protocol: ProtocolId::WhatsApp,
+            state: AccountState::Unlinked,
+        });
+        assert!(!snapshot.shows_in_switcher(ProtocolId::WhatsApp));
+        assert!(snapshot.shows_in_switcher(ProtocolId::Slack));
+    }
+
+    /// An account that is not linked has a row while it is open, and while
+    /// it has a problem to show.
+    #[test]
+    fn an_account_that_is_not_linked_has_a_row_while_it_needs_one() {
+        let fresh = || {
+            let mut snapshot = Snapshot::new();
+            for protocol in ProtocolId::ALL {
+                test_support::show_protocol(&mut snapshot, protocol);
+            }
+            link(&mut snapshot, ProtocolId::Telegram);
+            snapshot
+        };
+        let mut open = fresh();
+        open.select_protocol(ProtocolId::Discord);
+        assert!(open.shows_in_switcher(ProtocolId::Discord));
+        open.select_protocol(ProtocolId::Telegram);
+        assert!(!open.shows_in_switcher(ProtocolId::Discord));
+
+        for (status, shown) in [
+            (AdapterStatus::Stubbed, false),
+            (AdapterStatus::Connecting, true),
+            (AdapterStatus::Refused, true),
+            (AdapterStatus::Error, true),
+        ] {
+            let mut snapshot = fresh();
+            snapshot.apply(AdapterEvent::Status {
+                protocol: ProtocolId::Slack,
+                status,
+                detail: "The install did not end.".into(),
+            });
+            assert_eq!(
+                snapshot.shows_in_switcher(ProtocolId::Slack),
+                shown,
+                "{status:?}"
+            );
+        }
+
+        // A missing helper program is no problem for a service that the
+        // user never added. It is one for an account of an earlier run.
+        let mut missing = fresh();
+        let helper = AdapterEvent::Helper {
+            protocol: ProtocolId::WhatsApp,
+            state: HelperState::Missing,
+        };
+        missing.apply(helper);
+        missing.apply(AdapterEvent::Status {
+            protocol: ProtocolId::WhatsApp,
+            status: AdapterStatus::Error,
+            detail: "WhatsApp helper missing. Reinstall thinwire.".into(),
+        });
+        assert!(!missing.shows_in_switcher(ProtocolId::WhatsApp));
+        missing.gate_restored.insert(ProtocolId::WhatsApp);
+        assert!(missing.shows_in_switcher(ProtocolId::WhatsApp));
+
+        // Telegram waits for a phone number with this status: no login runs.
+        let mut telegram = Snapshot::new();
+        test_support::show_protocol(&mut telegram, ProtocolId::Slack);
+        link(&mut telegram, ProtocolId::Slack);
+        telegram.apply(AdapterEvent::Status {
+            protocol: ProtocolId::Telegram,
+            status: AdapterStatus::Connecting,
+            detail: "Waiting for the phone number.".into(),
+        });
+        assert!(!telegram.shows_in_switcher(ProtocolId::Telegram));
+        telegram.auth = AuthScreen::TelegramPhone;
+        assert!(telegram.shows_in_switcher(ProtocolId::Telegram));
     }
 
     #[test]
