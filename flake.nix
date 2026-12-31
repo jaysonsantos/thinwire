@@ -98,9 +98,7 @@
 
               RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
               RUST_LOG = "info";
-              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (
-                guiLibs ++ cxxLibs ++ glDrivers ++ gstLibs
-              );
+              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (guiLibs ++ cxxLibs ++ glDrivers ++ gstLibs);
               # The app finds the GStreamer plugins of the dev shell, also when
               # it runs after `nix develop --command` returns.
               GST_PLUGIN_SYSTEM_PATH_1_0 = pluginPath;
