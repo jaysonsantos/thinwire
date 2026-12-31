@@ -15,7 +15,7 @@ telegram-tdlib = [
   "thinwire-core/telegram-tdlib",
   "thinwire-protocol/telegram-tdlib",
 ]
-# Telegram voice calls through the `thinwire-telegram-calls-helper` process
+# Telegram voice and video calls through the `thinwire-telegram-calls-helper` process
 # (ADR 0020). The app does not link the media library.
 telegram-calls = ["telegram-tdlib"]
 slack-oauth = ["thinwire-core/slack-oauth", "thinwire-protocol/slack-oauth"]
@@ -38,13 +38,13 @@ video = [
   "dep:gstreamer-video",
   "image/gif",
 ]
-# Every protocol of a release build, in one switch for a local build. It is the
+# Every protocol for a local build, in one switch. It is the
 # list of `release_features` in `scripts/test-release-features.sh` without the
 # Cargo prefix, and `scripts/check-local-only-features.sh` keeps both the same.
-# `video` is not a protocol: it is the in-app video player (ADR 0015). The
-# macOS and Linux zips have it. The Windows zip does not have it yet.
+# `video` enables the camera and call display. Telegram also needs its helper.
 all-protocols = [
   "telegram-tdlib",
+  "telegram-calls",
   "slack-oauth",
   "discord-bot",
   "whatsapp-web",

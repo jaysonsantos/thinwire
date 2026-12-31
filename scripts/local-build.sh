@@ -81,7 +81,6 @@ fi
 helpers=(thinwire-whatsapp-helper thinwire-signal-helper)
 if ntgcalls="$(scripts/install-ntgcalls.sh)"; then
   eval "$ntgcalls"
-  app_features+=",telegram-calls"
   helpers+=(thinwire-telegram-calls-helper)
 else
   echo "note: no ntgcalls library, so this build has no Telegram calls." >&2

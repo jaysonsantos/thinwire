@@ -189,9 +189,9 @@ nix develop --command scripts/local-build.sh --release   # more arguments go to 
 
 This build also has Telegram voice and video calls (ADR `0020-telegram-calls`, experimental). The script downloads the pinned ntgcalls library for the helper `thinwire-telegram-calls-helper`. The calls are one-to-one. The helper removes no echo, so use a headset. No release has this yet.
 
-The script builds the app and both helpers, each in its own cargo run like a release build (one run would let `telegram-tdlib` reach the helpers). The helpers land beside the app, where it looks for them. It uses two features:
+The script builds the app and each available helper in separate Cargo runs so that the helpers do not link TDLib. It puts the helpers beside the app. It uses two app features:
 
-- `all-protocols` turns on every protocol of a release build: `telegram-tdlib`, `slack-oauth`, `discord-bot`, `whatsapp-web`, and `signal-local`. `scripts/check-local-only-features.sh` keeps this list the same as `release_features` in `scripts/test-release-features.sh`.
+- `all-protocols` enables `telegram-tdlib`, `telegram-calls`, `video`, `slack-oauth`, `discord-bot`, `whatsapp-web`, and `signal-local`. Both this preset and Cargo's `--all-features` enable Telegram video calls in the app. Use `scripts/local-build.sh` to build the required helper beside the app on Linux (x86-64 or ARM64) or Apple silicon.
 - `keychain-security-cli` reads and writes the secrets through `/usr/bin/security` and not through the Keychain API. The Keychain API asks for permission for every new binary, and a local build is a new binary each time. Apple signs `/usr/bin/security` and its path never changes, so the Keychain item trusts it and asks once. The first read of an item that an older build made can still ask once.
 
 A secret is never on a command line. A write sends the command to `security -i` on stdin, with the value as hex. A value must be printable ASCII and at most 1 KiB, and a name must be letters, digits, `.`, `_` and `-`: `security` cuts a longer command, and a cut command would store a cut value.
