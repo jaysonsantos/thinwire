@@ -8,9 +8,9 @@
 use eframe::egui::{self, RichText};
 use thinwire_protocol::CRITIC_RISK_BULLETS;
 
-use super::pairing_qr;
-use super::theme;
-use super::ui::edited;
+use super::theme::{self, space};
+use super::ui::note_box;
+use super::{login, pairing_qr};
 use thinwire_core::state::{Snapshot, WhatsAppScreen};
 use thinwire_core::{Intent, ProtocolId, SecretText, View, WhatsAppIntent};
 use thinwire_protocol::ProtocolKind;
@@ -61,162 +61,235 @@ const QR_EXPIRED: &str = "This code expired.";
 /// Starts a new pairing after the codes are used up.
 const QR_NEW_CODE: &str = "Get new code";
 
+/// Where the pair code goes on the phone.
+const CODE_STEP: &str = "On your phone, open WhatsApp > Linked devices > Link a device > Link with phone number instead, then type this code.";
+
+/// The phone field, for a pair code.
+const PHONE_STEP: &str =
+    "Your WhatsApp phone number, with the country code. You get a code to type on your phone.";
+
+/// Starts a pairing with the number of the phone field.
+const GET_CODE: &str = "Get a code";
+
+/// Starts a pairing with no phone number.
+const SHOW_QR: &str = "Show a QR code";
+
+/// What the screen shows now.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum Step {
+    Risk,
+    Phone,
+    Waiting,
+    Scan,
+    Expired,
+    Code,
+}
+
+fn step(snapshot: &Snapshot) -> Step {
+    if snapshot.whatsapp_screen != WhatsAppScreen::Pair {
+        Step::Risk
+    } else if snapshot.whatsapp_pair_code.is_some() {
+        Step::Code
+    } else if snapshot.whatsapp_qr_exhausted {
+        Step::Expired
+    } else if snapshot.whatsapp_qr.is_some() {
+        Step::Scan
+    } else if snapshot.whatsapp_started {
+        Step::Waiting
+    } else {
+        Step::Phone
+    }
+}
+
 pub(crate) fn draw(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
-    egui::CentralPanel::default().show(ui, |ui| {
-        egui::ScrollArea::vertical().show(ui, |ui| match snapshot.whatsapp_screen {
-            WhatsAppScreen::Hidden => {
-                pairing_qr::forget_pairing_qr(ui.ctx(), pairing_qr::WHATSAPP_QR);
-            }
-            WhatsAppScreen::RiskGate => {
-                // The QR stays off this screen. The user confirms the risk first.
-                pairing_qr::forget_pairing_qr(ui.ctx(), pairing_qr::WHATSAPP_QR);
+    let step = step(snapshot);
+    if step != Step::Scan {
+        // No old code stays, and none is behind the risk gate.
+        pairing_qr::forget_pairing_qr(ui.ctx(), pairing_qr::WHATSAPP_QR);
+    }
+    let opened = login::changed(ui, egui::Id::unique("whatsapp-last-step"), step);
+    let left = login::window(ui, ("whatsapp-login", step), |ui, room| {
+        login::card(ui, room, |ui| {
+            if step == Step::Risk {
                 risk_gate(ui, out);
+            } else {
+                pair_screen(ui, snapshot, step, opened, out);
             }
-            WhatsAppScreen::Pair => pair_screen(ui, snapshot, out),
         });
     });
+    // Back and Esc leave each step. After the risk gate they also stop the
+    // pairing.
+    if left {
+        out.push(Intent::WhatsApp(if step == Step::Risk {
+            WhatsAppIntent::CloseGate
+        } else {
+            WhatsAppIntent::CancelLink
+        }));
+    }
 }
 
+/// An accepted risk goes on to the QR code: there is nothing to choose
+/// between the two.
 fn risk_gate(ui: &mut egui::Ui, out: &mut Vec<Intent>) {
-    ui.heading(BAN_HEADING);
-    ui.colored_label(theme::palette(ui).warn, BAN_WARN);
-    ui.add_space(8.0);
+    login::header(
+        ui,
+        ProtocolKind::WhatsApp,
+        BAN_HEADING,
+        Some(login::Step {
+            now: 1,
+            of: 2,
+            caption: "Step 1 of 2 · Risk",
+        }),
+    );
+    ui.add_space(space::M);
+    note_box(ui, theme::palette(ui).warn, BAN_WARN);
+    ui.add_space(space::M);
     for bullet in CRITIC_RISK_BULLETS {
-        ui.label(bullet);
-        ui.add_space(6.0);
+        login::text(ui, bullet);
+        ui.add_space(space::S);
     }
-    ui.label("No QR code and no pair code are shown on this screen.");
-    ui.add_space(12.0);
-    if ui
-        .button("I understand — this can ban my account")
-        .clicked()
-    {
+    login::small(ui, "No QR code and no pair code are shown on this screen.");
+    if login::primary(ui, "I understand — this can ban my account", true) {
         out.push(Intent::WhatsApp(WhatsAppIntent::AcknowledgeRisk));
-    }
-    if ui.button("Back").clicked() {
-        out.push(Intent::WhatsApp(WhatsAppIntent::CloseGate));
+        out.push(Intent::WhatsApp(WhatsAppIntent::BeginLink));
     }
 }
 
-fn pair_screen(ui: &mut egui::Ui, snapshot: &Snapshot, out: &mut Vec<Intent>) {
-    ui.heading("Experimental pairing");
-    ui.label(
-        "The worker stays idle until you start it. A phone number stays in memory and is not placed on the command channel.",
-    );
-    ui.add_space(8.0);
-    ui.label("Optional phone for a pair code (digits). Leave blank for a QR payload only.");
-    if let Some(value) = edited(
+fn pair_screen(
+    ui: &mut egui::Ui,
+    snapshot: &Snapshot,
+    step: Step,
+    opened: bool,
+    out: &mut Vec<Intent>,
+) {
+    login::header(
         ui,
+        ProtocolKind::WhatsApp,
+        "Add WhatsApp account",
+        Some(login::Step {
+            now: 2,
+            of: 2,
+            caption: "Step 2 of 2 · Link",
+        }),
+    );
+    ui.add_space(space::M);
+    if let Some(error) = &snapshot.error {
+        login::problem(ui, error);
+        ui.add_space(space::S);
+    }
+    // With no helper program no pairing can start. The core refuses it
+    // too. Show the reason with the disabled button.
+    let missing = snapshot.helper_missing(ProtocolId::WhatsApp);
+    if missing {
+        note_box(ui, theme::palette(ui).warn, HELPER_MISSING_REASON);
+        ui.add_space(space::S);
+    }
+    match step {
+        Step::Risk | Step::Waiting => {}
+        Step::Phone => phone_form(ui, snapshot, missing, opened, out),
+        Step::Scan => {
+            if let Some(qr) = snapshot.whatsapp_qr.as_deref() {
+                scan(ui, snapshot, qr, out);
+            }
+        }
+        Step::Expired => {
+            login::text(ui, QR_EXPIRED);
+            if login::primary(ui, QR_NEW_CODE, !missing) {
+                out.push(Intent::WhatsApp(WhatsAppIntent::BeginLink));
+            }
+            phone_link(ui, out);
+        }
+        Step::Code => {
+            if let Some(code) = &snapshot.whatsapp_pair_code {
+                login::text(ui, CODE_STEP);
+                ui.add_space(space::M);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(code).monospace().size(28.0).strong());
+                });
+            }
+        }
+    }
+    login::helper_state(
+        ui,
+        snapshot.helper_notice(ProtocolId::WhatsApp),
+        (step == Step::Waiting).then_some("Waiting for WhatsApp…"),
+    );
+}
+
+/// The number for a pair code, or a QR code with no number.
+fn phone_form(
+    ui: &mut egui::Ui,
+    snapshot: &Snapshot,
+    missing: bool,
+    opened: bool,
+    out: &mut Vec<Intent>,
+) {
+    login::text(ui, PHONE_STEP);
+    let id = egui::Id::unique("whatsapp-phone-field");
+    let enter = ui.memory(|memory| memory.has_focus(id))
+        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    if let Some(value) = login::field(
+        ui,
+        id,
         &snapshot.whatsapp_phone,
         "Phone number for a pair code",
-        |text| {
-            egui::TextEdit::singleline(text)
-                .hint_text("15551234567")
-                .desired_width(240.0)
-        },
+        opened,
+        |text| egui::TextEdit::singleline(text).hint_text("15551234567"),
     ) {
         out.push(Intent::WhatsApp(WhatsAppIntent::SetPhone(SecretText::new(
             value,
         ))));
     }
     if let Some(note) = snapshot.whatsapp_phone_note {
-        ui.colored_label(theme::palette(ui).warn, note);
+        note_box(ui, theme::palette(ui).warn, note);
     }
-    // With no helper program no pairing can start. The core refuses it
-    // too. Show the reason next to the disabled button.
-    let missing = snapshot.helper_missing(ProtocolId::WhatsApp);
-    if missing {
-        ui.colored_label(theme::palette(ui).warn, HELPER_MISSING_REASON);
-    }
-    if ui
-        .add_enabled(
-            !snapshot.whatsapp_started && !missing,
-            egui::Button::new("Start experimental pairing"),
-        )
-        .clicked()
-    {
+    let ready = !missing && !snapshot.whatsapp_phone.trim().is_empty();
+    if login::primary(ui, GET_CODE, ready) || (enter && ready) {
         out.push(Intent::WhatsApp(WhatsAppIntent::BeginLink));
     }
-    // This screen draws no account row and no error block. Show the helper
-    // state here: a start that takes long, a restart, or a helper that
-    // stopped, with what to do.
-    if let Some(notice) = snapshot.helper_notice(ProtocolId::WhatsApp) {
-        ui.add_space(8.0);
-        ui.colored_label(theme::palette(ui).warn, notice.label);
-        if let Some(error) = notice.error {
-            ui.label(format!("What happened: {}", error.happened));
-            ui.label(format!("Why: {}", error.why));
-            ui.label(format!("What to do: {}", error.next));
-            ui.label("You can also start the pairing again here.");
-        }
-    }
-    // The payload can wrap as several `2@` lines. It is one string. The image
-    // encodes that whole string. The text is not drawn and not logged.
-    if snapshot.whatsapp_qr_exhausted {
-        ui.add_space(8.0);
-        ui.label(QR_EXPIRED);
-        if ui.button(QR_NEW_CODE).clicked() {
-            out.push(Intent::WhatsApp(WhatsAppIntent::BeginLink));
-        }
-        pairing_qr::forget_pairing_qr(ui.ctx(), pairing_qr::WHATSAPP_QR);
-    } else if let Some(qr) = snapshot.whatsapp_qr.as_deref() {
-        ui.add_space(8.0);
-        ui.label(SCAN_STEP);
-        match pairing_qr::show_pairing_qr(
-            ui,
-            pairing_qr::WHATSAPP_QR,
-            snapshot.whatsapp_pairing_generation(),
-            qr,
-        ) {
-            pairing_qr::PairingQr::Shown => {
-                ui.add_space(8.0);
-                ui.colored_label(theme::palette(ui).warn, QR_WARNING);
-                ui.heading(BAN_HEADING);
-                ui.colored_label(theme::palette(ui).warn, BAN_WARN);
-                if phone_link(ui, false).clicked() {
-                    out.push(Intent::WhatsApp(WhatsAppIntent::LinkWithPhone));
-                }
-            }
-            // The payload does not fit. The weak line is already drawn.
-            // Do not draw the payload text.
-            pairing_qr::PairingQr::TooLarge => {
-                if phone_link(ui, true).clicked() {
-                    out.push(Intent::WhatsApp(WhatsAppIntent::LinkWithPhone));
-                }
-                ui.heading(BAN_HEADING);
-                ui.colored_label(theme::palette(ui).warn, BAN_WARN);
-            }
-        }
-    } else {
-        pairing_qr::forget_pairing_qr(ui.ctx(), pairing_qr::WHATSAPP_QR);
-    }
-    if let Some(code) = &snapshot.whatsapp_pair_code {
-        ui.add_space(8.0);
-        ui.label("Pair code from the worker. Do not commit it or log it.");
-        ui.monospace(code);
-    }
-    ui.add_space(12.0);
-    ui.label(
-        RichText::new("Cancel returns to the shell and stops the worker task.")
-            .small()
-            .weak(),
-    );
-    if ui.button("Cancel pairing").clicked() {
-        out.push(Intent::WhatsApp(WhatsAppIntent::CancelLink));
+    if !missing && ui.link(SHOW_QR).clicked() {
+        // A number in the field asks for a pair code.
+        out.push(Intent::WhatsApp(WhatsAppIntent::SetPhone(SecretText::new(
+            String::new(),
+        ))));
+        out.push(Intent::WhatsApp(WhatsAppIntent::BeginLink));
     }
 }
 
-/// The phone pair-code action. `highlighted` is the filled button used when
-/// the QR image cannot be drawn.
-fn phone_link(ui: &mut egui::Ui, highlighted: bool) -> egui::Response {
-    if highlighted {
-        let palette = theme::palette(ui);
-        ui.add(
-            egui::Button::new(RichText::new(PHONE_LINK).color(palette.on_accent))
-                .fill(palette.accent),
-        )
-    } else {
-        ui.add(egui::Button::new(RichText::new(PHONE_LINK).small().weak()).frame(false))
+/// The payload can wrap as several `2@` lines. It is one string. The image
+/// encodes that whole string. The text is not drawn and not logged.
+fn scan(ui: &mut egui::Ui, snapshot: &Snapshot, qr: &str, out: &mut Vec<Intent>) {
+    login::text(ui, SCAN_STEP);
+    ui.add_space(space::S);
+    match pairing_qr::show_pairing_qr(
+        ui,
+        pairing_qr::WHATSAPP_QR,
+        snapshot.whatsapp_pairing_generation(),
+        qr,
+    ) {
+        pairing_qr::PairingQr::Shown => {
+            ui.add_space(space::S);
+            note_box(ui, theme::palette(ui).warn, QR_WARNING);
+            phone_link(ui, out);
+        }
+        // The payload does not fit. The weak line is already drawn.
+        // Do not draw the payload text.
+        pairing_qr::PairingQr::TooLarge => {
+            if login::primary(ui, PHONE_LINK, true) {
+                out.push(Intent::WhatsApp(WhatsAppIntent::LinkWithPhone));
+            }
+        }
+    }
+    ui.add_space(space::S);
+    login::small(ui, BAN_HEADING);
+    login::small(ui, BAN_WARN);
+}
+
+/// The way to the phone pair code. It is less than the QR code.
+fn phone_link(ui: &mut egui::Ui, out: &mut Vec<Intent>) {
+    ui.add_space(space::XS);
+    if ui.link(PHONE_LINK).clicked() {
+        out.push(Intent::WhatsApp(WhatsAppIntent::LinkWithPhone));
     }
 }
 
@@ -228,14 +301,15 @@ mod tests {
     use thinwire_core::secrets::SecretStore;
     use thinwire_core::settings::Settings;
     use thinwire_core::state::Snapshot;
-    use thinwire_core::{Intent, View, WhatsAppIntent};
+    use thinwire_core::{Intent, SecretText, View, WhatsAppIntent};
     use thinwire_protocol::{
         AccountState, AdapterEvent, AdapterStatus, ProtocolId, RedactedPairingSecret,
         WHATSAPP_QR_EXHAUSTED, WhatsAppPhoneVault,
     };
 
     use super::{
-        BAN_HEADING, BAN_WARN, PHONE_LINK, QR_EXPIRED, QR_NEW_CODE, QR_WARNING, SCAN_STEP,
+        BAN_HEADING, BAN_WARN, CODE_STEP, GET_CODE, PHONE_LINK, PHONE_STEP, QR_EXPIRED,
+        QR_NEW_CODE, QR_WARNING, SCAN_STEP, SHOW_QR,
     };
     use crate::app::pairing_qr::{self, QR_IMAGE_LABEL};
     use crate::app::theme;
@@ -317,6 +391,10 @@ mod tests {
 
     fn draw_gate(ui: &mut egui::Ui, state: &mut PairUi) {
         theme::install(ui.ctx());
+        // The text styles come with the next pass.
+        if !ui.style().text_styles.contains_key(&theme::display()) {
+            return;
+        }
         let view = View::from_parts(&state.snapshot, &state.store, &state.settings);
         super::draw(ui, &view, &mut state.intents);
     }
@@ -441,16 +519,14 @@ mod tests {
         harness.state_mut().show_payload(PAYLOAD);
         harness.run_steps(2);
         let image = image_rects(&harness)[0];
-        let link = harness
-            .get_by_role_and_label(Role::Button, PHONE_LINK)
-            .rect();
+        let link = harness.get_by_role_and_label(Role::Link, PHONE_LINK).rect();
         assert!(
             link.top() + 1.0 >= image.bottom(),
             "the phone link is under the QR"
         );
         harness.state_mut().intents.clear();
         harness
-            .get_by_role_and_label(Role::Button, PHONE_LINK)
+            .get_by_role_and_label(Role::Link, PHONE_LINK)
             .click();
         harness.run_steps(1);
         assert_eq!(
@@ -495,9 +571,7 @@ mod tests {
         }
         harness.run_steps(2);
         assert!(image_rects(&harness).is_empty(), "the QR stays off");
-        harness.get_by_label(
-            "Optional phone for a pair code (digits). Leave blank for a QR payload only.",
-        );
+        harness.get_by_label(CODE_STEP);
         harness.get_by_label("1234-5678");
         assert!(harness.query_by_label(PAYLOAD).is_none());
         assert!(harness.query_by_label_contains("2@").is_none());
@@ -551,5 +625,100 @@ mod tests {
             harness.state().intents,
             vec![Intent::WhatsApp(WhatsAppIntent::LinkWithPhone)]
         );
+    }
+
+    /// An accepted risk asks for the QR code at once.
+    #[test]
+    fn the_accepted_risk_goes_on_to_the_qr_code() {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(720.0, 1100.0))
+            .build_ui_state(draw_gate, PairUi::risk_gate());
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, "I understand — this can ban my account")
+            .click();
+        harness.run_steps(1);
+        assert_eq!(
+            harness.state().intents,
+            [
+                Intent::WhatsApp(WhatsAppIntent::AcknowledgeRisk),
+                Intent::WhatsApp(WhatsAppIntent::BeginLink)
+            ]
+        );
+        let state = harness.state_mut();
+        state.snapshot.acknowledge_whatsapp_risk();
+        state.begin();
+        harness.run_steps(2);
+        harness.get_by_label("Waiting for WhatsApp…");
+        assert!(harness.query_by_label(PHONE_STEP).is_none());
+    }
+
+    /// The phone form: a number gives a pair code, and the QR code needs no
+    /// number, also when the field has one.
+    #[test]
+    fn the_phone_form_asks_for_a_code_or_a_qr_code() {
+        let mut ui = PairUi::risk_gate();
+        ui.snapshot.acknowledge_whatsapp_risk();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(720.0, 1100.0))
+            .build_ui_state(draw_gate, ui);
+        harness.run_steps(3);
+        harness.get_by_label(PHONE_STEP);
+        let begin = Intent::WhatsApp(WhatsAppIntent::BeginLink);
+        harness
+            .get_by_role_and_label(Role::Button, GET_CODE)
+            .click();
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(2);
+        assert!(!harness.state().intents.contains(&begin), "no number yet");
+
+        harness
+            .state_mut()
+            .snapshot
+            .set_whatsapp_phone("15551234567".into());
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::Button, GET_CODE)
+            .click();
+        harness.run_steps(1);
+        assert_eq!(harness.state().intents, std::slice::from_ref(&begin));
+
+        harness.state_mut().intents.clear();
+        harness.get_by_label(SHOW_QR).click();
+        harness.run_steps(1);
+        assert_eq!(
+            harness.state().intents,
+            [
+                Intent::WhatsApp(WhatsAppIntent::SetPhone(SecretText::new(String::new()))),
+                begin
+            ]
+        );
+    }
+
+    /// A pairing that failed says why, over the phone form.
+    #[test]
+    fn a_failed_pairing_says_why() {
+        let mut ui = PairUi::risk_gate();
+        ui.snapshot.acknowledge_whatsapp_risk();
+        ui.begin();
+        ui.snapshot.apply(AdapterEvent::Account {
+            protocol: ProtocolId::WhatsApp,
+            state: AccountState::Linking,
+        });
+        ui.snapshot.apply(AdapterEvent::Status {
+            protocol: ProtocolId::WhatsApp,
+            status: AdapterStatus::Error,
+            detail: "An invented reason.".into(),
+        });
+        ui.snapshot.apply(AdapterEvent::Account {
+            protocol: ProtocolId::WhatsApp,
+            state: AccountState::Unlinked,
+        });
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(720.0, 1100.0))
+            .build_ui_state(draw_gate, ui);
+        harness.run_steps(3);
+        harness.get_by_label_contains("An invented reason.");
+        harness.get_by_label(PHONE_STEP);
     }
 }

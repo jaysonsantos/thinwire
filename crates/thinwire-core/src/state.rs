@@ -477,6 +477,16 @@ pub struct HelperNotice<'a> {
     pub error: Option<&'a UserError>,
 }
 
+/// How to link a Discord account: there is no login screen for the token.
+#[must_use]
+pub fn discord_token_steps(account: ProtocolId) -> String {
+    format!(
+        "Put the bot token of {} in the keychain as {}, then restart thinwire.",
+        account.label(),
+        account.scoped(thinwire_protocol::DISCORD_SECRET_BOT_TOKEN)
+    )
+}
+
 /// The tray note when a dropped or pasted file is not a photo or a video.
 pub const ATTACH_ONLY_MEDIA: &str = "Only photos and videos can be attached.";
 /// The tray note when the tray is full.
@@ -820,6 +830,19 @@ pub struct Snapshot {
     /// The accounts whose saved gate acceptance started their helper: the
     /// user linked them, or started to, in an earlier run.
     gate_restored: HashSet<ProtocolId>,
+    /// The list of services is open over the inbox, to add an account.
+    adding: bool,
+    /// The account whose login started from the list of services.
+    adding_login: Option<ProtocolId>,
+    /// The user opened the Telegram login that is on screen. It fills the
+    /// window then. A login that opens by itself, after a session ended,
+    /// keeps the sidebar.
+    own_login: bool,
+    /// The accounts whose first login did not finish in this run. They have
+    /// no row in the sidebar.
+    unfinished: HashSet<ProtocolId>,
+    /// The accounts whose first login ended in a link. The core saves them.
+    finished: Vec<ProtocolId>,
     /// Test hook: protocols the shell hides even with their feature on, so a
     /// test holds in every feature build (qa on #111).
     #[cfg(any(test, feature = "test-support"))]
@@ -1388,6 +1411,11 @@ impl Snapshot {
             sessions: HashSet::new(),
             extra_visible: HashSet::new(),
             gate_restored: HashSet::new(),
+            adding: false,
+            adding_login: None,
+            own_login: false,
+            unfinished: HashSet::new(),
+            finished: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
             hidden_for_test: HashSet::new(),
             scroll_to_selected: false,
@@ -1599,6 +1627,20 @@ impl Snapshot {
                     if matches!(status, AdapterStatus::Error | AdapterStatus::Refused) {
                         // A failed load does not send its end event. Stop the spinners.
                         self.stop_spinners(protocol, None);
+                        // The pair screen draws no account row, so it needs
+                        // the reason. Used-up codes have their own screen.
+                        #[cfg(feature = "whatsapp-web")]
+                        if self.whatsapp_screen_of(protocol)
+                            && self.whatsapp_screen == WhatsAppScreen::Pair
+                            && self.whatsapp_started
+                            && !self.whatsapp_qr_exhausted
+                        {
+                            self.set_error(
+                                "WhatsApp linking failed.",
+                                detail.as_str(),
+                                "Start linking again.",
+                            );
+                        }
                         #[cfg(feature = "signal-local")]
                         if self.signal_screen_of(protocol)
                             && detail == thinwire_protocol::SIGNAL_DEVICE_REMOVED
@@ -2379,6 +2421,7 @@ impl Snapshot {
     /// Open the login screen of `account` (ADR 0014). A login of the same
     /// protocol that is open already stays.
     pub fn open_login(&mut self, account: ProtocolId, store: &SecretStore) {
+        self.note_login_start(account);
         match account.kind() {
             // The login screens fill the center. Ready selects the account.
             ProtocolKind::Telegram => {
@@ -2413,18 +2456,15 @@ impl Snapshot {
                 }
             }
             ProtocolKind::Discord => {
-                self.status_text = format!(
-                    "Put the bot token of {} in the keychain as {}, then restart thinwire.",
-                    account.label(),
-                    account.scoped(thinwire_protocol::DISCORD_SECRET_BOT_TOKEN)
-                );
+                self.status_text = discord_token_steps(account);
             }
             ProtocolKind::Slack => {
-                self.status_text = format!(
-                    "Install the Slack app in the workspace of {} with Add Slack workspace.",
-                    account.label()
-                );
+                self.push(AdapterCommand::Connect { protocol: account });
             }
+        }
+        // A new account is not open before it links: the open chat stays.
+        if self.is_unfinished(account) {
+            return;
         }
         self.select_protocol(account);
     }
@@ -2433,6 +2473,7 @@ impl Snapshot {
     /// Another account parks the login state of account 0 and gets it back
     /// when its login ends.
     fn begin_telegram_login(&mut self, account: ProtocolId, store: &SecretStore) {
+        self.own_login = true;
         if account.slot() == 0 {
             if self.telegram_login_account.slot() == 0 {
                 self.open_add_account(store);
@@ -2702,6 +2743,9 @@ impl Snapshot {
     pub fn center_view(&self) -> CenterView {
         if self.auth != AuthScreen::Idle {
             return CenterView::Auth;
+        }
+        if self.adding {
+            return CenterView::FirstRun;
         }
         // Any linked protocol shows the inbox, not only Telegram (shell plan 2).
         // A previous Signal number is local history. It opens with no session.
@@ -4968,12 +5012,17 @@ impl Snapshot {
 
     /// The account sidebar shows this row: an account that the user has. A
     /// service that the user never added has no row, only its entry in Add
-    /// account. An account that is not linked keeps its row while a login
-    /// runs, while it has a problem to show, and while it is open.
+    /// account, and it gets no row before its first login ends in a link. An
+    /// account that is not linked keeps its row while a reconnect runs, while
+    /// it has a problem to show, and while it is open.
     #[must_use]
     pub fn row_in_sidebar(&self, row: &AccountRow) -> bool {
         let id = row.caps.id;
         if !self.account_surface_visible(id) {
+            return false;
+        }
+        // Its login is not done: the user does not have this account yet.
+        if self.is_unfinished(id) && row.signal_retained.is_none() {
             return false;
         }
         // An account after account 0 has Link and Remove on its row. A
@@ -4999,6 +5048,144 @@ impl Snapshot {
             || self.login_of(id)
             // First run has no open account: the default one is not a choice.
             || self.any_linked() && self.account_row_selected(row)
+    }
+
+    /// The user has no account yet: the window shows only the services, or
+    /// the login of the first one, with no sidebar and no chat list. An
+    /// account of an earlier run that did not link yet, or that has a
+    /// problem, keeps the sidebar: its row says what happens.
+    #[must_use]
+    pub fn welcome(&self) -> bool {
+        matches!(self.center_view(), CenterView::FirstRun | CenterView::Auth)
+            && !self.any_linked()
+            && self.split.is_none()
+            && self.gate_restored.is_empty()
+            && !self.signal_device_removed()
+            && !self.accounts.iter().any(|row| {
+                self.account_surface_visible(row.caps.id)
+                    && !self.is_unfinished(row.caps.id)
+                    && (row.caps.id.slot() != 0
+                        || row.signal_retained.is_some()
+                        || row.store_access.is_some()
+                        || row.helper_stopped())
+            })
+    }
+
+    /// The first login of `account` started in this run and did not end in a
+    /// link.
+    #[must_use]
+    pub fn is_unfinished(&self, account: ProtocolId) -> bool {
+        self.unfinished.contains(&account) && !self.has_session(account)
+    }
+
+    /// `account` is new: it has no row until it links.
+    pub(crate) fn mark_unfinished(&mut self, account: ProtocolId) {
+        if !self.has_session(account) {
+            self.unfinished.insert(account);
+        }
+    }
+
+    /// A login of `account` starts. An account that has a row keeps it.
+    fn note_login_start(&mut self, account: ProtocolId) {
+        self.adding_login = self.adding.then_some(account);
+        let shown = self.accounts.iter().any(|row| {
+            row.caps.id == account && row.signal_retained.is_none() && self.row_in_sidebar(row)
+        });
+        if !shown {
+            self.mark_unfinished(account);
+        }
+    }
+
+    /// `account` linked. When it is a new one, or the list of services
+    /// started its login, the window shows it.
+    fn finish_adding(&mut self, account: ProtocolId) {
+        let new = self.unfinished.remove(&account);
+        if new {
+            self.finished.push(account);
+        } else if self.adding_login != Some(account) {
+            return;
+        }
+        self.adding = false;
+        self.adding_login = None;
+        self.select_protocol(account);
+    }
+
+    /// The new accounts that linked since the last call.
+    pub(crate) fn take_finished_accounts(&mut self) -> Vec<ProtocolId> {
+        std::mem::take(&mut self.finished)
+    }
+
+    /// The list of services is open, over the inbox.
+    #[must_use]
+    pub const fn adding_account(&self) -> bool {
+        self.adding
+    }
+
+    /// Open the list of services. The welcome screen is that list already.
+    pub fn open_add_list(&mut self) {
+        self.adding = !self.welcome();
+    }
+
+    /// Close the list of services: the inbox shows again, as it was. A Slack
+    /// install that waits for the browser stops.
+    pub fn close_add_list(&mut self) {
+        self.adding = false;
+        self.adding_login = None;
+        if self.slack_install().is_some() {
+            self.cancel_slack_install();
+        }
+    }
+
+    /// The new Slack account whose install waits for the browser.
+    fn slack_install(&self) -> Option<ProtocolId> {
+        self.accounts
+            .iter()
+            .find(|row| {
+                row.caps.id.is(ProtocolKind::Slack)
+                    && row.status == AdapterStatus::Connecting
+                    && self.is_unfinished(row.caps.id)
+            })
+            .map(|row| row.caps.id)
+    }
+
+    /// Stop the Slack install that waits for the browser.
+    pub fn cancel_slack_install(&mut self) {
+        let protocol = self.slack_install().unwrap_or(ProtocolId::Slack);
+        self.push(AdapterCommand::Disconnect { protocol });
+    }
+
+    /// The window has no sidebar: only the services, or a login that the
+    /// user opened.
+    #[must_use]
+    pub fn setup_fills_window(&self) -> bool {
+        self.welcome() || self.adding || (self.auth != AuthScreen::Idle && self.own_login)
+    }
+
+    /// The account that the next login of `kind` is for: account 0 while it
+    /// is not linked, then an added account that is not linked, then the
+    /// next free number. `None` when every number is in use.
+    #[must_use]
+    pub fn account_to_add(&self, kind: ProtocolKind) -> Option<ProtocolId> {
+        let first = ProtocolId::primary(kind);
+        if self.account_free(first) {
+            return Some(first);
+        }
+        self.account_ids()
+            .into_iter()
+            .find(|account| {
+                account.is(kind) && account.slot() != 0 && !self.protocol_linked(*account)
+            })
+            .or_else(|| self.next_account(kind))
+    }
+
+    /// The user left the login of `account`. An acceptance of an earlier
+    /// run no longer counts as an account, so the welcome screen can come
+    /// back. A linked account keeps it.
+    #[cfg(any(feature = "whatsapp-web", feature = "signal-local"))]
+    fn give_up_saved_gate(&mut self, account: ProtocolId) {
+        if !self.has_session(account) {
+            self.gate_restored.remove(&account);
+        }
     }
 
     /// A login or a resume of `account` runs.
@@ -5842,6 +6029,8 @@ impl Snapshot {
         if !self.can_add_account() {
             return;
         }
+        self.own_login = true;
+        self.note_login_start(ProtocolId::Telegram);
         self.open_telegram(store);
     }
 
@@ -5938,9 +6127,11 @@ impl Snapshot {
     pub fn center_key(&mut self, key: AuthKey, store: &SecretStore) {
         match self.center_view() {
             CenterView::FirstRun => {
-                // Same call as the Add Telegram button, with its guard (qa L3).
+                // Same call as Add account for Telegram, with its guard (qa L3).
                 if key == AuthKey::Enter {
                     self.open_add_account(store);
+                } else if self.adding {
+                    self.close_add_list();
                 }
             }
             CenterView::Auth => self.auth_key(key, store),
@@ -6712,6 +6903,7 @@ impl Snapshot {
         self.error = None;
         self.auth_busy = false;
         self.prefill_from_store(store);
+        self.own_login = true;
         self.auth = AuthScreen::TelegramApi;
         self.status_text =
             "Advanced: custom Telegram API credentials. The keychain override wins over the publisher pair. Values are not logged.".into();
@@ -6764,6 +6956,7 @@ impl Snapshot {
                 self.ended_accounts.push(self.telegram_login_account);
             }
             TelegramAuthPhase::NeedPhone if resuming => {
+                self.own_login = false;
                 // The worker drops the stale session marker on this path.
                 self.auth = AuthScreen::TelegramPhone;
                 self.auth_notice = Some(SESSION_ENDED_NOTICE.into());
@@ -6830,6 +7023,7 @@ impl Snapshot {
         self.status_text = "Telegram is ready. Loading the chat list.".into();
         // Another account linked: the screens are for account 0 again.
         self.restore_telegram_login();
+        self.finish_adding(account);
     }
 
     /// The live session ended elsewhere. Drop the old inbox, then start a new
@@ -7311,6 +7505,7 @@ impl Snapshot {
                     self.signal_checking = false;
                     self.finish_signal_link();
                 }
+                self.finish_adding(protocol);
             }
             AccountState::Unlinked if had_session || before != AccountState::Unlinked => {
                 #[cfg(feature = "signal-local")]
@@ -9478,6 +9673,7 @@ impl Snapshot {
             self.cancel_whatsapp_link(phone);
             return;
         }
+        self.give_up_saved_gate(self.whatsapp_link_account);
         self.whatsapp_screen = WhatsAppScreen::Hidden;
         self.whatsapp_phone.clear();
         self.whatsapp_phone_note = None;
@@ -9672,8 +9868,11 @@ impl Snapshot {
         self.whatsapp_started = false;
         self.whatsapp_risk_acknowledged = false;
         self.whatsapp_screen = WhatsAppScreen::Hidden;
+        // The login screen showed why it failed. The user gave up on it.
+        self.error = None;
         self.status_text = "WhatsApp pairing cancelled.".into();
         self.push(AdapterCommand::WhatsAppCancelLink);
+        self.give_up_saved_gate(self.whatsapp_link_account);
         self.whatsapp_link_account = ProtocolId::WhatsApp;
     }
 
@@ -9913,8 +10112,11 @@ impl Snapshot {
         // account 0 (ADR 0014).
         self.signal_notice_forget |= self.signal_link_account.slot() == 0;
         self.signal_screen = SignalScreen::Hidden;
+        // The login screen showed why it failed. The user gave up on it.
+        self.error = None;
         self.status_text = "Signal linking cancelled.".into();
         self.push(AdapterCommand::SignalCancelLink);
+        self.give_up_saved_gate(self.signal_link_account);
         self.signal_link_account = ProtocolId::Signal;
     }
 }
@@ -19716,6 +19918,66 @@ mod tests {
         });
         assert!(!snapshot.shows_in_switcher(ProtocolId::WhatsApp));
         assert!(snapshot.shows_in_switcher(ProtocolId::Slack));
+    }
+
+    /// The welcome screen shows only for a user with no account. A linked
+    /// account, a saved one, or one with a problem brings the sidebar.
+    #[test]
+    fn the_welcome_screen_ends_with_the_first_account() {
+        let fresh = || {
+            let mut snapshot = Snapshot::new();
+            snapshot.resume = Resume::Settled;
+            for protocol in ProtocolId::ALL {
+                test_support::show_protocol(&mut snapshot, protocol);
+            }
+            snapshot
+        };
+        let mut login = fresh();
+        assert!(login.welcome());
+        login.auth = AuthScreen::TelegramPhone;
+        assert!(login.welcome(), "the first login keeps the full window");
+
+        let mut linked = fresh();
+        link(&mut linked, ProtocolId::WhatsApp);
+        assert!(!linked.welcome());
+        linked.auth = AuthScreen::TelegramPhone;
+        assert!(!linked.welcome(), "a second login keeps the sidebar");
+
+        // An install in the browser does not change the screen.
+        let mut slack = fresh();
+        slack.apply(AdapterEvent::Status {
+            protocol: ProtocolId::Slack,
+            status: AdapterStatus::Connecting,
+            detail: "Approve the install.".into(),
+        });
+        assert!(slack.welcome());
+
+        let mut saved = fresh();
+        saved.gate_restored.insert(ProtocolId::WhatsApp);
+        assert!(!saved.welcome(), "a saved account can still link");
+
+        // The user gives up: the welcome screen comes back.
+        #[cfg(feature = "whatsapp-web")]
+        {
+            saved.open_whatsapp_risk_gate();
+            saved.close_whatsapp_gate(&WhatsAppPhoneVault::new());
+            assert!(saved.welcome());
+        }
+        #[cfg(feature = "signal-local")]
+        {
+            let mut signal = fresh();
+            signal.restore_signal_notice();
+            assert!(!signal.welcome());
+            signal.open_signal_notice();
+            signal.close_signal_gate();
+            assert!(signal.welcome());
+        }
+
+        let mut second = fresh();
+        assert!(
+            second.add_account_row(ProtocolId::account(ProtocolKind::Telegram, 1).expect("slot"))
+        );
+        assert!(!second.welcome(), "its row has Link and Remove");
     }
 
     /// An account that is not linked has a row while it is open, and while

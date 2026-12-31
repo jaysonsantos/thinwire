@@ -516,30 +516,40 @@ impl Core {
             );
             return;
         }
-        let first = ProtocolId::primary(kind);
-        // An added account that is not linked yet comes before a new one.
-        let unlinked = self.state.account_ids().into_iter().find(|account| {
-            account.is(kind) && account.slot() != 0 && !self.state.protocol_is_linked(*account)
-        });
-        let account = if self.state.account_free(first) {
-            first
-        } else if let Some(unlinked) = unlinked {
-            unlinked
-        } else {
-            let Some(next) = self.state.next_account(kind) else {
-                self.state.status_text = format!(
-                    "{} has {} accounts at most.",
-                    kind.display_name(),
-                    thinwire_protocol::MAX_ACCOUNT_SLOT + 1
-                );
-                return;
-            };
-            self.register_account(next);
-            self.settings.add_extra_account(next);
-            self.save_account_order();
-            next
+        let Some(account) = self.state.account_to_add(kind) else {
+            self.state.status_text = format!(
+                "{} has {} accounts at most.",
+                kind.display_name(),
+                thinwire_protocol::MAX_ACCOUNT_SLOT + 1
+            );
+            return;
         };
+        if !self.state.account_ids().contains(&account) {
+            self.register_account(account);
+            // No row and nothing in the settings before it links
+            // ([`Self::save_finished_accounts`]).
+            self.state.mark_unfinished(account);
+        }
+        if kind == ProtocolKind::Discord {
+            // There is no login screen: the list shows the steps. The next
+            // start reads the token, so the settings must name the account.
+            if account.slot() != 0 {
+                self.settings.add_extra_account(account);
+                self.save_account_order();
+            }
+            return;
+        }
         self.link_account(account);
+    }
+
+    /// Save each new account that linked: the next start makes its row.
+    fn save_finished_accounts(&mut self) {
+        for account in self.state.take_finished_accounts() {
+            if account.slot() != 0 {
+                self.settings.add_extra_account(account);
+                self.save_account_order();
+            }
+        }
     }
 
     /// Open the login screen of `account`.
@@ -800,6 +810,7 @@ impl Core {
                 applied = true;
             }
         }
+        self.save_finished_accounts();
         self.finish_unlinks();
         for protocol in self.state.take_ended_accounts() {
             // The next account must not get these mutes (#153 review).
@@ -1086,6 +1097,19 @@ impl Core {
     ///
     /// Frontend thread only. See [`Core`] "Threads".
     pub fn dispatch(&mut self, intent: Intent) {
+        // These open something in the inbox, so the list over it closes.
+        if self.state.adding_account()
+            && matches!(
+                intent,
+                Intent::SelectProtocol(_)
+                    | Intent::SelectAll
+                    | Intent::SelectRetainedSignal(_)
+                    | Intent::JumpToChat { .. }
+                    | Intent::OpenFromNotification(_)
+            )
+        {
+            self.state.close_add_list();
+        }
         match intent {
             Intent::SelectProtocol(protocol) => {
                 self.state.select_protocol(protocol);
@@ -1095,6 +1119,8 @@ impl Core {
                 self.state.select_all();
                 self.settings.set_inbox_all(self.state.pane.all);
             }
+            Intent::OpenAddAccount => self.state.open_add_list(),
+            Intent::CloseAddAccount => self.state.close_add_list(),
             Intent::AddAccount(kind) => self.add_account(kind),
             Intent::LinkAccount(account) => self.link_account(account),
             Intent::RemoveAccount(account) => self.remove_account(account),
@@ -1424,16 +1450,8 @@ impl Core {
                     protocol: ProtocolId::Discord,
                 });
             }
-            Intent::Slack(SlackIntent::Connect) => {
-                self.state.queue(AdapterCommand::Connect {
-                    protocol: ProtocolId::Slack,
-                });
-            }
-            Intent::Slack(SlackIntent::Cancel) => {
-                self.state.queue(AdapterCommand::Disconnect {
-                    protocol: ProtocolId::Slack,
-                });
-            }
+            Intent::Slack(SlackIntent::Connect) => self.link_account(ProtocolId::Slack),
+            Intent::Slack(SlackIntent::Cancel) => self.state.cancel_slack_install(),
             Intent::Signal(intent) => self.signal_gate(intent),
         }
         self.state.sync_viewed();
@@ -2326,32 +2344,96 @@ mod tests {
     }
 
     /// Add account uses account 0 when it is free. With account 0 linked,
-    /// it adds account 1 and remembers it. A second click uses that account
-    /// again while it is not linked.
+    /// it takes account 1. That account has no row and no place in the
+    /// settings before it links, and a second click uses it again.
     #[tokio::test(flavor = "multi_thread")]
-    async fn add_account_reuses_an_account_that_is_not_linked() {
+    async fn a_new_account_shows_and_is_saved_when_it_links() {
         let mut core = memory_core();
+        let link = |core: &mut Core, account: ProtocolId| {
+            core.state.apply(AdapterEvent::Account {
+                protocol: account,
+                state: thinwire_protocol::AccountState::Linked,
+            });
+            core.pump();
+        };
+        let shown = |core: &Core, account: ProtocolId| {
+            core.view()
+                .accounts
+                .iter()
+                .any(|row| row.caps.id == account && core.view().row_in_sidebar(row))
+        };
         core.dispatch(Intent::AddAccount(ProtocolKind::Telegram));
-        assert!(
-            core.settings.extra_accounts().is_empty(),
-            "account 0 was free"
-        );
+        assert!(!shown(&core, ProtocolId::Telegram), "a login runs");
         core.dispatch(Intent::Telegram(crate::TelegramIntent::Cancel));
+        assert!(core.view().welcome());
         core.state.apply(AdapterEvent::TelegramAuth {
             phase: thinwire_protocol::TelegramAuthPhase::Ready,
         });
+        link(&mut core, ProtocolId::Telegram);
+        assert!(shown(&core, ProtocolId::Telegram));
+        assert!(core.settings.extra_accounts().is_empty());
+
+        let second = ProtocolId::account(ProtocolKind::Telegram, 1).expect("slot");
+        core.dispatch(Intent::OpenAddAccount);
+        for _ in 0..2 {
+            core.dispatch(Intent::AddAccount(ProtocolKind::Telegram));
+            core.pump();
+            assert!(!shown(&core, second));
+            assert!(core.settings.extra_accounts().is_empty());
+            assert_eq!(core.view().pane.protocol, ProtocolId::Telegram);
+            core.state.end_login_of(second);
+        }
+        assert!(core.view().adding_account());
+        link(&mut core, second);
+        assert!(shown(&core, second));
+        assert!(!core.view().adding_account(), "the inbox shows");
+        assert_eq!(core.view().pane.protocol, second);
+        assert_eq!(core.settings.extra_accounts(), [second]);
+    }
+
+    /// Back in the list of services leaves the inbox as it was. A saved
+    /// account that is not linked keeps its row while its login is open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_list_of_services_opens_over_the_inbox() {
+        let second = ProtocolId::account(ProtocolKind::Telegram, 1).expect("slot");
+        let mut settings = temp_settings();
+        settings.add_extra_account(second);
+        let mut core = Core::new(
+            &Handle::current(),
+            CoreConfig::new(settings).with_memory_secrets(),
+        );
         core.state.apply(AdapterEvent::Account {
             protocol: ProtocolId::Telegram,
             state: thinwire_protocol::AccountState::Linked,
         });
-        assert!(core.state.protocol_is_linked(ProtocolId::Telegram));
-        let second = ProtocolId::account(ProtocolKind::Telegram, 1).expect("slot");
-        for _ in 0..2 {
-            core.dispatch(Intent::AddAccount(ProtocolKind::Telegram));
-            core.state.end_login_of(second);
-        }
-        assert_eq!(core.settings.extra_accounts(), [second]);
-        assert!(core.view().account_ids().contains(&second));
+        core.pump();
+        let pane = core.view().pane.protocol;
+        assert!(!core.view().setup_fills_window());
+        core.dispatch(Intent::OpenAddAccount);
+        assert!(core.view().setup_fills_window());
+        assert_eq!(
+            core.view().center_view(),
+            crate::state::CenterView::FirstRun
+        );
+        core.dispatch(Intent::CloseAddAccount);
+        assert!(!core.view().setup_fills_window());
+        assert_eq!(core.view().pane.protocol, pane);
+        core.dispatch(Intent::OpenAddAccount);
+        core.dispatch(Intent::Key(crate::AuthKey::Escape));
+        assert!(!core.view().setup_fills_window());
+        core.dispatch(Intent::OpenAddAccount);
+        core.dispatch(Intent::SelectProtocol(ProtocolId::Telegram));
+        assert!(!core.view().setup_fills_window(), "the inbox shows");
+
+        core.dispatch(Intent::LinkAccount(second));
+        assert!(core.view().setup_fills_window(), "Link opens the login");
+        let view = core.view();
+        assert!(
+            view.accounts
+                .iter()
+                .any(|row| row.caps.id == second && view.row_in_sidebar(row)),
+            "a saved account keeps its row"
+        );
     }
 
     /// A WhatsApp account with no helper builder has no adapter. Its row
