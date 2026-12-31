@@ -1410,8 +1410,17 @@ impl Session {
     }
 
     /// The people that a message names: its sender and the sender of its
-    /// quote.
+    /// quote. A search answer names the sender of each result.
     fn people_of(inbox: &inbox::Inbox, row: &AdapterEvent) -> Vec<inbox::KnownUser> {
+        if let AdapterEvent::MessagesFound { results, .. } = row {
+            let mut seen = HashSet::new();
+            return results
+                .iter()
+                .filter_map(|found| found.sender_id.as_ref())
+                .filter(|id| seen.insert(*id))
+                .map(|id| inbox.user(inbox::user_jid(id)))
+                .collect();
+        }
         let (AdapterEvent::MessageReceived { message }
         | AdapterEvent::MessageReplaced { message, .. }) = row
         else {

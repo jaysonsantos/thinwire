@@ -228,6 +228,7 @@ impl ProtocolAdapter for HelperAdapter {
             replay: Replay::default(),
             wake_link: None,
             sends: HashMap::new(),
+            searches: HashSet::new(),
             account: AccountState::Unlinked,
             linked_once: false,
             next_id: 1,
@@ -418,6 +419,9 @@ struct Supervisor {
     /// Sends and retries with no answer yet: request id and chat. Each one
     /// gets `SendRejected` if the helper ends (ADR 0010 rule 4).
     sends: HashMap<u64, String>,
+    /// Searches with no answer yet: request ids. Each one gets an empty
+    /// `MessagesFound` if the helper ends, so the core stops waiting.
+    searches: HashSet<u64>,
     /// The last link state that the helper reported.
     account: AccountState,
     /// The helper reported `Linked` for the pairing in the replay: the
@@ -617,6 +621,14 @@ impl Supervisor {
         {
             self.sends.insert(*request, conversation_id.clone());
         }
+        // A search that crosses the pipe now waits for its answer. One
+        // that waits for `Hello` in `held` does not: `answer_without_helper`
+        // ends it if the helper ends before `Hello`.
+        if let WireCommand::SearchMessages { request, .. } = &command
+            && self.link.as_ref().is_some_and(|link| link.greeted)
+        {
+            self.searches.insert(*request);
+        }
         let Some(link) = &mut self.link else {
             return;
         };
@@ -753,6 +765,16 @@ impl Supervisor {
             // as it is, and the user tries again when the helper runs.
             WireCommand::Unlink => {
                 emit_command_failed(events, protocol, None, self.unlink_needs_helper());
+            }
+            // No helper, no cache: the search answers with no message,
+            // as the Telegram adapter answers after an error (#536).
+            WireCommand::SearchMessages { request, .. } => {
+                self.searches.remove(request);
+                let _ = self.events.send(AdapterEvent::MessagesFound {
+                    protocol,
+                    request: *request,
+                    results: Vec::new(),
+                });
             }
             WireCommand::ViewChat { .. }
             | WireCommand::MarkRead { .. }
@@ -1045,6 +1067,9 @@ impl Supervisor {
             | AdapterEvent::SendRejected { request, .. } => {
                 self.sends.remove(request);
             }
+            AdapterEvent::MessagesFound { request, .. } => {
+                self.searches.remove(request);
+            }
             AdapterEvent::Call { update, .. } => {
                 self.call = (!matches!(update.phase, CallPhase::Ended(_))).then(|| update.clone());
             }
@@ -1082,6 +1107,7 @@ impl Supervisor {
         drop(link);
         self.end_unsent(&unsent);
         self.reject_open_sends();
+        self.answer_open_searches();
         if self.replay.is_empty() && self.wake_link.is_none() {
             // The user has no link to keep: no restart. The user gave the
             // link up with a cancel or a log out. If this helper ended
@@ -1192,6 +1218,7 @@ impl Supervisor {
             self.replay.link = None;
         }
         self.reject_open_sends();
+        self.answer_open_searches();
         if self.account != AccountState::Unlinked {
             self.account = AccountState::Unlinked;
             emit_account(&self.events, self.protocol, AccountState::Unlinked);
@@ -1208,6 +1235,18 @@ impl Supervisor {
     fn reject_open_sends(&mut self) {
         for (request, conversation_id) in self.sends.drain() {
             emit_send_rejected(&self.events, self.protocol, conversation_id, request);
+        }
+    }
+
+    /// Every open search gets an empty answer when the helper ends, so
+    /// the core stops waiting for a helper that no longer answers.
+    fn answer_open_searches(&mut self) {
+        for request in std::mem::take(&mut self.searches) {
+            let _ = self.events.send(AdapterEvent::MessagesFound {
+                protocol: self.protocol,
+                request,
+                results: Vec::new(),
+            });
         }
     }
 
@@ -1244,6 +1283,7 @@ impl Supervisor {
         self.end_call();
         self.stop_deadline = None;
         self.sends.clear();
+        self.searches.clear();
         emit_stopped(&self.events, self.protocol);
     }
 

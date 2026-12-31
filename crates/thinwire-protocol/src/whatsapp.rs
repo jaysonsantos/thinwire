@@ -71,7 +71,8 @@ const HELPER_CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     typing: false,
     mentions: false,
     finds_mentions: true,
-    message_search: false,
+    // The helper searches its cache (#536).
+    message_search: true,
     mark_read: true,
     calls: false,
     adapter_call_sound: false,

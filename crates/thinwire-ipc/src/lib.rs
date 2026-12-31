@@ -30,7 +30,7 @@ pub use secret::SecretText;
 pub use wire::{
     AppLine, HelperLine, HelperRefusal, PROTOCOL_VERSION, WireAccountState, WireArrival, WireAudio,
     WireCall, WireCallMedia, WireCallPhase, WireCommand, WireConversation, WireDelivery,
-    WireDocument, WireEvent, WireFile, WireHistoryCursor, WireHistorySkip, WireLinkPreview,
-    WireMediaKind, WireMention, WireMessage, WirePhoto, WireProtocol, WireQuote, WireReaction,
-    WireStatus, WireStoreAccess, WireUser, WireVideo,
+    WireDocument, WireEvent, WireFile, WireFoundMessage, WireHistoryCursor, WireHistorySkip,
+    WireLinkPreview, WireMediaKind, WireMention, WireMessage, WirePhoto, WireProtocol, WireQuote,
+    WireReaction, WireStatus, WireStoreAccess, WireUser, WireVideo,
 };
