@@ -54,3 +54,9 @@ The owner preferred GStreamer and accepted FFmpeg.
 - The installer of an update is a copy of `thinwire.exe` in `.thinwire-update`. The app copies the libraries there too, because that copy does not start without them.
 - Calls (ADR `0019`) use the camera and the H.264 encoder of Media Foundation, WASAPI, `webrtcdsp`, and the H.264 decoder of the graphics card. With no such decoder, the call has sound, but it does not show the other person.
 - The CI job `video-windows` builds the app with `video`, starts it with the bundled runtime, plays a WebM clip, and opens a call with test devices. Its runner cannot decode H.264.
+
+## Voice notes and the ringtone (2026-12-31)
+
+- GStreamer is also the speaker of voice notes, audio files, and the ringtone (`app::audio::output`). `rodio`, `cpal`, and ALSA are gone, so the app has one media library on each OS.
+- The app decodes these files itself, with `symphonia`, `ogg`, and `opus`, and keeps its limit of 256 MiB for each note. The bundles of macOS and Windows have no plugin for Ogg, WAV, or FLAC. The decoded samples go through an `appsrc` to `autoaudiosink`.
+- A build with no `video` feature plays no sound. Each release has `video`.

@@ -4,14 +4,11 @@
 //! The tones are made here, so the app ships no sound file. A thread of its
 //! own opens the default speaker, so the window does not wait for it.
 
-use std::num::NonZero;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rodio::buffer::SamplesBuffer;
-use rodio::source::Source;
-use rodio::{DeviceSinkBuilder, Player as Sink};
+use crate::app::audio::output::{Output, Pcm, Progress, Repeat};
 
 const RATE: u32 = 24_000;
 /// How often the thread looks for the end of the ringing.
@@ -62,21 +59,23 @@ impl Drop for Ringer {
 }
 
 fn play(tone: Tone, stop: &AtomicBool) {
-    let Ok(mut output) = DeviceSinkBuilder::open_default_sink() else {
+    let pcm = Pcm {
+        channels: 1,
+        rate: RATE,
+        mask: 0,
+        samples: samples(tone),
+    };
+    let Ok(mut output) = Output::play(pcm, Repeat::Forever) else {
         tracing::warn!("no speaker for the ringtone");
         return;
     };
-    // The end of the ringing drops the output on purpose.
-    output.log_on_drop(false);
-    let sink = Sink::connect_new(output.mixer());
-    let (Some(channels), Some(rate)) = (NonZero::new(1), NonZero::new(RATE)) else {
-        return;
-    };
-    sink.append(SamplesBuffer::new(channels, rate, samples(tone)).repeat_infinite());
     while !stop.load(Ordering::Acquire) {
+        if output.progress() == Progress::Failed {
+            tracing::warn!("the speaker of the ringtone failed");
+            return;
+        }
         std::thread::sleep(STEP);
     }
-    sink.stop();
 }
 
 /// One period of the tone: the notes, then silence.

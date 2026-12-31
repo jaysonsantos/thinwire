@@ -1,20 +1,26 @@
-//! rodio 0.23's symphonia features decode Vorbis, not Opus. Telegram voice
-//! notes are Opus inside Ogg, so this module reads those packets itself.
+//! The decoder of voice notes and audio files, on a thread of its own.
+//!
+//! `symphonia` decodes Vorbis, AAC, MP3, WAV, and FLAC, but not Opus. Telegram
+//! voice notes are Opus inside Ogg, so this module reads those packets itself.
 
 use std::fs::File;
 use std::io::{Read, Seek};
-use std::num::NonZero;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use rodio::buffer::SamplesBuffer;
-use rodio::source::Source;
-use rodio::{Decoder, DeviceSinkBuilder, Player as Sink};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::errors::Error;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
 use thinwire_protocol::AudioPath;
 use thinwire_protocol::voice_files::VOICE_MAX_BYTES;
 
 use super::Backend;
+use super::output::{Output, Pcm, Progress, Repeat};
 
 /// At most one Opus frame, in samples per channel.
 const OPUS_MAX_FRAME: usize = 5760;
@@ -24,7 +30,6 @@ const END_POLL: Duration = Duration::from_millis(50);
 /// hour is about 346 MB. A decode past this is refused.
 const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DECODED_SAMPLES: usize = MAX_DECODED_BYTES / std::mem::size_of::<f32>();
-const DECODE_POLL_SAMPLES: usize = 960;
 
 pub(crate) enum Cmd {
     Play { path: AudioPath, generation: u64 },
@@ -184,21 +189,17 @@ impl Engine {
     }
 }
 
-struct Output {
-    player: Option<Sink>,
-    sink: Option<rodio::MixerDeviceSink>,
-    owes_end: Option<u64>,
+/// The sound that plays now, and the play that it answers.
+struct Playing {
+    output: Output,
+    generation: u64,
 }
 
 fn worker(rx: Receiver<Wire>, done: Sender<Done>) {
     let mut cmds = WireRx::new(rx);
-    let mut output = Output {
-        player: None,
-        sink: None,
-        owes_end: None,
-    };
+    let mut playing: Option<Playing> = None;
     loop {
-        let incoming = if output.owes_end.is_some() {
+        let incoming = if playing.is_some() {
             cmds.recv_timeout(END_POLL)
         } else {
             match cmds.recv() {
@@ -208,55 +209,56 @@ fn worker(rx: Receiver<Wire>, done: Sender<Done>) {
         };
         match incoming {
             Recv::Cmd(Wire::Play { path, generation }) => {
-                play(&mut output, &path, generation, &done, &mut cmds);
+                // The old sound stops before the new file is read.
+                playing.take();
+                playing = play(&path, generation, &done, &mut cmds);
             }
-            Recv::Cmd(Wire::Stop) => stop(&mut output),
+            Recv::Cmd(Wire::Stop) => playing = None,
             Recv::Cmd(Wire::Shutdown) | Recv::Dead => break,
             Recv::Timeout => {}
         }
-        if let Some(generation) = output.owes_end
-            && output.player.as_ref().is_some_and(Sink::empty)
-        {
-            output.owes_end = None;
-            output.player = None;
-            let _ = done.send(Done::Finished { generation });
-        }
+        let Some(Playing { output, generation }) = &mut playing else {
+            continue;
+        };
+        let generation = *generation;
+        let end = match output.progress() {
+            Progress::Playing => continue,
+            Progress::Finished => Done::Finished { generation },
+            Progress::Failed => {
+                tracing::warn!("voice output is unavailable");
+                Done::Rejected { generation }
+            }
+        };
+        playing = None;
+        let _ = done.send(end);
     }
 }
 
 fn play(
-    output: &mut Output,
     path: &AudioPath,
     generation: u64,
     done: &Sender<Done>,
     cmds: &mut WireRx,
-) {
-    stop(output);
+) -> Option<Playing> {
     if matches!(cmds.poll(), Pace::Halt) {
-        return;
+        return None;
     }
     match read_voice(path, || cmds.poll()) {
-        Decoded::Cut => {}
-        Decoded::Rejected => reject(cmds, done, generation),
-        Decoded::Buffer(buffer) => {
+        Decoded::Cut => None,
+        Decoded::Rejected => {
+            reject(cmds, done, generation);
+            None
+        }
+        Decoded::Buffer(pcm) => {
             if matches!(cmds.poll(), Pace::Halt) {
-                return;
+                return None;
             }
-            if ensure_sink(output).is_err() {
+            let Ok(output) = Output::play(pcm, Repeat::Once) else {
                 tracing::warn!("voice output is unavailable");
                 reject(cmds, done, generation);
-                return;
-            }
-            if matches!(cmds.poll(), Pace::Halt) {
-                return;
-            }
-            let player = {
-                let sink = output.sink.as_ref().expect("sink");
-                Sink::connect_new(sink.mixer())
+                return None;
             };
-            player.append(buffer);
-            output.player = Some(player);
-            output.owes_end = Some(generation);
+            Some(Playing { output, generation })
         }
     }
 }
@@ -266,24 +268,6 @@ fn reject(cmds: &mut WireRx, done: &Sender<Done>, generation: u64) {
         return;
     }
     let _ = done.send(Done::Rejected { generation });
-}
-
-fn stop(output: &mut Output) {
-    output.owes_end = None;
-    output.player = None;
-}
-
-fn ensure_sink(output: &mut Output) -> Result<(), ()> {
-    if output.sink.is_some() {
-        return Ok(());
-    }
-    match DeviceSinkBuilder::open_default_sink() {
-        Ok(sink) => {
-            output.sink = Some(sink);
-            Ok(())
-        }
-        Err(_) => Err(()),
-    }
 }
 
 fn read_voice(path: &AudioPath, mut pace: impl FnMut() -> Pace) -> Decoded {
@@ -335,14 +319,7 @@ fn read_voice(path: &AudioPath, mut pace: impl FnMut() -> Pace) -> Decoded {
             return Decoded::Rejected;
         }
     };
-    let decoder = match Decoder::try_from(file) {
-        Ok(decoder) => decoder,
-        Err(_) => {
-            tracing::warn!("voice file could not be decoded");
-            return Decoded::Rejected;
-        }
-    };
-    match samples_from_decoder(decoder, &mut pace) {
+    match decode_file(file, MAX_DECODED_SAMPLES, &mut pace) {
         Decoded::Rejected => {
             tracing::warn!("voice file could not be decoded");
             Decoded::Rejected
@@ -351,41 +328,89 @@ fn read_voice(path: &AudioPath, mut pace: impl FnMut() -> Pace) -> Decoded {
     }
 }
 
-fn samples_from_decoder<R>(decoder: Decoder<R>, mut pace: impl FnMut() -> Pace) -> Decoded
-where
-    R: Read + Seek + Send + 'static,
-{
-    let channels = decoder.channels();
-    let rate = decoder.sample_rate();
-    let mut data = Vec::new();
-    let mut since = 0usize;
-    for sample in decoder {
-        if data.len() >= MAX_DECODED_SAMPLES {
+/// Decode a file that is not Opus: the container and the codec come from its
+/// bytes, not from its name.
+fn decode_file(file: File, max_samples: usize, mut pace: impl FnMut() -> Pace) -> Decoded {
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    // Gapless: the silence that an encoder adds at both ends does not play.
+    let options = FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
+    };
+    let Ok(probed) = symphonia::default::get_probe().format(
+        &Hint::new(),
+        stream,
+        &options,
+        &MetadataOptions::default(),
+    ) else {
+        return Decoded::Rejected;
+    };
+    let mut format = probed.format;
+    let Some(track) = format
+        .tracks()
+        .iter()
+        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+    else {
+        return Decoded::Rejected;
+    };
+    let id = track.id;
+    let Ok(mut decoder) =
+        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
+    else {
+        return Decoded::Rejected;
+    };
+    let mut spec = None;
+    let mut samples = Vec::new();
+    // The end of the file is an error of the reader. What came before a
+    // broken part plays.
+    while let Ok(packet) = format.next_packet() {
+        if matches!(pace(), Pace::Halt) {
+            return Decoded::Cut;
+        }
+        if packet.track_id() != id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(Error::DecodeError(_)) => continue,
+            Err(_) => break,
+        };
+        if decoded.frames() == 0 {
+            continue;
+        }
+        // One sound has one rate and one set of channels.
+        if *spec.get_or_insert(*decoded.spec()) != *decoded.spec() {
+            break;
+        }
+        let mut block = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+        block.copy_interleaved_ref(decoded);
+        if samples.len() + block.len() > max_samples {
             return Decoded::Rejected;
         }
-        data.push(sample);
-        since += 1;
-        if since == DECODE_POLL_SAMPLES {
-            since = 0;
-            if matches!(pace(), Pace::Halt) {
-                return Decoded::Cut;
-            }
-        }
+        samples.extend_from_slice(block.samples());
     }
-    if data.is_empty() || !data.len().is_multiple_of(channels.get() as usize) {
+    let Some(spec) = spec else {
         return Decoded::Rejected;
-    }
-    Decoded::Buffer(SamplesBuffer::new(channels, rate, data))
+    };
+    let Ok(channels) = u16::try_from(spec.channels.count()) else {
+        return Decoded::Rejected;
+    };
+    Decoded::Buffer(Pcm {
+        channels,
+        rate: spec.rate,
+        mask: u64::from(spec.channels.bits()),
+        samples,
+    })
 }
 
 enum Decoded {
-    Buffer(SamplesBuffer),
+    Buffer(Pcm),
     Rejected,
     Cut,
 }
 
 enum VoiceDecode {
-    Opus(SamplesBuffer),
+    Opus(Pcm),
     TryVorbis,
     Rejected,
     Cut,
@@ -468,13 +493,16 @@ fn decode_opus(
     if pcm.is_empty() {
         return VoiceDecode::TryVorbis;
     }
-    let Some(channels) = NonZero::new(u16::from(channels)) else {
-        return VoiceDecode::TryVorbis;
-    };
-    let Some(rate) = NonZero::new(OPUS_RATE) else {
-        return VoiceDecode::TryVorbis;
-    };
-    VoiceDecode::Opus(SamplesBuffer::new(channels, rate, pcm))
+    VoiceDecode::Opus(opus_pcm(channels, pcm))
+}
+
+fn opus_pcm(channels: u8, samples: Vec<f32>) -> Pcm {
+    Pcm {
+        channels: u16::from(channels),
+        rate: OPUS_RATE,
+        mask: 0,
+        samples,
+    }
 }
 
 fn opus_head(data: &[u8]) -> Result<OpusHead, ()> {
@@ -785,13 +813,7 @@ fn pcm_from_opus(
     if pcm.is_empty() {
         return VoiceDecode::Rejected;
     }
-    let Some(channels) = NonZero::new(u16::from(head.channels)) else {
-        return VoiceDecode::Rejected;
-    };
-    let Some(rate) = NonZero::new(OPUS_RATE) else {
-        return VoiceDecode::Rejected;
-    };
-    VoiceDecode::Opus(SamplesBuffer::new(channels, rate, pcm))
+    VoiceDecode::Opus(opus_pcm(head.channels, pcm))
 }
 
 fn segment_level(id: u64) -> bool {
@@ -868,8 +890,6 @@ fn read_uint(bytes: &[u8]) -> Result<u64, ()> {
 mod tests {
     use std::io::Cursor;
 
-    use rodio::source::Source;
-
     use thinwire_protocol::AudioPath;
 
     use super::super::Backend;
@@ -893,9 +913,9 @@ mod tests {
         else {
             panic!("opus");
         };
-        assert_eq!(buffer.channels().get(), 1);
-        assert_eq!(buffer.sample_rate().get(), 48_000);
-        assert!(buffer.into_iter().next().is_some());
+        assert_eq!(buffer.channels, 1);
+        assert_eq!(buffer.rate, 48_000);
+        assert!(!buffer.samples.is_empty());
     }
 
     #[test]
@@ -906,7 +926,7 @@ mod tests {
         else {
             panic!("opus");
         };
-        let count = buffer.into_iter().count();
+        let count = buffer.samples.len();
         assert!(count > 1);
         assert!(matches!(
             decode_opus(Cursor::new(bytes), count - 1, || Pace::Go),
@@ -934,8 +954,8 @@ mod tests {
             let Decoded::Buffer(buffer) = read_voice(&audio, || Pace::Go) else {
                 panic!("{name} decodes");
             };
-            assert_eq!(buffer.channels().get(), 1, "{name}");
-            assert!(buffer.into_iter().count() > 1_000, "{name} has samples");
+            assert_eq!(buffer.channels, 1, "{name}");
+            assert!(buffer.samples.len() > 1_000, "{name} has samples");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1083,9 +1103,9 @@ mod tests {
         else {
             panic!("webm opus");
         };
-        assert_eq!(buffer.channels().get(), 1);
-        assert_eq!(buffer.sample_rate().get(), 48_000);
-        let count = buffer.into_iter().count();
+        assert_eq!(buffer.channels, 1);
+        assert_eq!(buffer.rate, 48_000);
+        let count = buffer.samples.len();
         assert!(count > 0, "unlaced note has samples");
 
         let xiph = webm_opus(&packet, Block::Xiph);
@@ -1094,7 +1114,7 @@ mod tests {
         else {
             panic!("xiph opus");
         };
-        assert!(buffer.into_iter().count() > count);
+        assert!(buffer.samples.len() > count);
 
         let unknown = webm_opus(&packet, Block::UnknownSegment);
         assert!(matches!(
@@ -1112,7 +1132,7 @@ mod tests {
         let Decoded::Buffer(played) = read_voice(&audio, || Pace::Go) else {
             panic!("player reads the webm");
         };
-        assert!(played.into_iter().count() > 0);
+        assert!(!played.samples.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

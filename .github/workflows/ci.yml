@@ -172,9 +172,9 @@ jobs:
           # The helper adapter is in thinwire-protocol: its manifest (tokio
           # process support), the adapter contract, and the helper module.
           helpers="^(crates/thinwire-ipc/|crates/thinwire-whatsapp/|crates/thinwire-signal/|crates/thinwire-protocol/Cargo\.toml$|crates/thinwire-protocol/src/(helper/|adapter\.rs$|lib\.rs$|whatsapp\.rs$|signal\.rs$)|scripts/stage-helper\.sh$|scripts/install-protoc\.sh$|${shared})"
-          # The GStreamer runtime of the Windows archive, the player and the
+          # The GStreamer runtime of the Windows archive, the players and the
           # call engine that load it, and the installer of an update that needs it.
-          video="^(crates/thinwire/src/app/(video|call)/|crates/thinwire/src/update/|scripts/(install|bundle)-gstreamer-windows\.sh$|${shared})"
+          video="^(crates/thinwire/src/app/(audio|video|call)/|crates/thinwire/src/update/|scripts/(install|bundle)-gstreamer-windows\.sh$|${shared})"
           changed="$(git diff --name-only "$BASE" HEAD)"
           if grep -Eq "$notify" <<<"$changed"; then
             echo "notify=true" >> "$GITHUB_OUTPUT"
@@ -339,7 +339,7 @@ jobs:
         run: |
           PATH="$PWD/payload:$PATH" GST_PLUGIN_PATH="$(cygpath -w payload/gstreamer-1.0)" \
             cargo test -p thinwire --features video,whatsapp-web --lib --bins --locked -- \
-            a_webm_clip the_release_plugins call::engine \
+            a_webm_clip the_release_plugins audio:: call::engine \
             update::winapply update::release windows_apply_args
 
   ui-snapshot-comment:

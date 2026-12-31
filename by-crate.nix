@@ -14,7 +14,6 @@
   unzip,
   glib,
   gst_all_1,
-  alsa-lib,
   llvmPackages,
   rcodesign,
   makeWrapper,
@@ -77,10 +76,6 @@ let
         preConfigure = "export OPENSSL_NO_VENDOR=1";
       };
       libsqlite3-sys = _: { buildInputs = [ openssl ]; };
-      alsa-sys = _: {
-        nativeBuildInputs = [ pkg-config ];
-        buildInputs = [ alsa-lib ];
-      };
     }
     //
       lib.genAttrs
