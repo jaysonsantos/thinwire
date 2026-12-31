@@ -22,10 +22,8 @@ pub(super) const NONE_FOUND: &str = "No messages found";
 /// The second line of a result row: the sender, then the text. A group
 /// names the sender. A chat with one person names only this account.
 fn line(hit: &MessageHit<'_>) -> String {
-    let sender = if hit.message.outbound {
-        "You"
-    } else if hit.chat.is_group {
-        hit.message.sender.trim()
+    let sender = if hit.message.outbound || hit.chat.is_group {
+        hit.sender.trim()
     } else {
         ""
     };

@@ -1,0 +1,33 @@
+# Puts the label "agent: ready" on each new issue of a maintainer, so Noodle can take it.
+#
+# The label is an approval: a Noodle worker runs with no permission prompts, and this
+# repository is public. So the list has only people with write access. An issue of any
+# other person gets the label by hand, after a maintainer reads it.
+name: Label agent ready
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+concurrency:
+  group: label-agent-ready-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  label:
+    name: label-agent-ready
+    if: contains(fromJSON('["jaysonsantos", "bertonha"]'), github.event.issue.user.login)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      issues: write # Adds the label to the issue
+    steps:
+      - name: Add the label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          LABEL: "agent: ready"
+        run: gh issue edit "$ISSUE" --add-label "$LABEL"

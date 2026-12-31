@@ -35,7 +35,7 @@ pub(super) fn auth_error_from_tdlib(code: i32, message: &str) -> TelegramAuthErr
     {
         return TelegramAuthError::FloodWait { seconds };
     }
-    TelegramAuthError::Other { code }
+    TelegramAuthError::Other
 }
 
 /// Known symbolic TDLib / Telegram error names. Only these names are ever
@@ -97,13 +97,9 @@ mod tests {
                 "Too Many Requests: retry after 30",
                 TelegramAuthError::FloodWait { seconds: 30 },
             ),
-            (
-                400,
-                "PHONE_NUMBER_BANNED",
-                TelegramAuthError::Other { code: 400 },
-            ),
-            (500, "", TelegramAuthError::Other { code: 500 }),
-            (400, "FLOOD_WAIT_x", TelegramAuthError::Other { code: 400 }),
+            (400, "PHONE_NUMBER_BANNED", TelegramAuthError::Other),
+            (500, "", TelegramAuthError::Other),
+            (400, "FLOOD_WAIT_x", TelegramAuthError::Other),
         ];
         for (code, message, expected) in cases {
             assert_eq!(auth_error_from_tdlib(code, message), expected, "{message}");
@@ -149,9 +145,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_messages_keep_only_the_code() {
+    fn unknown_messages_do_not_cross_the_channel() {
         let error = auth_error_from_tdlib(400, "+15551234567 is not valid");
-        assert_eq!(error, TelegramAuthError::Other { code: 400 });
+        assert_eq!(error, TelegramAuthError::Other);
         assert!(!format!("{error:?}").contains("5551234567"));
     }
 }

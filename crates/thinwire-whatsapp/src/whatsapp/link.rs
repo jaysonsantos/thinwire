@@ -1033,6 +1033,7 @@ pub(super) mod tests {
                     history_at: 9,
                     mute: crate::whatsapp::inbox::Mute::Off,
                     messages: vec![SavedMessage {
+                        lost_media: false,
                         id: "m1".into(),
                         from_me: false,
                         sender_name: Some("Ana".into()),

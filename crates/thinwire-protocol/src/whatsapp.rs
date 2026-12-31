@@ -35,8 +35,12 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: crate::MessageActions::NONE,
     typing: false,
     mentions: false,
+    finds_mentions: true,
     message_search: false,
     mark_read: true,
+    calls: false,
+    adapter_call_sound: false,
+    voice_calls_only: false,
 };
 
 /// File name of the WhatsApp helper program, without `.exe`.
@@ -61,16 +65,18 @@ const HELPER_CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     // The helper has no edit yet (#519).
     message_actions: crate::MessageActions {
         edit: false,
-        // The helper has no forward yet (#533).
-        forward: false,
         ..crate::MessageActions::ALL
     },
     // The helper has no typing yet (#524).
     typing: false,
     mentions: false,
+    finds_mentions: true,
     // The helper searches its cache (#536).
     message_search: true,
     mark_read: true,
+    calls: false,
+    adapter_call_sound: false,
+    voice_calls_only: false,
 };
 
 /// The WhatsApp adapter of a `whatsapp-web` build: it runs the AGPL client

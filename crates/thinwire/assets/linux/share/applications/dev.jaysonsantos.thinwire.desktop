@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Thinwire
+GenericName=Messenger
+Comment=One window for many chat services
+Exec=thinwire
+Icon=dev.jaysonsantos.thinwire
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupNotify=true
+StartupWMClass=dev.jaysonsantos.thinwire

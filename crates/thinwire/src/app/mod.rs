@@ -5,6 +5,7 @@ mod attach;
 mod audio;
 mod auth;
 mod bot_keyboard;
+mod call;
 mod chat_details;
 mod chat_find;
 mod control;
@@ -19,6 +20,7 @@ mod inbox_keys;
 mod link_card;
 mod link_preview;
 mod links;
+mod login;
 #[cfg(target_os = "macos")]
 mod macos_menu;
 mod mention;
@@ -50,6 +52,7 @@ mod unlink;
 mod update_prompt;
 #[cfg(feature = "video")]
 mod video;
+mod welcome;
 #[cfg(feature = "whatsapp-web")]
 mod whatsapp_gate;
 
@@ -60,6 +63,7 @@ use eframe::egui;
 use thinwire_core::notify::NotifyKey;
 use thinwire_core::{Core, CoreConfig, Intent};
 use thinwire_notify::{BadgeCount, NetworkWatch, Notifier};
+use thinwire_protocol::CallHub;
 
 pub use theme::install as install_theme;
 pub use theme::install_system_emoji;
@@ -417,6 +421,8 @@ pub struct ThinwireApp {
     exit_deadline: Option<Instant>,
     intents: Vec<Intent>,
     player: audio::Player,
+    /// The call: its window, its ringtone, and its devices (ADR 0019).
+    call: call::CallWindow,
     last_os_theme: Option<egui::Theme>,
     close_gate: CloseGate,
     /// The exit watchdog runs. Started once, on the first close.
@@ -441,9 +447,26 @@ impl ThinwireApp {
     #[must_use]
     pub fn new(settings: Settings, ctx: &egui::Context) -> Self {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime for protocol adapters");
-        let config =
-            CoreConfig::new(settings).with_helper_builder(Arc::new(account_helper_adapter));
-        let core = Core::with_replacement_adapters(runtime.handle(), config, replacement_adapters);
+        // The media of a call goes through this hub, between the helper
+        // adapter of an account and the call window (ADR 0019).
+        let calls = CallHub::default();
+        let hub = calls.clone();
+        let config = CoreConfig::new(settings).with_helper_builder(Arc::new(
+            move |account, phone: &Arc<_>, paths: &_| {
+                account_helper_adapter(account, phone, paths, &hub)
+            },
+        ));
+        #[cfg(feature = "telegram-calls")]
+        let config = {
+            let parts = thinwire_protocol::TelegramCalls::new();
+            // The app has the camera and shows the pictures.
+            #[cfg(feature = "video")]
+            let parts = parts.with_pictures(calls.clone());
+            config.with_telegram_calls(parts)
+        };
+        let core = Core::with_replacement_adapters(runtime.handle(), config, |phone, settings| {
+            replacement_adapters(phone, settings, &calls)
+        });
         repaint_on_change(&runtime, &core, ctx.clone());
         close_on_stop_signal(runtime.handle(), ctx.clone());
         let wake = ctx.clone();
@@ -472,6 +495,7 @@ impl ThinwireApp {
             exit_deadline: None,
             intents: Vec::new(),
             player: audio::Player::new(),
+            call: call::CallWindow::new(calls),
             last_os_theme: None,
             close_gate: CloseGate::Open,
             watchdog: false,
@@ -500,12 +524,16 @@ impl ThinwireApp {
         });
         if self.last_focus != Some(focused) {
             self.last_focus = Some(focused);
+            if !focused {
+                self.player.pause_gifs();
+            }
             self.core.dispatch(Intent::WindowFocus(focused));
         }
     }
 
     /// Notification clicks become intents (#32).
     /// A show with no click leaves this empty: the window stays put.
+    /// `logic()` calls it, because a hidden window must hear the click too.
     fn notification_intents(&mut self, ctx: &egui::Context) {
         let clicked = std::mem::take(&mut *lock(&self.clicks));
         let (raise, opens) = notification_clicks(&clicked);
@@ -520,7 +548,9 @@ impl ThinwireApp {
                 ));
             }
         }
-        self.intents.extend(opens);
+        for open in opens {
+            self.core.dispatch(open);
+        }
     }
 
     /// "thinwire (3)" while 3 chats that are not muted have unread
@@ -670,20 +700,40 @@ fn resolve_focus(reported: Option<bool>, event: Option<bool>, last: Option<bool>
 fn replacement_adapters(
     _phone: &Arc<thinwire_protocol::WhatsAppPhoneVault>,
     _settings: &Settings,
+    _calls: &CallHub,
 ) -> Vec<Box<dyn thinwire_protocol::ProtocolAdapter>> {
     vec![
         #[cfg(feature = "whatsapp-web")]
-        Box::new(thinwire_protocol::whatsapp_helper_adapter(
-            Arc::clone(_phone),
-            _settings
-                .whatsapp_helper()
-                .map(std::path::Path::to_path_buf),
+        Box::new(with_calls(
+            thinwire_protocol::whatsapp_helper_adapter(
+                Arc::clone(_phone),
+                _settings
+                    .whatsapp_helper()
+                    .map(std::path::Path::to_path_buf),
+            ),
+            thinwire_protocol::ProtocolId::WhatsApp,
+            _calls,
         )),
         #[cfg(feature = "signal-local")]
         Box::new(thinwire_protocol::signal_helper_adapter(
             _settings.signal_helper().map(std::path::Path::to_path_buf),
         )),
     ]
+}
+
+/// Give the adapter the bus of its account, when this build has the devices
+/// of a call. Without the bus, the account offers no call.
+#[cfg(feature = "whatsapp-web")]
+fn with_calls(
+    adapter: thinwire_protocol::HelperAdapter,
+    account: thinwire_protocol::ProtocolId,
+    calls: &CallHub,
+) -> thinwire_protocol::HelperAdapter {
+    if call::AVAILABLE {
+        adapter.with_calls(calls.bus(account))
+    } else {
+        adapter
+    }
 }
 
 /// The helper adapter of a WhatsApp or Signal account after account 0
@@ -693,16 +743,19 @@ fn account_helper_adapter(
     account: thinwire_protocol::ProtocolId,
     _phone: &Arc<thinwire_protocol::WhatsAppPhoneVault>,
     _paths: &thinwire_core::HelperPaths,
+    _calls: &CallHub,
 ) -> Option<Box<dyn thinwire_protocol::ProtocolAdapter>> {
     match account.kind() {
         #[cfg(feature = "whatsapp-web")]
-        thinwire_protocol::ProtocolKind::WhatsApp => {
-            Some(Box::new(thinwire_protocol::whatsapp_helper_adapter_for(
+        thinwire_protocol::ProtocolKind::WhatsApp => Some(Box::new(with_calls(
+            thinwire_protocol::whatsapp_helper_adapter_for(
                 Arc::clone(_phone),
                 _paths.whatsapp.clone(),
                 account.slot(),
-            )))
-        }
+            ),
+            account,
+            _calls,
+        ))),
         #[cfg(feature = "signal-local")]
         thinwire_protocol::ProtocolKind::Signal => Some(Box::new(
             thinwire_protocol::signal_helper_adapter_for(_paths.signal.clone(), account.slot()),
@@ -766,6 +819,16 @@ impl eframe::App for ThinwireApp {
         self.run_menu_commands(ctx);
         self.handle_close(ctx, frame);
         self.update_badge();
+        // eframe runs no `ui()` for a hidden or a covered window. So the
+        // notifications, their clicks, and the title go out from here.
+        self.notification_intents(ctx);
+        self.notifier.send(self.core.take_notify());
+        self.update_title(ctx);
+        // A call goes on while the window is hidden, but not while it closes.
+        let open = self.close_gate == CloseGate::Open;
+        for intent in self.call.drive(ctx, &self.core.view(), open) {
+            self.core.dispatch(intent);
+        }
         if let Some(url) = self.core.take_open_url() {
             links::open_url(&url);
         }
@@ -790,16 +853,18 @@ impl eframe::App for ThinwireApp {
         self.player.sync(view.selected_messages());
         let mut hints = ui::Hints::from_view(&view);
         menu_bar::set_about_build(ui.ctx(), self.updates.build());
+        self.call.bar(ui, &view, &mut self.intents);
         ui::draw(ui, &view, &mut hints, &mut self.player, &mut self.intents);
         ui::draw_other_pane(ui, &mut self.core, &mut self.player, &mut self.intents);
+        self.call
+            .overlay(ui.ctx(), &self.core.view(), &mut self.intents);
         // Clear a hint only after its widget used it (qa L1).
         hints.settle(&mut self.core);
-        self.notification_intents(ui.ctx());
         for intent in self.intents.drain(..) {
             self.core.dispatch(intent);
         }
+        // A chat that opened in this frame drops its notification now.
         self.notifier.send(self.core.take_notify());
-        self.update_title(ui.ctx());
         update_prompt::draw(ui, &self.updates);
     }
 
@@ -822,6 +887,7 @@ impl ThinwireApp {
     /// within the close deadline instead of waiting for every blocking task.
     fn finish_exit(&mut self) {
         self.player.shutdown();
+        self.call.shutdown();
         // Each send with no answer yet is named in the log (protocol and
         // chat id, never the text), so none ends without a trace.
         self.core.log_unfinished_sends();
@@ -923,6 +989,25 @@ mod tests {
         let finish = &app[app.find("fn finish_exit(").expect("finish")..];
         let finish = &finish[..finish.find("impl Drop").expect("drop")];
         assert!(finish.contains("self.player.shutdown()"));
+    }
+
+    /// eframe 0.38 calls only `logic()` while the window is hidden or
+    /// covered. A notification that waits for `ui()` shows only when the
+    /// user looks at the window again.
+    #[test]
+    fn a_hidden_window_still_notifies_and_hears_the_click() {
+        let app = include_str!("mod.rs");
+        let logic = &app[app.find("fn logic(").expect("logic")..];
+        let logic = &logic[..logic.find("\n    }\n").expect("end")];
+        let pump = logic.find("self.core.pump()").expect("pump");
+        let click = logic
+            .find("self.notification_intents(ctx)")
+            .expect("a click opens its chat");
+        let send = logic
+            .find("self.notifier.send(self.core.take_notify())")
+            .expect("notifications go to the OS");
+        assert!(pump < click && click < send, "after the new messages");
+        assert!(logic.contains("self.update_title(ctx)"));
     }
 
     #[test]

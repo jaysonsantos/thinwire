@@ -1,4 +1,5 @@
 mod engine;
+pub(super) mod output;
 
 use eframe::egui::{self, RichText};
 use thinwire_core::Intent;
@@ -280,6 +281,39 @@ impl<B: Backend> Player<B> {
         let _ = (ui, messages);
     }
 
+    /// The window lost the focus: the GIFs in the rows wait.
+    pub(crate) fn pause_gifs(&mut self) {
+        #[cfg(feature = "video")]
+        self.video.pause_gifs();
+    }
+
+    /// A GIF in its row, with its thumbnail and its controls. `false`: the
+    /// message has no GIF, or the build has no `video` feature.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one row: its ids, its clip, and its thumbnail"
+    )]
+    pub(crate) fn show_gif(
+        &mut self,
+        ui: &mut egui::Ui,
+        protocol: ProtocolId,
+        conversation_id: &str,
+        message_id: &str,
+        video: Option<&MessageVideo>,
+        photo: Option<&thinwire_protocol::MessagePhoto>,
+        out: &mut Vec<Intent>,
+    ) -> bool {
+        #[cfg(feature = "video")]
+        if let Some(video) = video.filter(|video| video.is_gif()) {
+            self.video
+                .show_gif(ui, protocol, conversation_id, message_id, video, photo, out);
+            return true;
+        }
+        #[cfg(not(feature = "video"))]
+        let _ = (ui, protocol, conversation_id, message_id, video, photo, out);
+        false
+    }
+
     /// The frame of a video message that plays in its row. `false`: the row
     /// does not play now, and the caller draws the thumbnail.
     pub(crate) fn show_video_inline(
@@ -456,6 +490,15 @@ fn same_message(message: &ChatMessage, key: &VoiceKey) -> bool {
         && message.id == key.message_id
 }
 
+/// A build with no `video` feature has no GStreamer, so no speaker.
+const NO_SOUND_LINE: &str = "This build has no sound.";
+
+/// The file is here, and this build cannot play it. A retry does not help.
+/// A download that failed has no file, and it keeps Retry.
+fn no_sound(audio: &MessageAudio) -> bool {
+    cfg!(not(feature = "video")) && audio.file().is_some()
+}
+
 const SLACK_FILES_LINE: &str = "Slack did not grant file access. Remove the thinwire app in Slack, then add the workspace again.";
 
 fn retry_line(audio: &MessageAudio) -> &'static str {
@@ -469,8 +512,10 @@ fn paint(ui: &mut egui::Ui, face: Face, audio: &MessageAudio) -> bool {
     let palette = theme::palette(ui);
     match face {
         // Signal and some audio files do not say how long they are.
-        Face::Play if audio.duration_secs() == 0 => voice_button(ui, "Play"),
-        Face::Play => voice_button(ui, &format!("Play {}", clock(audio.duration_secs()))),
+        Face::Play if audio.duration_secs() == 0 => super::icons::play_button(ui, "Play"),
+        Face::Play => {
+            super::icons::play_button(ui, &format!("Play {}", clock(audio.duration_secs())))
+        }
         Face::Pause => voice_button(ui, "Pause"),
         Face::Loading => {
             ui.horizontal(|ui| {
@@ -481,6 +526,10 @@ fn paint(ui: &mut egui::Ui, face: Face, audio: &MessageAudio) -> bool {
                         .color(palette.text2),
                 );
             });
+            false
+        }
+        Face::Retry if no_sound(audio) => {
+            ui.label(RichText::new(NO_SOUND_LINE).small().color(palette.text2));
             false
         }
         Face::Retry => {
@@ -513,7 +562,7 @@ mod tests {
 
     use super::engine::{Cmd, Done};
     use super::{
-        Backend, Effect, Input, NoteState, Player, Session, VoiceKey, clock, note_state,
+        Backend, Effect, Input, NoteState, Player, Session, VoiceKey, clock, no_sound, note_state,
         retry_line, step,
     };
 
@@ -829,7 +878,6 @@ mod tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:1".into(),
             id: id.into(),
-            sender: "Ada".into(),
             body: "Voice message".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -847,6 +895,8 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         }
     }
 
@@ -1010,6 +1060,15 @@ mod tests {
         let mut audio = MessageAudio::telegram(1, 3, Some(path())).expect("note");
         audio.mark_failed();
         assert!(matches!(note_state(&audio), NoteState::Local { .. }));
+    }
+
+    #[test]
+    fn only_a_build_with_no_video_says_that_it_has_no_sound() {
+        let mut audio = MessageAudio::telegram(1, 3, None).expect("note");
+        audio.mark_failed();
+        assert!(!no_sound(&audio), "a failed download keeps Retry");
+        let audio = MessageAudio::telegram(1, 3, Some(path())).expect("note");
+        assert_eq!(no_sound(&audio), cfg!(not(feature = "video")));
     }
 
     #[test]

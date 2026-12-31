@@ -107,8 +107,12 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: crate::MessageActions::NONE,
     typing: false,
     mentions: false,
+    finds_mentions: true,
     message_search: false,
     mark_read: true,
+    calls: false,
+    adapter_call_sound: false,
+    voice_calls_only: false,
 };
 
 /// Official Slack path. Workspace install UI is out of scope for this spike.
@@ -163,6 +167,7 @@ impl SlackAdapter {
                 muted: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             },
         );
         emit_message(
@@ -171,7 +176,6 @@ impl SlackAdapter {
                 protocol: ProtocolId::Slack,
                 conversation_id: "slack:example-channel".into(),
                 id: "slack:example-channel:1".into(),
-                sender: "thinwire".into(),
                 body: "Slack is a supported OAuth / workspace-app goal. This pane is placeholder data; no workspace token is stored.".into(),
                 outbound: false,
                 delivery: Delivery::Sent,
@@ -189,6 +193,8 @@ impl SlackAdapter {
     edited: false,
     keyboard: None,
     link_preview: None,
+    sender_id: None,
+    mentions_me: false,
 },
         );
     }

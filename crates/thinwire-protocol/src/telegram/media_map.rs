@@ -7,6 +7,7 @@ use crate::media::{
     AudioPath, MessageAudio, MessageFile, MessageLink, MessagePhoto, MessageVideo, PhotoSize,
     TextKind, TextSpan, links_in,
 };
+use crate::voice_files::VIDEO_MAX_BYTES;
 use crate::{ImageBytes, ImagePath};
 
 pub(super) struct Mapped {
@@ -81,7 +82,7 @@ pub(super) fn map_content(content: &tdlib_rs::enums::MessageContent) -> Mapped {
                 file: &message.video.video,
                 secret: message.is_secret,
                 spoiler: message.has_spoiler,
-                note: false,
+                kind: |video| video,
             },
             Some(&message.caption),
         ),
@@ -96,7 +97,7 @@ pub(super) fn map_content(content: &tdlib_rs::enums::MessageContent) -> Mapped {
                 file: &message.animation.animation,
                 secret: message.is_secret,
                 spoiler: message.has_spoiler,
-                note: false,
+                kind: MessageVideo::into_gif,
             },
             Some(&message.caption),
         ),
@@ -111,7 +112,7 @@ pub(super) fn map_content(content: &tdlib_rs::enums::MessageContent) -> Mapped {
                 file: &message.video_note.video,
                 secret: message.is_secret,
                 spoiler: false,
-                note: true,
+                kind: MessageVideo::into_note,
             },
             None,
         ),
@@ -413,8 +414,9 @@ struct Clip<'a> {
     file: &'a tdlib_rs::types::File,
     secret: bool,
     spoiler: bool,
-    /// A video message (TDLib "video note"). It plays in its row.
-    note: bool,
+    /// Makes the clip a video message (TDLib "video note") or a GIF (TDLib
+    /// "animation"): each plays in its row. A video file stays as it is.
+    kind: fn(MessageVideo) -> MessageVideo,
 }
 
 /// A clip: its thumbnail is the photo of the row, and the file plays in the
@@ -467,8 +469,8 @@ fn map_clip(clip: &Clip<'_>, caption: Option<&tdlib_rs::types::FormattedText>) -
         .is_downloading_completed
         .then(|| AudioPath::new(clip.file.local.path.clone()))
         .flatten();
-    mapped.video = MessageVideo::new(size(clip.duration), width, height, clip.file.id, local)
-        .map(|video| if clip.note { video.into_note() } else { video });
+    mapped.video =
+        MessageVideo::new(size(clip.duration), width, height, clip.file.id, local).map(clip.kind);
     mapped
 }
 
@@ -516,15 +518,25 @@ fn map_document(message: &tdlib_rs::types::MessageDocument) -> Mapped {
         .is_downloading_completed
         .then(|| AudioPath::new(doc.document.local.path.clone()))
         .flatten();
+    let mut mapped = label("File");
+    let mut preview = document_preview(doc);
+    // A GIF file plays over its line, so its preview is the thumbnail there.
+    let size = byte_size(&doc.document);
+    if crate::media::is_gif_mime(&doc.mime_type) && size <= VIDEO_MAX_BYTES as u64 {
+        mapped.video =
+            MessageVideo::new(0, 0, 0, doc.document.id, local.clone()).map(MessageVideo::into_gif);
+        if mapped.video.is_some() {
+            mapped.photo = preview.take();
+        }
+    }
     let file = MessageFile::new(
         doc.file_name.clone(),
         doc.mime_type.clone(),
-        byte_size(&doc.document),
+        size,
         doc.document.id,
         local,
-        document_preview(doc),
+        preview,
     );
-    let mut mapped = label("File");
     mapped.preview = if text.is_empty() {
         file.name().to_string()
     } else {
@@ -1215,7 +1227,14 @@ mod tests {
 
         let mut plain = document("notes.txt", "text/plain", 12, 0, None);
         plain.caption.text = "the notes".into();
+        let mut gif = plain.clone();
+        gif.document.mime_type = "image/gif".into();
+        let mapped = map_content(&tdlib_rs::enums::MessageContent::MessageDocument(gif));
+        assert!(mapped.video.expect("a GIF").is_gif());
+        assert!(mapped.file.is_some(), "the file still downloads");
+
         let mapped = map_content(&tdlib_rs::enums::MessageContent::MessageDocument(plain));
+        assert!(mapped.video.is_none());
         assert_eq!(mapped.text, "the notes");
         assert_eq!(mapped.preview, "the notes");
         let file = mapped.file.expect("document");

@@ -54,6 +54,12 @@ impl InboxUi {
             conversation.preview = preview.into();
             snapshot.apply(AdapterEvent::ConversationUpsert { conversation });
         }
+        for name in ["Ada", "Bob", "Bibi", "Nora"] {
+            snapshot.apply(AdapterEvent::User {
+                protocol: ProtocolId::Telegram,
+                user: thinwire_protocol::User::named(thinwire_protocol::UserId::new(name), name),
+            });
+        }
         snapshot.apply(AdapterEvent::ChatListLoaded {
             protocol: thinwire_protocol::ProtocolId::Telegram,
         });
@@ -122,10 +128,16 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
             }
             Intent::SendDraft { .. } => state.sends += 1,
             Intent::RestartHelper(protocol) => state.restarts.push(protocol),
+            Intent::Key(key) if state.snapshot.adding_account() => {
+                state.snapshot.center_key(key, &state.store);
+            }
+            Intent::OpenAddAccount => state.snapshot.open_add_list(),
+            Intent::CloseAddAccount => state.snapshot.close_add_list(),
             intent @ (Intent::AddAccount(_)
             | Intent::LinkAccount(_)
             | Intent::RemoveAccount(_)
-            | Intent::UnlinkAccount(_)) => state.account_intents.push(intent),
+            | Intent::UnlinkAccount(_)
+            | Intent::Slack(_)) => state.account_intents.push(intent),
             Intent::ReplyTo {
                 protocol,
                 conversation_id,
@@ -269,14 +281,14 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
                 .send_keyboard_text(protocol, &conversation_id, &text),
             Intent::CloseButtonNotice => state.snapshot.close_button_notice(),
             Intent::SeenNewest => state.snapshot.see_newest(),
-            Intent::SetChatMute {
+            Intent::SetNotifyLevel {
                 protocol,
                 conversation_id,
-                muted,
+                level,
             } => {
                 state
                     .settings
-                    .set_chat_muted(protocol, &conversation_id, muted);
+                    .set_notify_level(protocol, &conversation_id, level);
             }
             _ => {}
         }
@@ -329,11 +341,27 @@ fn a_busy_helper_row_reads_busy_and_has_no_restart() {
     );
 }
 
-/// ADR 0013 decision 6: with no helper program the account keeps its row
-/// and shows "WhatsApp helper missing. Reinstall thinwire."
+/// Give the ready inbox a linked account of `protocol` with no helper
+/// program.
+fn linked_with_no_helper(protocol: ProtocolId) -> InboxUi {
+    let mut state = InboxUi::ready();
+    show_protocol(&mut state.snapshot, protocol);
+    state.snapshot.apply(AdapterEvent::Account {
+        protocol,
+        state: thinwire_protocol::AccountState::Linked,
+    });
+    state.snapshot.apply(AdapterEvent::Helper {
+        protocol,
+        state: HelperState::Missing,
+    });
+    state
+}
+
+/// ADR 0013 decision 6: with no helper program a linked account keeps its
+/// row and shows "WhatsApp helper missing. Reinstall thinwire."
 #[test]
 fn a_missing_helper_row_says_reinstall() {
-    let mut harness = harness(InboxUi::with_whatsapp_helper(HelperState::Missing));
+    let mut harness = harness(linked_with_no_helper(ProtocolId::WhatsApp));
     harness.run();
     harness.get_by_label("Helper missing");
     harness.get_by_label("WhatsApp helper missing. Reinstall thinwire.");
@@ -362,17 +390,46 @@ fn a_stopped_signal_helper_row_has_restart_and_the_whatsapp_row_does_not() {
     assert_eq!(harness.state().restarts, [ProtocolId::Signal]);
 }
 
-/// ADR 0013 decision 6 for Signal: with no helper program the account
+/// A service that the user never added has no row and no tile. Its entry
+/// is in Add account, and Back there shows the inbox again.
+#[test]
+fn a_service_that_is_not_added_is_only_in_add_account() {
+    for collapsed in [false, true] {
+        let mut state = InboxUi::ready();
+        show_protocol(&mut state.snapshot, ProtocolId::Discord);
+        state.settings.set_rail_collapsed(collapsed);
+        let mut harness = harness(state);
+        harness.run();
+        assert!(harness.query_by_label("Discord").is_none(), "{collapsed}");
+        harness.get_by_label("Add account").click();
+        harness.run();
+        harness.get_by_label("Add an account");
+        harness.get_by_label_contains("Discord.");
+        assert!(
+            harness.query_by_label("Add account").is_none(),
+            "no sidebar"
+        );
+        harness.get_by_label("Back").click();
+        harness.run();
+        harness.get_by_label("Add account");
+
+        harness
+            .state_mut()
+            .snapshot
+            .select_protocol(ProtocolId::Discord);
+        harness.run();
+        assert!(
+            harness.query_all_by_label("Discord").next().is_some(),
+            "{collapsed}: the open account has a row"
+        );
+    }
+}
+
+/// ADR 0013 decision 6 for Signal: with no helper program a linked account
 /// keeps its row and shows "Signal helper missing. Reinstall thinwire."
 #[test]
 fn a_missing_signal_helper_row_says_reinstall() {
-    let mut state = InboxUi::ready();
-    show_protocol(&mut state.snapshot, ProtocolId::Signal);
-    state.snapshot.apply(AdapterEvent::Helper {
-        protocol: ProtocolId::Signal,
-        state: HelperState::Missing,
-    });
-    let mut harness = harness(state);
+    let mut harness = harness(linked_with_no_helper(ProtocolId::Signal));
     harness.run();
     harness.get_by_label("Helper missing");
     harness.get_by_label("Signal helper missing. Reinstall thinwire.");
@@ -482,9 +539,27 @@ fn a_click_on_the_account_name_selects_the_account() {
     assert_eq!(harness.state().snapshot.pane.protocol, ProtocolId::Telegram);
 }
 
-/// ADR 0014: Add account opens a menu of the services, also with a linked
-/// Telegram account. A second account row has its number, Link, and
-/// Remove. Account 0 has neither button.
+/// The first Slack workspace has no row in the sidebar, so its entry in Add
+/// account starts the install.
+#[test]
+fn add_account_starts_the_install_of_the_first_slack_workspace() {
+    let mut state = InboxUi::ready();
+    show_protocol(&mut state.snapshot, ProtocolId::Slack);
+    let mut harness = harness(state);
+    harness.run_steps(3);
+    harness.get_by_label("Add account").click();
+    harness.run_steps(3);
+    harness.get_by_label_contains("Slack.").click();
+    harness.run_steps(3);
+    assert_eq!(
+        harness.state().account_intents,
+        [Intent::Slack(thinwire_core::SlackIntent::Connect)]
+    );
+}
+
+/// ADR 0014: Add account opens the list of services, also with a linked
+/// Telegram account. Esc closes it. A second account row has its number,
+/// Link, and Remove. Account 0 has neither button.
 #[test]
 fn add_account_lists_the_services_and_a_second_row_has_link_and_remove() {
     let mut state = InboxUi::ready();
@@ -494,12 +569,14 @@ fn add_account_lists_the_services_and_a_second_row_has_link_and_remove() {
     harness.run_steps(3);
     harness.get_by_label("Add account").click();
     harness.run_steps(3);
-    harness.get_by_label("Add a Telegram account").click();
+    harness.get_by_label_contains("Telegram. ").click();
     harness.run_steps(3);
     assert!(
-        harness.query_by_label("Add a WhatsApp account").is_none(),
+        harness.query_by_label_contains("WhatsApp. ").is_none(),
         "a hidden service has no entry"
     );
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
     harness.get_by_label("Link").click();
     harness.run_steps(2);
     harness.get_by_label("Remove Telegram 2").click();
@@ -1025,6 +1102,68 @@ fn the_row_menu_marks_a_chat_read() {
     );
 }
 
+/// #486: the menu of a group row has the three levels. A chat with one
+/// person has no "Only mentions". In a chat that Telegram mutes, the menu
+/// still has a choice when Telegram lets mentions through.
+#[test]
+fn the_row_menu_sets_the_notification_level() {
+    use egui::accesskit::Role::{Button, RadioButton};
+    use thinwire_core::NotifyLevel;
+
+    let mut state = InboxUi::ready();
+    for (id, title, muted) in [(3, "Club", false), (4, "Team", true)] {
+        let mut group = telegram_chat(id, title, 1);
+        group.is_group = true;
+        group.muted = muted;
+        group.mentions_notify = muted;
+        state.snapshot.apply(AdapterEvent::ConversationUpsert {
+            conversation: group,
+        });
+    }
+    let mut harness = harness(state);
+    harness.run();
+    let level = |harness: &Harness<'_, InboxUi>, id: &str| {
+        let mutes = harness.state().settings.chat_mutes();
+        mutes.level(ProtocolId::Telegram, id)
+    };
+
+    harness
+        .get_by_role_and_label(Button, "Bob")
+        .click_secondary();
+    harness.run();
+    harness.get_by_role_and_label(RadioButton, "All messages");
+    assert!(harness.query_by_label("Only mentions").is_none());
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+
+    harness
+        .get_by_role_and_label(Button, "Club")
+        .click_secondary();
+    harness.run();
+    harness
+        .get_by_role_and_label(RadioButton, "Only mentions")
+        .click();
+    harness.run();
+    assert_eq!(level(&harness, "telegram:3"), NotifyLevel::Mentions);
+    assert!(
+        harness.query_by_label("Only mentions").is_none(),
+        "the menu closes"
+    );
+    harness.get_by_role_and_label(Button, "Club");
+
+    harness
+        .get_by_role_and_label(Button, "Team, muted")
+        .click_secondary();
+    harness.run();
+    harness.get_by_role_and_label(Button, "Muted in Telegram");
+    assert!(harness.query_by_label("All messages").is_none());
+    harness
+        .get_by_role_and_label(RadioButton, "Nothing")
+        .click();
+    harness.run();
+    assert_eq!(level(&harness, "telegram:4"), NotifyLevel::Nothing);
+}
+
 /// #153: a right click on a row mutes that chat. A chat muted in the
 /// protocol shows a disabled "Muted in Telegram": only Telegram unmutes it.
 #[test]
@@ -1042,7 +1181,7 @@ fn the_row_menu_mutes_a_chat_and_a_protocol_mute_wins() {
         .click_secondary();
     harness.run();
     harness
-        .get_by_role_and_label(egui::accesskit::Role::Button, "Mute chat")
+        .get_by_role_and_label(egui::accesskit::Role::RadioButton, "Nothing")
         .click();
     harness.run();
     assert!(
@@ -1246,7 +1385,6 @@ fn chat_message(id: &str, body: &str, sent_at: i64) -> ChatMessage {
         protocol: ProtocolId::Telegram,
         conversation_id: "telegram:1".into(),
         id: id.into(),
-        sender: "Ada".into(),
         body: body.into(),
         outbound: false,
         delivery: Delivery::Sent,
@@ -1264,6 +1402,8 @@ fn chat_message(id: &str, body: &str, sent_at: i64) -> ChatMessage {
         edited: false,
         keyboard: None,
         link_preview: None,
+        sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+        mentions_me: false,
     }
 }
 
@@ -1352,7 +1492,7 @@ fn a_reply_to_a_message_that_is_not_loaded_shows_the_quote_it_carries() {
     let mut answer = chat_message("telegram:1:9", "Obrigada", 1_790_300_000);
     answer.reply_to = Some("telegram:1:1".into());
     answer.reply_quote = Some(thinwire_protocol::ReplyQuote {
-        sender: "Bibi".into(),
+        sender_id: Some(thinwire_protocol::UserId::new("Bibi")),
         text: "Pergunta no chat".into(),
     });
     let mut bare = chat_message("telegram:1:10", "Sem citação", 1_790_300_100);
@@ -1411,7 +1551,7 @@ fn a_right_click_opens_the_message_menu_and_delete_asks() {
     }];
     let mut own = chat_message("telegram:1:9", "My own line", 1_790_300_000);
     own.outbound = true;
-    own.sender = "you".into();
+    own.sender_id = None;
     own.reply_to = Some("telegram:1:8".into());
     for message in [theirs, own] {
         state
@@ -1493,7 +1633,7 @@ fn window_requests_type_into_the_compose_field_and_open_the_message_menu() {
     let mut state = InboxUi::ready();
     let mut own = chat_message("telegram:1:9", "My own line", 1_790_300_000);
     own.outbound = true;
-    own.sender = "you".into();
+    own.sender_id = None;
     state
         .snapshot
         .apply(AdapterEvent::MessageReceived { message: own });
@@ -1748,7 +1888,7 @@ fn the_message_menu_offers_edit_for_an_own_text() {
     let theirs = chat_message("telegram:1:8", "Their line", 1_790_299_000);
     let mut own = chat_message("telegram:1:9", "My own line", 1_790_300_000);
     own.outbound = true;
-    own.sender = "you".into();
+    own.sender_id = None;
     own.edited = true;
     for message in [theirs, own] {
         state
@@ -2021,16 +2161,12 @@ fn a_person_who_types_shows_over_the_compose_field() {
         state.snapshot.pane.conversation.as_deref(),
         Some("telegram:1")
     );
-    for (chat, who, name) in [
-        ("telegram:1", "user:7", "Ada"),
-        ("telegram:2", "user:8", "Bob"),
-    ] {
+    for (chat, name) in [("telegram:1", "Ada"), ("telegram:2", "Bob")] {
         state.snapshot.apply(AdapterEvent::Typing {
             protocol: ProtocolId::Telegram,
             conversation_id: chat.into(),
             topic: None,
-            sender_id: who.into(),
-            sender: name.into(),
+            sender_id: thinwire_protocol::UserId::new(name),
             typing: true,
         });
     }
@@ -2050,50 +2186,74 @@ fn a_person_who_types_shows_over_the_compose_field() {
     harness.get_by_label("Show others when I type").click();
     harness.run();
     assert!(!harness.state().settings.send_typing());
-    // The same menu has the switch of the unread count on the app icon
-    // (#513), on an OS that has a badge.
-    if thinwire_notify::BadgeCount::SUPPORTED {
-        assert!(harness.state().settings.unread_badge());
-        harness.get_by_label("Settings").click();
-        harness.run();
-        harness
-            .get_by_label("Show unread count on the app icon")
-            .click();
-        harness.run();
-        assert!(!harness.state().settings.unread_badge());
+}
+
+/// A click on a choice in the Settings menu keeps the menu open, so the
+/// user can change more than one value. A click outside, Esc, and the
+/// Settings button close it.
+#[test]
+fn a_choice_keeps_the_settings_menu_open() {
+    fn is_open(harness: &Harness<'_, InboxUi>) -> bool {
+        harness.query_by_label("Show others when I type").is_some()
     }
-    // The same menu has the switch of the control endpoint (ADR 0016). It
-    // is off until the user turns it on here.
-    assert!(!harness.state().settings.local_control());
+    let mut state = InboxUi::ready();
+    state.settings = Settings::in_memory();
+    let mut harness = harness(state);
+    harness.run();
     harness.get_by_label("Settings").click();
     harness.run();
-    harness
-        .get_by_label("Let the CLI and MCP read chats")
-        .click();
-    harness.run();
-    assert!(harness.state().settings.local_control());
-    // The same menu has the "Message colors" choice (#581).
-    assert!(!harness.state().settings.person_colors());
-    harness.get_by_label("Settings").click();
-    harness.run();
-    harness.get_by_label("One color for each person").click();
-    harness.run();
-    assert!(harness.state().settings.person_colors());
-    harness.get_by_label("Settings").click();
-    harness.run();
+    assert!(is_open(&harness));
+
+    let mut clicks = vec![
+        "Dark",
+        "Show others when I type",
+        "Hide message text",
+        "One color for each person",
+        "Always",
+        "Let the CLI and MCP read chats",
+    ];
+    // The switch of the unread count (#513) is there only on an OS that
+    // has a badge.
+    if thinwire_notify::BadgeCount::SUPPORTED {
+        clicks.push("Show unread count on the app icon");
+    }
+    for label in &clicks {
+        harness.get_by_label(label).click();
+        harness.run();
+        assert!(is_open(&harness), "{label} closed the menu");
+    }
+    let settings = &harness.state().settings;
+    assert!(!settings.send_typing());
+    assert!(settings.person_colors());
+    assert!(settings.local_control());
+    assert_eq!(
+        settings.media_download(),
+        thinwire_core::MediaDownload::Always
+    );
+    assert_eq!(
+        settings.unread_badge(),
+        !thinwire_notify::BadgeCount::SUPPORTED
+    );
     harness.get_by_label("Me and others").click();
     harness.run();
     assert!(!harness.state().settings.person_colors());
-    // The same menu has "Download media": a row of choices, not a
-    // drop-down list, so a click does not close the menu first.
+
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(!is_open(&harness), "Esc closes the menu");
     harness.get_by_label("Settings").click();
     harness.run();
-    harness.get_by_label("Always").click();
+    assert!(is_open(&harness));
+    harness.get_by_label("Settings").click();
     harness.run();
-    assert_eq!(
-        harness.state().settings.media_download(),
-        thinwire_core::MediaDownload::Always
-    );
+    assert!(!is_open(&harness), "the button closes the menu");
+    harness.get_by_label("Settings").click();
+    harness.run();
+    harness
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .click();
+    harness.run();
+    assert!(!is_open(&harness), "a click outside closes the menu");
 }
 
 /// A click on the picture in the thread header shows the details of the
@@ -2266,22 +2426,52 @@ fn a_wrapped_message_keeps_the_time_on_the_bottom() {
     let mut harness = harness(state);
     harness.run();
     let text = harness.get_by_role_and_label(egui::accesskit::Role::Label, body);
-    let time = harness
-        .query_all(By::new().role(egui::accesskit::Role::Label))
-        .filter(|node| node.rect().left() >= text.rect().right() - 2.0)
-        .min_by(|left, right| {
-            (left.rect().bottom() - text.rect().bottom())
-                .abs()
-                .total_cmp(&(right.rect().bottom() - text.rect().bottom()).abs())
-        })
-        .expect("time beside the message");
-    let gap = (time.rect().bottom() - text.rect().bottom()).abs();
+    let bubble = bubble_rect(&harness, body);
+    let time = time_in(&harness, bubble, body);
+    let gap = (time.bottom() - text.rect().bottom()).abs();
     assert!(gap < 6.0, "the time sits on the last line, gap {gap}");
+    assert!(
+        bubble.right() - time.right() < 20.0,
+        "the time is at the right end of the bubble"
+    );
+}
+
+/// An own bubble is as wide as its text, not as wide as the largest bubble.
+/// A text that leaves no room for the time has the time on its own line.
+#[test]
+fn a_bubble_is_as_wide_as_its_content() {
+    let mut state = InboxUi::ready();
+    for (id, body) in [
+        ("telegram:1:a", "Ok"),
+        (
+            "telegram:1:b",
+            "A much longer line that needs more of the width",
+        ),
+    ] {
+        let mut message = chat_message(id, body, 1_790_300_000);
+        message.outbound = true;
+        state
+            .snapshot
+            .apply(AdapterEvent::MessageReceived { message });
+    }
+    let mut harness = harness(state);
+    harness.run();
+    let short = bubble_rect(&harness, "Ok (sent)");
+    let long = bubble_rect(
+        &harness,
+        "A much longer line that needs more of the width (sent)",
+    );
+    assert!(short.width() < 140.0, "a short bubble, {}", short.width());
+    assert!(short.width() < long.width());
+    assert!(
+        (short.right() - long.right()).abs() < 1.0,
+        "own bubbles share the right edge"
+    );
 }
 
 #[test]
 fn a_pending_message_keeps_the_time_and_sending_on_the_last_line() {
-    let body = "On my way with the long note that wraps onto another line in this thread.";
+    let body = "On my way with the long note that wraps onto another line in this thread, and then some more.";
     let mut message = chat_message("telegram:1:pend", body, 1_790_300_000);
     message.outbound = true;
     message.delivery = Delivery::Pending;
@@ -2292,21 +2482,15 @@ fn a_pending_message_keeps_the_time_and_sending_on_the_last_line() {
     let mut harness = harness(state);
     harness.run();
     let text = harness.get_by_role_and_label(egui::accesskit::Role::Label, body);
-    let time = harness
-        .query_all(By::new().role(egui::accesskit::Role::Label))
-        .filter(|node| node.rect().left() >= text.rect().right() - 2.0)
-        .min_by(|left, right| {
-            (left.rect().bottom() - text.rect().bottom())
-                .abs()
-                .total_cmp(&(right.rect().bottom() - text.rect().bottom()).abs())
-        })
-        .expect("time beside the message");
-    let gap = (time.rect().bottom() - text.rect().bottom()).abs();
+    let bubble = bubble_rect(&harness, &format!("{body} (sending)"));
+    let time = time_in(&harness, bubble, body);
+    let gap = (time.bottom() - text.rect().bottom()).abs();
     assert!(gap < 6.0, "the time stays on the last line, gap {gap}");
+    assert!(bubble.contains_rect(time));
     let sending = harness.get_by_role_and_label(egui::accesskit::Role::Label, "Sending…");
     assert!(
-        sending.rect().left() >= text.rect().right() - 2.0,
-        "Sending… sits beside the message"
+        bubble.contains_rect(sending.rect()) && sending.rect().left() > time.left(),
+        "Sending… sits after the time"
     );
     let sending_gap = (sending.rect().bottom() - text.rect().bottom()).abs();
     assert!(
@@ -2445,7 +2629,7 @@ fn label_count(harness: &Harness<'_, InboxUi>, label: &str) -> usize {
 
 fn outgoing_row(id: i64, body: &str, delivery: Delivery) -> ChatMessage {
     let mut message = chat_message(&format!("telegram:1:{id}"), body, 1_790_300_000);
-    message.sender = "you".into();
+    message.sender_id = None;
     message.outbound = true;
     message.delivery = delivery;
     message
@@ -2464,7 +2648,7 @@ fn a_group_run_names_the_sender_on_every_message() {
         ("telegram:1:b", "Second line from Nora"),
     ] {
         let mut message = chat_message(id, body, 1_790_300_000);
-        message.sender = "Nora".into();
+        message.sender_id = Some(thinwire_protocol::UserId::new("Nora"));
         state
             .snapshot
             .apply(AdapterEvent::MessageReceived { message });
@@ -2889,6 +3073,27 @@ fn compose_top(harness: &Harness<'_, InboxUi>) -> f32 {
         .get_by_role(egui::accesskit::Role::MultilineTextInput)
         .rect()
         .top()
+}
+
+/// The time in `bubble`: the first label on its last line that is not the
+/// text `body`.
+fn time_in(harness: &Harness<'_, InboxUi>, bubble: egui::Rect, body: &str) -> egui::Rect {
+    harness
+        .query_all(By::new().role(egui::accesskit::Role::Label))
+        .filter(|node| node.accesskit_node().bounding_box().is_some())
+        .filter(|node| {
+            node.accesskit_node()
+                .value()
+                .is_none_or(|text| text != body)
+        })
+        .map(|node| node.rect())
+        .filter(|rect| bubble.contains_rect(*rect))
+        .max_by(|a, b| {
+            (a.bottom().round(), -a.left())
+                .partial_cmp(&(b.bottom().round(), -b.left()))
+                .expect("finite")
+        })
+        .expect("time in the bubble")
 }
 
 fn bubble_rect(harness: &Harness<'_, InboxUi>, body: &str) -> egui::Rect {
@@ -3487,10 +3692,10 @@ fn a_search_text_lists_the_found_messages_and_a_click_opens_the_chat() {
     harness.get_by_label("No chats match 'tea'.");
 
     let found = |chat: i64, id: i64, sender: &str, outbound: bool, text: &str| FoundMessage {
+        sender_id: (!outbound).then(|| thinwire_protocol::UserId::new(sender)),
         conversation_id: format!("telegram:{chat}"),
         message_id: format!("telegram:{chat}:{id}"),
         topic: None,
-        sender: sender.into(),
         outbound,
         sent_at: 1_700_000_000,
         text: text.into(),
@@ -3611,17 +3816,16 @@ fn ctrl_f_finds_in_the_open_chat_and_enter_jumps() {
         protocol: ProtocolId::Telegram,
         request,
         results: vec![FoundMessage {
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
             conversation_id: "telegram:1".into(),
             message_id: "telegram:1:4".into(),
             topic: None,
-            sender: "Ada".into(),
             outbound: false,
             sent_at: 1_700_000_000,
             text: "More tea".into(),
         }],
     });
-    let mut message = chat_message("telegram:1:4", "More tea", 1_700_000_000);
-    message.sender = "Ada".into();
+    let message = chat_message("telegram:1:4", "More tea", 1_700_000_000);
     snapshot.apply(AdapterEvent::MessageReceived { message });
     snapshot.apply(AdapterEvent::HistoryLoaded {
         protocol: ProtocolId::Telegram,
@@ -3842,4 +4046,101 @@ fn the_switcher_finds_a_chat_and_enter_opens_it() {
         0,
         "Enter in the switcher sends nothing"
     );
+}
+
+/// The frame of the compose field and the text in it.
+fn compose_rects(harness: &Harness<'static, InboxUi>) -> (egui::Rect, egui::Rect) {
+    let frame = harness
+        .ctx
+        .read_response(egui::Id::unique("thread-compose").with("frame"))
+        .expect("frame")
+        .rect;
+    let text = harness
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .rect();
+    (frame, text)
+}
+
+/// The frame of the compose field grows up from a fixed bottom edge, in no
+/// frame of a typed line. A wheel moves only a text that has more rows than
+/// the field shows, and never the frame.
+#[test]
+fn the_compose_field_does_not_wobble_while_typing_or_scrolling() {
+    use egui::accesskit::Role;
+
+    for scale in [1.0, 1.1, 1.25, 1.5, 1.7, 2.0] {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(960.0, 720.0))
+            .with_pixels_per_point(scale)
+            .build_ui_state(draw, InboxUi::ready());
+        theme::install(&harness.ctx);
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::MultilineTextInput, "Message")
+            .click();
+        harness.run();
+        let bottom = compose_rects(&harness).0.bottom();
+        let mut wheel_moved_text = false;
+        for line in 0..7 {
+            if line > 0 {
+                harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+                harness.step();
+            }
+            for word in ["the garden ", "has nine tall ", "lemon trees"] {
+                harness
+                    .get_by_role(Role::MultilineTextInput)
+                    .type_text(word);
+                for _ in 0..4 {
+                    harness.step();
+                    let frame = compose_rects(&harness).0;
+                    assert!(
+                        (frame.bottom() - bottom).abs() <= 1.0,
+                        "scale {scale}, line {line}: the frame ends at {}, not {bottom}",
+                        frame.bottom()
+                    );
+                }
+            }
+            harness.run();
+            let (frame, text) = compose_rects(&harness);
+            // The padding of the frame is more than 24 points.
+            let fits = text.height() <= frame.height() - 24.0;
+            harness.hover_at(frame.center());
+            for up in [30.0, -30.0] {
+                harness.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, up),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                    source: egui::MouseWheelSource::Unknown,
+                });
+                for _ in 0..12 {
+                    harness.step();
+                    let (frame_now, text_now) = compose_rects(&harness);
+                    assert_eq!(frame_now, frame, "the frame does not scroll");
+                    if fits {
+                        assert_eq!(text_now, text, "scale {scale}, line {line}");
+                    } else {
+                        wheel_moved_text |= text_now != text;
+                    }
+                }
+            }
+        }
+        let draft = &harness.state().snapshot.pane.compose;
+        assert_eq!(draft.lines().count(), 7, "scale {scale}");
+        assert!(wheel_moved_text, "scale {scale}: a long draft scrolls");
+    }
+}
+
+/// A click on the padding around the text gives the field the focus.
+#[test]
+fn a_click_on_the_edge_of_the_compose_field_focuses_it() {
+    let mut harness = harness(InboxUi::ready());
+    harness.run();
+    let frame = compose_rects(&harness).0;
+    let edge = frame.left_center() + egui::vec2(4.0, 0.0);
+    harness.hover_at(edge);
+    harness.drag_at(edge);
+    harness.drop_at(edge);
+    harness.run();
+    assert!(compose_has_focus(&harness));
 }

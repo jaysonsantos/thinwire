@@ -207,6 +207,40 @@ pub(crate) fn play_badge(painter: &egui::Painter, center: Pos2, size: f32) {
     ));
 }
 
+/// A small button with a painted play mark before its label. The label is
+/// also its name for a screen reader. `true` on a click.
+pub(crate) fn play_button(ui: &mut egui::Ui, label: &str) -> bool {
+    let mark = egui::IdSalt::new("play-mark");
+    let shown = egui::Button::new((
+        egui::Atom::custom(mark, egui::vec2(10.0, 12.0)),
+        egui::RichText::new(label).small(),
+    ))
+    .atom_ui(ui);
+    if let Some(rect) = shown.rect(mark) {
+        let ink = ui.style().interact(&shown.response).text_color();
+        play_mark(ui.painter(), rect.center(), 16.0, ink);
+    }
+    let enabled = ui.is_enabled();
+    shown
+        .response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    shown.response.clicked()
+}
+
+/// A play triangle.
+fn play_mark(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let unit = size / 16.0;
+    painter.add(Shape::convex_polygon(
+        vec![
+            at(center, unit, -2.6, -4.4),
+            at(center, unit, 4.8, 0.0),
+            at(center, unit, -2.6, 4.4),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
 /// A speech bubble with two text lines: the empty chat state.
 pub(crate) fn chat_bubble(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     let stroke = Stroke::new(2.0, color);
@@ -271,6 +305,172 @@ pub(crate) fn bell_off(painter: &egui::Painter, center: Pos2, size: f32, color: 
         [at(center, unit, -6.5, -6.5), at(center, unit, 6.5, 6.5)],
         stroke,
     );
+}
+
+/// The outline of a telephone handset, turned by `turn` (cosine and sine).
+fn handset(center: Pos2, unit: f32, turn: Vec2) -> Vec<Pos2> {
+    const OUTLINE: [(f32, f32); 15] = [
+        (-6.0, -4.8),
+        (-4.8, -6.0),
+        (-2.8, -6.0),
+        (-1.7, -3.0),
+        (-3.0, -1.7),
+        (-1.3, 1.3),
+        (1.7, 3.0),
+        (3.0, 1.7),
+        (6.0, 2.8),
+        (6.0, 4.8),
+        (4.8, 6.0),
+        (1.5, 5.4),
+        (-2.3, 2.3),
+        (-5.0, -1.2),
+        (-6.0, -4.8),
+    ];
+    OUTLINE
+        .iter()
+        .map(|&(x, y)| {
+            at(
+                center,
+                unit,
+                x * turn.x - y * turn.y,
+                x * turn.y + y * turn.x,
+            )
+        })
+        .collect()
+}
+
+/// A telephone handset: a voice call.
+pub(crate) fn phone(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    painter.add(Shape::line(
+        handset(center, size / 16.0, Vec2::new(1.0, 0.0)),
+        Stroke::new(1.5, color),
+    ));
+}
+
+/// A handset that lies down: end the call.
+pub(crate) fn hang_up(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let turn = Vec2::angled(135.0_f32.to_radians());
+    // The handset is in the upper half after the turn.
+    let center = center + Vec2::new(0.0, size * 0.1);
+    painter.add(Shape::line(
+        handset(center, size / 16.0, turn),
+        Stroke::new(1.75, color),
+    ));
+}
+
+fn camera_body(painter: &egui::Painter, center: Pos2, unit: f32, stroke: Stroke) {
+    painter.rect_stroke(
+        egui::Rect::from_min_max(at(center, unit, -7.0, -4.5), at(center, unit, 2.5, 4.5)),
+        2.0 * unit,
+        stroke,
+        egui::StrokeKind::Middle,
+    );
+    painter.add(Shape::line(
+        vec![
+            at(center, unit, 2.5, -1.2),
+            at(center, unit, 7.0, -3.6),
+            at(center, unit, 7.0, 3.6),
+            at(center, unit, 2.5, 1.2),
+        ],
+        stroke,
+    ));
+}
+
+/// A video camera: a video call, or the own camera is on.
+pub(crate) fn camera(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    camera_body(painter, center, size / 16.0, Stroke::new(1.5, color));
+}
+
+/// A video camera with a slash: the own camera is off.
+pub(crate) fn camera_off(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    camera_body(painter, center, size / 16.0, stroke);
+    slash(painter, center, size / 16.0, stroke);
+}
+
+fn slash(painter: &egui::Painter, center: Pos2, unit: f32, stroke: Stroke) {
+    painter.line_segment(
+        [at(center, unit, -6.5, -6.5), at(center, unit, 6.5, 6.5)],
+        stroke,
+    );
+}
+
+fn microphone_body(painter: &egui::Painter, center: Pos2, unit: f32, stroke: Stroke) {
+    painter.rect_stroke(
+        egui::Rect::from_min_max(at(center, unit, -2.3, -7.0), at(center, unit, 2.3, 1.5)),
+        2.3 * unit,
+        stroke,
+        egui::StrokeKind::Middle,
+    );
+    let arc = (0..=8)
+        .map(|step| {
+            let angle = std::f32::consts::PI * step as f32 / 8.0;
+            at(center, unit, 4.8 * angle.cos(), 4.8 * angle.sin() - 0.8)
+        })
+        .collect();
+    painter.add(Shape::line(arc, stroke));
+    painter.line_segment(
+        [at(center, unit, 0.0, 4.0), at(center, unit, 0.0, 6.8)],
+        stroke,
+    );
+}
+
+/// A microphone: the other person hears the user.
+pub(crate) fn microphone(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    microphone_body(painter, center, size / 16.0, Stroke::new(1.5, color));
+}
+
+/// A microphone with a slash: it is off.
+pub(crate) fn microphone_off(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    microphone_body(painter, center, size / 16.0, stroke);
+    slash(painter, center, size / 16.0, stroke);
+}
+
+/// Two corners that point out: the large view of a call.
+pub(crate) fn enlarge(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    corners(painter, center, size / 16.0, 5.5, 1.2, color);
+}
+
+/// Two corners that point in: the small view of a call.
+pub(crate) fn shrink(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    corners(painter, center, size / 16.0, 1.2, 5.5, color);
+}
+
+/// A small window over the corner of a large one: the floating call view.
+pub(crate) fn float(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    let unit = size / 16.0;
+    painter.add(Shape::line(
+        vec![
+            at(center, unit, -1.0, 4.5),
+            at(center, unit, -7.0, 4.5),
+            at(center, unit, -7.0, -5.5),
+            at(center, unit, 7.0, -5.5),
+            at(center, unit, 7.0, -0.5),
+        ],
+        stroke,
+    ));
+    painter.rect_filled(
+        egui::Rect::from_min_max(at(center, unit, 0.8, 1.2), at(center, unit, 7.4, 6.2)),
+        unit,
+        color,
+    );
+}
+
+/// Two arrows on one diagonal, with the points at `tip` and the ends of the
+/// lines at `tail`.
+fn corners(painter: &egui::Painter, center: Pos2, unit: f32, tip: f32, tail: f32, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    let barb = if tip > tail { tip - 4.0 } else { tip + 4.0 };
+    for side in [-1.0, 1.0] {
+        let point = |x: f32, y: f32| at(center, unit, x * side, -y * side);
+        painter.line_segment([point(tail, tail), point(tip, tip)], stroke);
+        painter.add(Shape::line(
+            vec![point(barb, tip), point(tip, tip), point(tip, barb)],
+            stroke,
+        ));
+    }
 }
 
 /// The mark of a protocol, for a tile or a badge. Filled shapes so a 12 px

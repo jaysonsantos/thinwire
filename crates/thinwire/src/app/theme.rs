@@ -16,7 +16,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Margin,
     Stroke, TextStyle, Theme, Vec2,
 };
-use thinwire_protocol::ProtocolKind;
+use thinwire_protocol::{ProtocolKind, UserId};
 
 /// Semantic colors for one theme. UI code reads colors only from here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,11 +274,11 @@ pub(crate) const fn avatar_ink(accent: u8, dark: bool) -> AvatarInk {
     }
 }
 
-/// Color of a sender's name in a group chat. The same name always gets the
-/// same color. It is the initials color of an [`avatar_ink`] pair, so it keeps
+/// Color of a sender's name in a group chat. The id gives the color, so two
+/// people with one name have two colors, and a new name keeps the color. It is the initials color of an [`avatar_ink`] pair, so it keeps
 /// 4.5:1 on the inbound bubble in both themes.
 #[must_use]
-pub(crate) fn sender_ink(sender: &str, dark: bool) -> Color32 {
+pub(crate) fn sender_ink(sender: &UserId, dark: bool) -> Color32 {
     avatar_ink(sender_index(sender) as u8, dark).text
 }
 
@@ -306,11 +306,11 @@ const DARK_PERSON: [Color32; 7] = [
     hex(0x4C_28_3C),
 ];
 
-/// Palette index of a sender. The same name always gives the same index, in
-/// each chat and after a restart. The hash is FNV-1a: it spreads short names
+/// Palette index of a sender. The same id always gives the same index, in
+/// each chat and after a restart. The hash is FNV-1a: it spreads short ids
 /// better than a sum, so fewer people of one chat share a color.
-pub(crate) fn sender_index(sender: &str) -> usize {
-    let hash = sender.bytes().fold(0x811C_9DC5_u32, |hash, byte| {
+pub(crate) fn sender_index(sender: &UserId) -> usize {
+    let hash = sender.as_str().bytes().fold(0x811C_9DC5_u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
     });
     (hash % 7) as usize
@@ -319,7 +319,7 @@ pub(crate) fn sender_index(sender: &str) -> usize {
 /// Bubble fill of a sender when each person has a color (#581). It goes
 /// with [`sender_ink`]: the same sender has the same hue in both.
 #[must_use]
-pub(crate) fn person_fill(sender: &str, dark: bool) -> Color32 {
+pub(crate) fn person_fill(sender: &UserId, dark: bool) -> Color32 {
     let index = sender_index(sender);
     if dark {
         DARK_PERSON[index]
@@ -868,6 +868,29 @@ pub(crate) fn visuals(palette: &Palette, theme: Theme) -> egui::Visuals {
     visuals
 }
 
+/// A hairline around the box of a checkbox or the ring of a radio button.
+/// The other controls are flat, but an empty box with no line is too faint.
+pub(crate) fn outline_choices(ui: &mut egui::Ui) {
+    let line = Stroke::new(1.0, palette(ui).border_strong);
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.bg_stroke = line;
+    widgets.hovered.bg_stroke = line;
+}
+
+/// A checkbox whose empty box shows a line ([`outline_choices`]).
+pub(crate) fn checkbox(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    on: &mut bool,
+    label: &str,
+) -> egui::Response {
+    ui.scope(|ui| {
+        outline_choices(ui);
+        ui.add_enabled(enabled, egui::Checkbox::new(on, label))
+    })
+    .inner
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,7 +1038,8 @@ mod tests {
             ("dark", true, Palette::DARK),
             ("light", false, Palette::LIGHT),
         ] {
-            assert_eq!(person_fill("Nora", dark), person_fill("Nora", dark));
+            let nora = UserId::new("Nora");
+            assert_eq!(person_fill(&nora, dark), person_fill(&nora, dark));
             let fills = if dark { DARK_PERSON } else { LIGHT_PERSON };
             for (index, fill) in fills.into_iter().enumerate() {
                 let inks = [
@@ -1035,7 +1059,7 @@ mod tests {
                     );
                 }
             }
-            let senders = ["Nora", "Milo", "Ada"].map(|sender| person_fill(sender, dark));
+            let senders = ["Nora", "Milo", "Ada"].map(|id| person_fill(&UserId::new(id), dark));
             assert_ne!(senders[0], senders[1], "{theme}");
             assert_ne!(senders[1], senders[2], "{theme}");
             assert_ne!(senders[0], senders[2], "{theme}");
@@ -1106,6 +1130,31 @@ mod tests {
                     assert!(
                         ratio >= TEXT_AA,
                         "{theme} {side} quote {part}: {ratio:.2} < {TEXT_AA}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// In a group chat, the bar and the name of a quote in a bubble of
+    /// another person have the color of the quoted sender. Each of those
+    /// colors stays readable on the quote fill, over the plain bubble and
+    /// over each fill of "One color for each person".
+    #[test]
+    fn every_sender_color_is_readable_in_a_quote() {
+        for (theme, dark, palette, people) in [
+            ("dark", true, Palette::DARK, DARK_PERSON),
+            ("light", false, Palette::LIGHT, LIGHT_PERSON),
+        ] {
+            let bubbles = std::iter::once(palette.surface).chain(people);
+            for bubble in bubbles {
+                let fill = over(bubble, quote_fill(dark, false));
+                for index in 0..7u8 {
+                    let ink = avatar_ink(index, dark).text;
+                    let ratio = contrast(ink, fill);
+                    assert!(
+                        ratio >= TEXT_AA,
+                        "{theme} ink {index} on {bubble:?}: {ratio:.2} < {TEXT_AA}"
                     );
                 }
             }
@@ -1214,8 +1263,9 @@ mod tests {
     fn a_sender_keeps_one_color_and_it_is_readable_on_the_inbound_bubble() {
         for (dark, palette) in [(true, Palette::DARK), (false, Palette::LIGHT)] {
             for sender in ["Ada", "Nora", "Milo", "Ada Park", ""] {
-                let ink = sender_ink(sender, dark);
-                assert_eq!(ink, sender_ink(sender, dark));
+                let id = UserId::new(sender);
+                let ink = sender_ink(&id, dark);
+                assert_eq!(ink, sender_ink(&id, dark));
                 let ratio = contrast(ink, palette.surface);
                 assert!(ratio >= TEXT_AA, "{sender:?} dark={dark}: {ratio:.2}");
             }

@@ -52,6 +52,16 @@ pub(crate) fn photo_box(width: u32, height: u32) -> Vec2 {
     Vec2::new(width, height)
 }
 
+/// `size` made smaller, with the same shape, for a column of `width`. A photo
+/// wider than its bubble makes the thread wider than the window.
+#[must_use]
+pub(crate) fn fit_width(size: Vec2, width: f32) -> Vec2 {
+    if size.x <= width || size.x <= 0.0 {
+        return size;
+    }
+    size * (width.max(1.0) / size.x)
+}
+
 /// The size whose width is nearest `2 × display_width`. A tie keeps the larger.
 #[must_use]
 pub(crate) fn pick_size(sizes: &[PhotoSize], display_width: f32) -> Option<usize> {
@@ -255,36 +265,55 @@ pub(crate) fn paint_avatar(
             file_id,
         });
     }
+    // The helper also gets this for a chat that has a picture: it checks an
+    // old one again.
+    if protocol.asks_chat_picture() && !avatar.requested && ui.is_rect_visible(rect) {
+        if scrolling(ui) {
+            // A chat that only passes by does not ask.
+            ui.ctx().request_repaint_after(SCROLL_REST);
+        } else {
+            out.push(Intent::LoadChatPicture {
+                protocol,
+                conversation_id: conversation_id.to_owned(),
+            });
+        }
+    }
+}
+
+/// The time after which a list that moved is looked at again.
+const SCROLL_REST: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// A list moves now: a wheel or a touchpad scrolls, or a button is down, as
+/// for a drag of the scroll bar.
+fn scrolling(ui: &egui::Ui) -> bool {
+    ui.input(|input| input.smooth_scroll_delta() != egui::Vec2::ZERO || input.pointer.any_down())
 }
 
 /// The picture of a sender beside the messages of a group (2026-12-10):
 /// the photo that the protocol sent, else the initials of the name in the
-/// color of that name. No protocol mark.
-#[allow(clippy::too_many_arguments)]
+/// color of that person. No protocol mark.
 pub(crate) fn paint_person(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     protocol: ProtocolId,
-    conversation_id: &str,
-    sender: &str,
+    user: &thinwire_protocol::User,
     avatar: Option<&ChatAvatar>,
     out: &mut Vec<Intent>,
 ) {
     prune_loads(ui.ctx());
-    let accent = avatar.map_or_else(
-        || super::theme::sender_index(sender) as u8,
-        |avatar| avatar.accent,
-    );
+    // The circle has the hue of the name over the bubble: both use the id.
+    let accent = super::theme::sender_index(&user.id) as u8;
     let ink = super::theme::avatar_ink(accent, ui.visuals().dark_mode);
     ui.painter()
         .circle_filled(rect.center(), rect.width() * 0.5, ink.fill);
-    // The texture key has a hash of the name, not the name.
-    let key = format!("{conversation_id}/sender/{:016x}", name_hash(sender));
+    // The texture key has a hash of the id, not the value. One person has one
+    // texture in every chat.
+    let key = format!("sender/{:016x}", id_hash(&user.id));
     let shown = avatar.and_then(|avatar| avatar_image(ui, protocol, &key, avatar));
     if let Some(shown) = &shown {
         paint_circle(ui, &avatar_base(protocol, &key), shown, rect);
     } else {
-        paint_initials(ui, rect, sender, ink.text);
+        paint_initials(ui, rect, &user.name, ink.text);
     }
     if let Some(avatar) = avatar
         && protocol.downloads_avatar()
@@ -295,20 +324,19 @@ pub(crate) fn paint_person(
         && ui.is_rect_visible(rect)
         && let Some(file_id) = avatar.file_id
     {
-        out.push(Intent::LoadSenderAvatar {
+        out.push(Intent::LoadUserAvatar {
             protocol,
-            conversation_id: conversation_id.to_owned(),
-            sender: sender.to_owned(),
+            user: user.id.clone(),
             file_id,
         });
     }
 }
 
-/// A stable hash of a name, for a texture key with no name in it.
-fn name_hash(name: &str) -> u64 {
+/// A stable hash of an id, for a texture key with no id in it.
+fn id_hash(id: &thinwire_protocol::UserId) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    name.hash(&mut hasher);
+    id.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -404,7 +432,7 @@ pub(crate) fn show(
     out: &mut Vec<Intent>,
 ) -> bool {
     prune_loads(ui.ctx());
-    let size = photo_box(photo.width, photo.height);
+    let size = fit_width(photo_box(photo.width, photo.height), ui.available_width());
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     ui.ctx().data_mut(|data| {
         data.insert_temp(egui::Id::unique("thinwire-photo-box-height"), rect.height());
@@ -1018,6 +1046,12 @@ fn reveal(ctx: &egui::Context, message_id: &str) {
     store(ctx, state);
 }
 
+/// The photo is under its spoiler blur, and no click revealed it.
+#[cfg(feature = "video")]
+pub(crate) fn spoiler_hidden(ctx: &egui::Context, message_id: &str, photo: &MessagePhoto) -> bool {
+    photo.has_spoiler && !is_revealed(ctx, message_id)
+}
+
 fn is_revealed(ctx: &egui::Context, message_id: &str) -> bool {
     photo_ui(ctx).revealed.iter().any(|id| id == message_id)
 }
@@ -1110,6 +1144,14 @@ mod tests {
         assert_eq!(initials("Milo"), "M");
         assert_eq!(initials("#design"), "D");
         assert_eq!(initials("   "), "?");
+    }
+
+    #[test]
+    fn a_photo_fits_a_narrow_column_and_keeps_its_shape() {
+        let size = Vec2::new(360.0, 180.0);
+        assert_eq!(fit_width(size, 500.0), size);
+        let small = fit_width(size, 200.0);
+        assert!((small - Vec2::new(200.0, 100.0)).length() < 0.01);
     }
 
     #[test]
@@ -1358,6 +1400,33 @@ mod tests {
             .count()
     }
 
+    /// A chat of a helper account asks for its picture when the list rests,
+    /// and one time only.
+    #[test]
+    fn a_shown_helper_chat_asks_for_its_picture() {
+        let asks = |protocol, avatar: &ChatAvatar, events: Vec<egui::Event>| {
+            let ctx = egui::Context::default();
+            let mut out = Vec::new();
+            run_avatar_with(&ctx, protocol, "whatsapp:1@lid", avatar, events, &mut out);
+            out.iter()
+                .filter(|intent| matches!(intent, Intent::LoadChatPicture { .. }))
+                .count()
+        };
+        let mut avatar = ChatAvatar::default();
+        assert_eq!(asks(ProtocolId::WhatsApp, &avatar, Vec::new()), 1);
+        assert_eq!(asks(ProtocolId::Signal, &avatar, Vec::new()), 1);
+        assert_eq!(asks(ProtocolId::Telegram, &avatar, Vec::new()), 0);
+        let press = vec![egui::Event::PointerButton {
+            pos: egui::pos2(300.0, 150.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        assert_eq!(asks(ProtocolId::WhatsApp, &avatar, press), 0, "a drag");
+        avatar.requested = true;
+        assert_eq!(asks(ProtocolId::WhatsApp, &avatar, Vec::new()), 0);
+    }
+
     fn run_avatar(
         ctx: &egui::Context,
         protocol: ProtocolId,
@@ -1365,7 +1434,19 @@ mod tests {
         avatar: &ChatAvatar,
         out: &mut Vec<Intent>,
     ) {
+        run_avatar_with(ctx, protocol, conversation_id, avatar, Vec::new(), out);
+    }
+
+    fn run_avatar_with(
+        ctx: &egui::Context,
+        protocol: ProtocolId,
+        conversation_id: &str,
+        avatar: &ChatAvatar,
+        events: Vec<egui::Event>,
+        out: &mut Vec<Intent>,
+    ) {
         let input = egui::RawInput {
+            events,
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(400.0, 200.0),

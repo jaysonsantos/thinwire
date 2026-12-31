@@ -22,9 +22,14 @@ pub enum Intent {
     /// (#507). The open chat stays open. The choice is saved. Disk I/O runs
     /// off the caller thread.
     SelectAll,
+    /// Open the list of services over the inbox, to add an account.
+    OpenAddAccount,
+    /// Close the list of services. The inbox shows again, as it was.
+    CloseAddAccount,
     /// Add an account of this protocol and open its login screen. Account 0
     /// is used while it is free: not linked and not in a login. Else the
-    /// lowest free account number (ADR 0014).
+    /// lowest free account number (ADR 0014). The sidebar shows the account
+    /// when it links.
     AddAccount(thinwire_protocol::ProtocolKind),
     /// Open the login screen of this account again, for example after its
     /// session ended.
@@ -34,8 +39,8 @@ pub enum Intent {
     RemoveAccount(ProtocolId),
     /// Unlink a linked account: log out where the protocol has a log out,
     /// and remove the saved session or the saved token. A frontend asks the
-    /// user first. Account 0 stays as a row that is not linked. An account
-    /// after account 0 leaves the sidebar and the settings.
+    /// user first. Account 0 leaves the sidebar and stays in Add account. An
+    /// account after account 0 leaves the sidebar and the settings.
     UnlinkAccount(ProtocolId),
     /// Show one previous Signal account. The slot is not an account id.
     /// Sending stays off. The history stays.
@@ -44,7 +49,9 @@ pub enum Intent {
     /// the key of its row (`Snapshot::row_key`): the chat id in the list of
     /// one account. In the list of every account, the key also names the
     /// account, and the pane changes to that account.
-    SelectConversation { id: String },
+    SelectConversation {
+        id: String,
+    },
     /// Open a chat of any account, from the chat switcher (Cmd-K). The
     /// pane changes to that account. The list of every account stays
     /// when it shows, and the search of the chat list stays.
@@ -60,13 +67,19 @@ pub enum Intent {
     },
     /// Leave the open topic of this chat and show its topic list. Dropped
     /// when another chat is open.
-    CloseTopic { conversation_id: String },
+    CloseTopic {
+        conversation_id: String,
+    },
     /// Move the inbox highlight by `delta` rows. Down is positive.
     /// This does not open the chat and does not focus the compose field.
-    MoveInbox { delta: i32 },
+    MoveInbox {
+        delta: i32,
+    },
     /// Move the inbox highlight to the row that has keyboard focus. `id`
     /// is the key of that row. This does not open the chat.
-    FocusInbox { id: String },
+    FocusInbox {
+        id: String,
+    },
     /// Inbox search text. Matches chat title and participant only.
     /// `SecretText` keeps the typed text out of `Debug`.
     SetSearch(SecretText),
@@ -119,7 +132,9 @@ pub enum Intent {
         index: usize,
     },
     /// Send a failed outgoing message again.
-    Retry { message_id: String },
+    Retry {
+        message_id: String,
+    },
     /// The thread of this chat reached the top: load the page before its
     /// oldest message. Dropped when the chat is no longer the selected one.
     /// The core sends one request at a time for each chat (#30).
@@ -159,7 +174,10 @@ pub enum Intent {
     FocusOtherPane,
     /// Move one account one place up or down in the account sidebar. The
     /// order is saved. Disk I/O runs off the caller thread.
-    MoveAccount { account: ProtocolId, up: bool },
+    MoveAccount {
+        account: ProtocolId,
+        up: bool,
+    },
     /// Settings: tell the other people of a chat when the user types
     /// (#510). Off also stops a typing state that still shows. Disk I/O
     /// runs off the caller thread.
@@ -167,6 +185,26 @@ pub enum Intent {
     /// Settings: the app reads the page of a link that has no card from
     /// its protocol, and shows a card. Disk I/O runs off the caller thread.
     SetLinkPreviews(bool),
+    /// Call the person of a one-to-one chat (ADR 0019).
+    StartCall {
+        protocol: ProtocolId,
+        conversation_id: String,
+        video: bool,
+    },
+    /// Answer the call that rings. `video`: with the camera on.
+    AnswerCall {
+        video: bool,
+    },
+    /// Decline, cancel, or hang up the call.
+    EndCall,
+    SetCallMuted(bool),
+    SetCallCamera(bool),
+    /// Settings: the camera, the microphone, or the speaker of calls.
+    /// `None` is the default device of the OS.
+    SetCallDevice {
+        kind: crate::CallDeviceKind,
+        device: Option<String>,
+    },
     /// Settings: show the unread count on the Dock or the launcher (#513).
     /// Disk I/O runs off the caller thread.
     SetUnreadBadge(bool),
@@ -187,12 +225,13 @@ pub enum Intent {
     /// in the recent emoji. The reaction is a separate [`Self::React`]. Disk
     /// I/O runs off the caller thread.
     UseEmoji(String),
-    /// Mute or unmute one chat in thinwire (#153). A protocol mute wins:
-    /// an unmute here never unmutes it. Disk I/O runs off the caller thread.
-    SetChatMute {
+    /// Which messages of one chat, or of one topic, notify (#153, #486). A
+    /// protocol mute wins: no level here unmutes it. Disk I/O runs off the
+    /// caller thread.
+    SetNotifyLevel {
         protocol: ProtocolId,
         conversation_id: String,
-        muted: bool,
+        level: crate::NotifyLevel,
     },
     /// When photos and videos download with no click (Settings > Chats).
     /// Disk I/O runs off the caller thread.
@@ -248,12 +287,17 @@ pub enum Intent {
         conversation_id: String,
         file_id: i32,
     },
-    /// Download the photo of one sender of a group chat
-    /// (`Snapshot::sender_avatar`). One request for each file.
-    LoadSenderAvatar {
+    /// A chat of a helper account is on the screen: ask for its picture. The
+    /// core sends one request for each chat and link.
+    LoadChatPicture {
         protocol: ProtocolId,
         conversation_id: String,
-        sender: String,
+    },
+    /// Download the photo of one person (`Snapshot::sender_avatar`). One
+    /// request for each file.
+    LoadUserAvatar {
+        protocol: ProtocolId,
+        user: thinwire_protocol::UserId,
         file_id: i32,
     },
     /// Ask Telegram for this voice file. The open message must be that file
@@ -351,12 +395,18 @@ pub enum Intent {
     SetForwardQuery(SecretText),
     /// Forward to this chat of the same account. The picker and the
     /// selection close.
-    ForwardTo { conversation_id: String },
+    ForwardTo {
+        conversation_id: String,
+    },
     /// Forward to one forum topic of the chat whose topics the picker shows.
-    ForwardToTopic { topic: MessageTopic },
+    ForwardToTopic {
+        topic: MessageTopic,
+    },
     /// Make a topic with this name in the chat whose topics the picker
     /// shows, and forward into it. `SecretText` keeps the name out of `Debug`.
-    ForwardToNewTopic { name: SecretText },
+    ForwardToNewTopic {
+        name: SecretText,
+    },
     /// Leave the topics of a chat: the picker shows the chats again.
     ForwardBack,
     /// Close the forward picker. The selection stays.

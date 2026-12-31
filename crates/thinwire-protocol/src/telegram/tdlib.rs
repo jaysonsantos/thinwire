@@ -16,13 +16,14 @@ use super::credentials::{TelegramApiSource, parse_resolved_api_id, require_resol
 use super::data_dir;
 use super::inbox::{
     self, ChatDirectory, ChatEffect, ChatMute, ChatSeed, InboxMessage, MessageParty, MuteScope,
-    NameBook, OlderHistory, OlderStep, PageOutcome,
+    NameBook, OlderHistory, OlderStep, PageOutcome, ScopeMute,
 };
 use super::lifecycle::{
     CloseKind, ClosingFlag, DoneFlag, LateReady, LoginEvents, WorkerSlots, all_done, close_kind,
     late_ready, mark_done, wait_until,
 };
 use super::router::{self, Router};
+use super::status_text;
 use crate::adapter::{
     AdapterEvent, AdapterStatus, Arrival, ChatMessage, ChatTopic, Delivery, EventTx, ForwardTopic,
     LoginEpoch, MessageTopic, OutgoingUpdate, ProtocolId, TelegramAuthError, TelegramAuthPhase,
@@ -31,7 +32,7 @@ use crate::adapter::{
     emit_message_edited, emit_message_keyboard, emit_message_links, emit_message_media,
     emit_message_replaced, emit_messages_removed, emit_older_history_loaded, emit_outbox_read,
     emit_photo_failed, emit_photo_ready, emit_send_accepted, emit_send_rejected, emit_status,
-    emit_stopped, emit_telegram_session_ended, emit_topic, outgoing_delivery,
+    emit_stopped, emit_telegram_session_ended, emit_topic, emit_user, outgoing_delivery,
 };
 use crate::secrets::{TelegramSecretKey, TelegramSecretVault};
 
@@ -42,6 +43,8 @@ pub const TDLIB_SESSION_MARKER: &str = "tdlib-ready";
 pub(super) enum TdlibCommand {
     Step(TelegramAuthStep),
     LoadChats,
+    /// Make, take, or change a voice call (ADR 0020).
+    Call(super::calls::CallAction),
     OpenChat(String),
     SendText {
         conversation_id: String,
@@ -185,6 +188,7 @@ impl TdlibCommand {
         match self {
             Self::Step(_) => "step",
             Self::LoadChats => "load_chats",
+            Self::Call(_) => "call",
             Self::OpenChat(_) => "open_chat",
             Self::SendText { .. } => "send_text",
             Self::DeleteMessage { .. } => "delete_message",
@@ -279,6 +283,8 @@ struct LiveInbox {
     /// The message whose reply keyboard each chat shows over the compose
     /// field (`reply_markup_message_id`). A chat with none is not here.
     reply_markups: HashMap<i64, i64>,
+    /// The task that owns the calls of this client.
+    calls: UnboundedSender<super::calls::Input>,
 }
 
 #[derive(Clone, Copy)]
@@ -414,9 +420,15 @@ pub struct TdlibRuntime {
     /// Ready copies it into the new cell. A restart does not drop it, and
     /// storing it does not start a client.
     requested_view: Arc<Mutex<Option<String>>>,
+    calls: Option<super::calls::TelegramCalls>,
 }
 
 impl TdlibRuntime {
+    /// The parts of a call, for the next worker.
+    pub(super) fn set_calls(&mut self, calls: Option<super::calls::TelegramCalls>) {
+        self.calls = calls;
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::with_login_epoch(Arc::default())
@@ -431,6 +443,7 @@ impl TdlibRuntime {
             current_closing: None,
             viewed: inbox::ViewedChat::new(),
             requested_view: Arc::new(Mutex::new(None)),
+            calls: None,
         }
     }
 
@@ -620,7 +633,6 @@ impl TdlibRuntime {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub fn send_topic_text(
         &mut self,
@@ -827,6 +839,7 @@ impl TdlibRuntime {
             login_epoch,
             viewed,
             requested_view,
+            calls,
         } = self;
         let login_epoch = Arc::clone(login_epoch);
         let requested_view = Arc::clone(requested_view);
@@ -848,6 +861,7 @@ impl TdlibRuntime {
                 WorkerView {
                     viewed: next,
                     requested: Arc::clone(&requested_view),
+                    calls: calls.clone(),
                 },
             )
         });
@@ -948,6 +962,7 @@ fn receiver_idle() -> bool {
 struct WorkerView {
     viewed: inbox::ViewedChat,
     requested: Arc<Mutex<Option<String>>>,
+    calls: Option<super::calls::TelegramCalls>,
 }
 
 fn spawn_tdlib_worker(
@@ -1006,6 +1021,11 @@ fn spawn_tdlib_worker(
             unviewed: Arc::new(Mutex::new(HashMap::new())),
             downloads: HashMap::new(),
             reply_markups: HashMap::new(),
+            calls: super::calls::open(
+                super::call_map::TdlibCalls(client_id),
+                view.calls,
+                events.clone(),
+            ),
         };
         let requested_view = view.requested;
         let mut commands = Some(cmd_rx);
@@ -1032,6 +1052,7 @@ fn spawn_tdlib_worker(
                                 continue;
                             }
                             live.close_requested = true;
+                            end_calls(&live.calls).await;
                             live.close_cancel = Some(cancel);
                             live.closing.mark();
                             live.viewed.clear();
@@ -1054,6 +1075,7 @@ fn spawn_tdlib_worker(
                                 continue;
                             }
                             live.close_requested = true;
+                            end_calls(&live.calls).await;
                             live.close_cancel = Some(true);
                             live.closing.mark();
                             live.viewed.clear();
@@ -1071,6 +1093,11 @@ fn spawn_tdlib_worker(
                         }
                         TdlibCommand::Step(step) => {
                             apply_step(client_id, step, secrets.as_ref(), &events, &live.closing).await;
+                        }
+                        TdlibCommand::Call(action) => {
+                            if live.linked() {
+                                let _ = live.calls.send(super::calls::Input::Action(action));
+                            }
                         }
                         TdlibCommand::LoadChats => {
                             load_main_chats(client_id, live.linked(), &events).await;
@@ -1451,6 +1478,18 @@ fn spawn_tdlib_worker(
     cmd_tx
 }
 
+/// The client closes in this time after its calls, also when Telegram does
+/// not answer.
+const CALLS_LIMIT: Duration = Duration::from_secs(1);
+
+/// End the call that runs, so the other person does not wait.
+async fn end_calls(calls: &UnboundedSender<super::calls::Input>) {
+    let (done, ended) = tokio::sync::oneshot::channel();
+    if calls.send(super::calls::Input::Close(done)).is_ok() {
+        let _ = tokio::time::timeout(CALLS_LIMIT, ended).await;
+    }
+}
+
 /// A worker step that takes this long or longer is logged. The worker
 /// handles one command or one update at a time, so a slow step holds every
 /// later update: a sent message stays on "Sending…" and an edit waits.
@@ -1531,10 +1570,7 @@ async fn apply_step(
     let login = LoginEvents::new(events, closing);
     match step {
         TelegramAuthStep::ApiCredentials => {
-            login.status(
-                AdapterStatus::Connecting,
-                "TDLib client started. Waiting for authorization state.",
-            );
+            login.status(AdapterStatus::Connecting, status_text::CONNECTING);
         }
         TelegramAuthStep::Phone => {
             let Some(phone) = secrets.get_secret(TelegramSecretKey::Phone) else {
@@ -1663,20 +1699,15 @@ async fn apply_update(
             return closed;
         }
         tdlib_rs::enums::Update::User(update) => {
-            live.names.remember_user(
-                update.user.id,
-                &update.user.first_name,
-                &update.user.last_name,
-            );
-            live.names.remember_picture(
-                update.user.id,
-                update
-                    .user
-                    .profile_photo
-                    .as_ref()
-                    .map(|photo| photo.small.id),
-                crate::media::ChatAvatar::accent_index(update.user.accent_color_id),
-            );
+            remember_user(&mut live.names, &update.user);
+            // A new name or picture shows on the messages that the app has.
+            if live.authorized && live.names.was_sent(update.user.id) {
+                emit_user(
+                    events,
+                    ProtocolId::Telegram,
+                    live.names.user(update.user.id),
+                );
+            }
             let changes = live.presence.user(update.user.id, user_line(&update.user));
             live.publish_status(events, changes);
             if let tdlib_rs::enums::UserType::Bot(bot) = &update.user.r#type {
@@ -2076,10 +2107,13 @@ async fn apply_chat_update(
             live.publish(events, emit, effect);
         }
         tdlib_rs::enums::Update::ScopeNotificationSettings(update) => {
-            let muted = update.notification_settings.mute_for > 0;
+            let mute = ScopeMute {
+                muted: update.notification_settings.mute_for > 0,
+                mentions_off: update.notification_settings.disable_mention_notifications,
+            };
             let effects = live
                 .directory
-                .set_scope_mute(mute_scope(&update.scope), muted);
+                .set_scope_mute(mute_scope(&update.scope), mute);
             for effect in effects {
                 live.publish(events, emit, Some(effect));
             }
@@ -2242,10 +2276,7 @@ async fn apply_chat_update(
                     events,
                     ProtocolId::Telegram,
                     AdapterStatus::Error,
-                    format!(
-                        "Telegram did not send the message (TDLib {}).",
-                        update.error.code
-                    ),
+                    status_text::MESSAGE_NOT_SENT,
                 );
             }
         }
@@ -2374,7 +2405,18 @@ async fn apply_chat_update(
             note_file(client_id, update.file, live, events).await;
         }
         tdlib_rs::enums::Update::ChatAction(update) if emit => {
-            let _ = events.send(typing_event(&update, &live.names, &live.directory));
+            let party = party_of(&update.sender_id);
+            send_party(events, live, party, None);
+            let _ = events.send(typing_event(&update, &live.directory));
+        }
+        tdlib_rs::enums::Update::Call(update) if emit => {
+            let title = live.names.user_label(update.call.user_id);
+            let _ = live.calls.send(super::call_map::call(update.call, title));
+        }
+        tdlib_rs::enums::Update::NewCallSignalingData(update) => {
+            if let Some(signal) = super::call_map::signal(&update) {
+                let _ = live.calls.send(signal);
+            }
         }
         tdlib_rs::enums::Update::UserStatus(update) => {
             let changes = live
@@ -2684,7 +2726,7 @@ async fn search_messages(
     events: EventTx,
 ) {
     use super::search::{LIMIT, Scope};
-    use tdlib_rs::enums::{FoundChatMessages, FoundMessages, MessageSender};
+    use tdlib_rs::enums::{FoundChatMessages, FoundMessages};
     let text = query.as_str().trim().to_owned();
     let (name, page) = match scope {
         Scope::Chat(chat_id) => (
@@ -2727,29 +2769,13 @@ async fn search_messages(
             Vec::new()
         }
     };
-    let mut names = NameBook::new();
-    let mut asked = std::collections::HashSet::new();
-    let mut titles: HashMap<i64, String> = HashMap::new();
+    let mut people: HashMap<crate::UserId, crate::User> = HashMap::new();
     let mut results = Vec::new();
     for message in messages.iter().take(crate::FOUND_MESSAGES_LIMIT) {
-        if let std::collections::hash_map::Entry::Vacant(slot) = titles.entry(message.chat_id)
-            && let Ok(tdlib_rs::enums::Chat::Chat(chat)) =
-                tdlib_rs::functions::get_chat(message.chat_id, client_id).await
-        {
-            slot.insert(chat.title);
+        let party = party_of(&message.sender_id);
+        if !message.is_outgoing && !people.contains_key(&party.id()) {
+            people.insert(party.id(), found_user(party, client_id).await);
         }
-        let party = match &message.sender_id {
-            MessageSender::User(user) => {
-                if asked.insert(user.user_id)
-                    && let Ok(tdlib_rs::enums::User::User(user)) =
-                        tdlib_rs::functions::get_user(user.user_id, client_id).await
-                {
-                    names.remember_user(user.id, &user.first_name, &user.last_name);
-                }
-                MessageParty::User(user.user_id)
-            }
-            MessageSender::Chat(chat) => MessageParty::Chat(chat.chat_id),
-        };
         let media = super::media_map::map_content(&message.content);
         let body = if media.text.trim().is_empty() {
             media.preview
@@ -2770,13 +2796,37 @@ async fn search_messages(
                 sent_at: i64::from(message.date),
                 delivery: Delivery::Sent,
                 topic,
+                mentions_me: false,
             },
-            &names,
-            titles.get(&message.chat_id).map(String::as_str),
             &text,
         ));
     }
+    for person in people.into_values() {
+        emit_user(&events, ProtocolId::Telegram, person);
+    }
     send_found(&events, request, results);
+}
+
+/// The sender of a found message, from the TDLib cache.
+async fn found_user(party: MessageParty, client_id: i32) -> crate::User {
+    match party {
+        MessageParty::User(user_id) => {
+            let mut names = NameBook::new();
+            if let Ok(tdlib_rs::enums::User::User(user)) =
+                tdlib_rs::functions::get_user(user_id, client_id).await
+            {
+                remember_user(&mut names, &user);
+            }
+            names.user(user_id)
+        }
+        MessageParty::Chat(chat_id) => {
+            let title = match tdlib_rs::functions::get_chat(chat_id, client_id).await {
+                Ok(tdlib_rs::enums::Chat::Chat(chat)) => Some(chat.title),
+                Err(_) => None,
+            };
+            chat_person(&ChatDirectory::new(), chat_id, title.as_deref())
+        }
+    }
 }
 
 /// The text of a send, of a caption, or of an edit, with a text mention on
@@ -2807,33 +2857,62 @@ fn mention_text(
     }
 }
 
+fn party_of(sender: &tdlib_rs::enums::MessageSender) -> MessageParty {
+    match sender {
+        tdlib_rs::enums::MessageSender::User(user) => MessageParty::User(user.user_id),
+        tdlib_rs::enums::MessageSender::Chat(chat) => MessageParty::Chat(chat.chat_id),
+    }
+}
+
+/// Keep the name, the small photo, and the accent of a user.
+fn remember_user(names: &mut NameBook, user: &tdlib_rs::types::User) {
+    names.remember_user(user.id, &user.first_name, &user.last_name);
+    names.remember_picture(
+        user.id,
+        user.profile_photo.as_ref().map(|photo| photo.small.id),
+        crate::media::ChatAvatar::accent_index(user.accent_color_id),
+    );
+}
+
+/// A chat that sends: a channel, or an admin who sends as the group.
+/// `shown_in` is the title of the chat that has the message, for a chat that
+/// the directory does not know.
+fn chat_person(directory: &ChatDirectory, chat_id: i64, shown_in: Option<&str>) -> crate::User {
+    let name = [directory.title(chat_id), shown_in]
+        .into_iter()
+        .flatten()
+        .find(|title| !title.is_empty())
+        .unwrap_or("Telegram chat");
+    crate::User::named(MessageParty::Chat(chat_id).id(), name)
+}
+
+/// Send the person of a message or of a typing state, before that event.
+fn send_party(events: &EventTx, live: &LiveInbox, party: MessageParty, shown_in: Option<i64>) {
+    let person = match party {
+        MessageParty::User(user_id) => {
+            live.names.mark_sent(user_id);
+            live.names.user(user_id)
+        }
+        MessageParty::Chat(chat_id) => {
+            let shown_in = shown_in.and_then(|chat| live.directory.title(chat));
+            chat_person(&live.directory, chat_id, shown_in)
+        }
+    };
+    emit_user(events, ProtocolId::Telegram, person);
+}
+
 /// The `Typing` event of a TDLib chat action. Only "typing a message"
 /// counts. Another action (a voice note, a photo upload) or Cancel ends the
 /// typing state of that person.
 fn typing_event(
     update: &tdlib_rs::types::UpdateChatAction,
-    names: &NameBook,
     directory: &ChatDirectory,
 ) -> AdapterEvent {
-    let (sender_id, sender) = match &update.sender_id {
-        tdlib_rs::enums::MessageSender::User(user) => (
-            format!("user:{}", user.user_id),
-            names.user_label(user.user_id),
-        ),
-        tdlib_rs::enums::MessageSender::Chat(chat) => (
-            format!("chat:{}", chat.chat_id),
-            directory
-                .title(chat.chat_id)
-                .unwrap_or("Telegram chat")
-                .to_owned(),
-        ),
-    };
     AdapterEvent::Typing {
         protocol: ProtocolId::Telegram,
         conversation_id: inbox::conversation_id(update.chat_id),
         topic: chat_topic(directory, update.chat_id, update.topic_id.as_ref()),
-        sender_id,
-        sender,
+        sender_id: party_of(&update.sender_id).id(),
         typing: matches!(update.action, tdlib_rs::enums::ChatAction::Typing),
     }
 }
@@ -2962,6 +3041,8 @@ fn chat_mute(settings: &tdlib_rs::types::ChatNotificationSettings) -> ChatMute {
     ChatMute {
         use_default: settings.use_default_mute_for,
         mute_for: settings.mute_for,
+        use_default_mentions: settings.use_default_disable_mention_notifications,
+        mentions_off: settings.disable_mention_notifications,
     }
 }
 
@@ -3010,36 +3091,30 @@ fn emit_mapped_message_as(
     update: OutgoingUpdate,
     arrival: Arrival,
 ) {
-    let party = match &message.sender_id {
-        tdlib_rs::enums::MessageSender::User(user) => MessageParty::User(user.user_id),
-        tdlib_rs::enums::MessageSender::Chat(chat) => MessageParty::Chat(chat.chat_id),
-    };
+    let party = party_of(&message.sender_id);
     let sending = match &message.sending_state {
         None => Delivery::Sent,
         Some(tdlib_rs::enums::MessageSendingState::Pending(_)) => Delivery::Pending,
         Some(tdlib_rs::enums::MessageSendingState::Failed(_)) => Delivery::Failed,
     };
     let media = super::media_map::map_content(&message.content);
-    let mapped = inbox::to_chat_message(
-        &InboxMessage {
-            chat_id: message.chat_id,
-            message_id: message.id,
-            outgoing: message.is_outgoing,
-            party,
-            body: media.text.clone(),
-            sent_at: i64::from(message.date),
-            delivery: outgoing_delivery(
-                update,
-                sending,
-                message.is_outgoing,
-                message.id,
-                live.directory.last_read_outbox(message.chat_id),
-            ),
-            topic: chat_topic(&live.directory, message.chat_id, message.topic_id.as_ref()),
-        },
-        &live.names,
-        live.directory.title(message.chat_id),
-    );
+    let mapped = inbox::to_chat_message(&InboxMessage {
+        chat_id: message.chat_id,
+        message_id: message.id,
+        outgoing: message.is_outgoing,
+        party,
+        body: media.text.clone(),
+        sent_at: i64::from(message.date),
+        delivery: outgoing_delivery(
+            update,
+            sending,
+            message.is_outgoing,
+            message.id,
+            live.directory.last_read_outbox(message.chat_id),
+        ),
+        topic: chat_topic(&live.directory, message.chat_id, message.topic_id.as_ref()),
+        mentions_me: message.contains_unread_mention && !message.is_outgoing,
+    });
     let mut mapped = ChatMessage { arrival, ..mapped };
     mapped.links = media.links;
     mapped.photo = media.photo;
@@ -3063,21 +3138,8 @@ fn emit_mapped_message_as(
             media.text,
         );
     }
-    // A group (a negative chat id) shows the picture of each sender beside
-    // the messages. The core keeps the newest one for each name.
-    if let MessageParty::User(user_id) = party
-        && message.chat_id < 0
-        && !message.is_outgoing
-        && let Some(avatar) = live.names.picture(user_id)
-    {
-        let _ = events.send(AdapterEvent::SenderAvatar {
-            protocol: ProtocolId::Telegram,
-            conversation_id: mapped.conversation_id.clone(),
-            picture: crate::adapter::SenderPicture {
-                sender: mapped.sender.clone(),
-                avatar,
-            },
-        });
+    if !message.is_outgoing {
+        send_party(events, live, party, Some(message.chat_id));
     }
     if let Some(old_id) = replace_old.filter(|old_id| *old_id != mapped.id) {
         emit_message_replaced(events, old_id, mapped);
@@ -3338,7 +3400,7 @@ async fn load_main_chats(client_id: i32, authorized: bool, events: &EventTx) {
                 events,
                 ProtocolId::Telegram,
                 AdapterStatus::Error,
-                format!("Could not load Telegram chats (TDLib {}).", error.code),
+                status_text::TELEGRAM_CHATS_NOT_LOADED,
             );
         }
     }
@@ -3719,7 +3781,7 @@ async fn load_history(client_id: i32, chat_id: i64, live: &mut LiveInbox, events
                             events,
                             ProtocolId::Telegram,
                             AdapterStatus::Error,
-                            format!("Could not mark messages read (TDLib {}).", error.code),
+                            status_text::TELEGRAM_NOT_MARKED_READ,
                         );
                         // The id stays until a later viewMessages succeeds.
                         let mut unviewed =
@@ -3747,7 +3809,7 @@ async fn load_history(client_id: i32, chat_id: i64, live: &mut LiveInbox, events
                 events,
                 ProtocolId::Telegram,
                 AdapterStatus::Error,
-                format!("Could not load messages (TDLib {}).", error.code),
+                status_text::TELEGRAM_MESSAGES_NOT_LOADED,
             );
         }
     }
@@ -3814,7 +3876,7 @@ async fn load_older(
         }
         Err(error) => {
             log_tdlib_error("getChatHistory (older)", &error);
-            let (more, note) = inbox::older_end(Err(error.code));
+            let (more, note) = inbox::older_end(Err(()));
             end(more, note);
         }
     }
@@ -3971,7 +4033,7 @@ async fn send_media(
                 if !accepted {
                     rejected();
                 }
-                let reason = media_send_failure(&error);
+                let reason = status_text::media_send_failure(&error.message);
                 emit_status(
                     events,
                     ProtocolId::Telegram,
@@ -3989,29 +4051,6 @@ async fn send_media(
                 return;
             }
         }
-    }
-}
-
-/// Longest TDLib error text that the window shows.
-const SHOWN_ERROR_CHARS: usize = 120;
-
-/// Why TDLib refused a send of photos or videos, for the user. The text of
-/// TDLib shows when it is short and has no file path. The code always shows.
-fn media_send_failure(error: &tdlib_rs::types::Error) -> String {
-    let text = error.message.trim();
-    let shown = !text.is_empty()
-        && text.chars().count() <= SHOWN_ERROR_CHARS
-        && !text.contains(['/', '\\']);
-    if shown {
-        format!(
-            "Telegram did not send the photos or videos: {text} (TDLib {}).",
-            error.code
-        )
-    } else {
-        format!(
-            "Telegram did not send the photos or videos (TDLib {}).",
-            error.code
-        )
     }
 }
 
@@ -4403,7 +4442,7 @@ async fn send_text(
                 events,
                 ProtocolId::Telegram,
                 AdapterStatus::Error,
-                format!("Telegram did not send the message (TDLib {}).", error.code),
+                status_text::MESSAGE_NOT_SENT,
             );
         }
     }
@@ -4476,7 +4515,7 @@ async fn resend(
                 events,
                 ProtocolId::Telegram,
                 AdapterStatus::Error,
-                format!("Telegram did not send the message (TDLib {}).", error.code),
+                status_text::MESSAGE_NOT_SENT,
             );
         }
     }
@@ -4518,7 +4557,7 @@ async fn set_parameters(
     // keyless; an unsettled vault must not reach move-aside or a new key.
     if !secrets.secrets_hydrated() {
         tracing::warn!("telegram secrets are not hydrated; not opening the data folder");
-        login.rejected(TelegramAuthError::ClientSetup { code: 0 });
+        login.rejected(TelegramAuthError::ClientSetup);
         login.phase(TelegramAuthPhase::Failed);
         emit_status(
             events,
@@ -4532,7 +4571,7 @@ async fn set_parameters(
         Ok(dir) => dir,
         Err(error) => {
             tracing::warn!(%error, "no private folder for the Telegram session");
-            login.rejected(TelegramAuthError::ClientSetup { code: 0 });
+            login.rejected(TelegramAuthError::ClientSetup);
             login.phase(TelegramAuthPhase::Failed);
             emit_status(
                 events,
@@ -4587,13 +4626,13 @@ async fn set_parameters(
         // No login step can run now. Stop the flow; the UI must not show
         // the phone step (TDLib would answer "call setTdlibParameters first").
         log_tdlib_error("setTdlibParameters", &error);
-        login.rejected(TelegramAuthError::ClientSetup { code: error.code });
+        login.rejected(TelegramAuthError::ClientSetup);
         login.phase(TelegramAuthPhase::Failed);
         emit_status(
             events,
             ProtocolId::Telegram,
             AdapterStatus::Error,
-            format!("Telegram could not start (error {}).", error.code),
+            status_text::NOT_STARTED,
         );
     }
 }
@@ -5216,6 +5255,7 @@ mod tests {
             unviewed: Arc::new(Mutex::new(HashMap::new())),
             downloads: HashMap::new(),
             reply_markups: HashMap::new(),
+            calls: tokio::sync::mpsc::unbounded_channel().0,
         };
         // Disconnect or Shutdown has marked closing. The cell can still name
         // the chat until `stop_client` clears it.
@@ -5368,20 +5408,17 @@ mod tests {
     }
 
     /// Only "typing a message" is typing. Cancel and every other action end
-    /// it. A user takes the name from the name book, a chat its title.
+    /// it. The person has the id that the messages of that person have.
     #[test]
     fn a_chat_action_is_a_typing_event_of_its_sender() {
         use tdlib_rs::enums::{ChatAction, MessageSender, MessageTopic as TdTopic};
         use tdlib_rs::types::{MessageSenderChat, MessageSenderUser, MessageTopicForum};
-        let mut names = NameBook::new();
-        names.remember_user(7, "Ada", "Lovelace");
         let directory = directory_of(42, true);
         let user = MessageSender::User(MessageSenderUser { user_id: 7 });
         let forum = TdTopic::Forum(MessageTopicForum { forum_topic_id: 3 });
 
         let event = typing_event(
             &chat_action(user.clone(), Some(forum), ChatAction::Typing),
-            &names,
             &directory,
         );
         assert_eq!(
@@ -5390,13 +5427,12 @@ mod tests {
                 protocol: ProtocolId::Telegram,
                 conversation_id: "telegram:42".into(),
                 topic: Some(MessageTopic::Forum(3)),
-                sender_id: "user:7".into(),
-                sender: "Ada Lovelace".into(),
+                sender_id: crate::UserId::new("telegram:7"),
                 typing: true,
             }
         );
         for action in [ChatAction::Cancel, ChatAction::RecordingVoiceNote] {
-            let event = typing_event(&chat_action(user.clone(), None, action), &names, &directory);
+            let event = typing_event(&chat_action(user.clone(), None, action), &directory);
             assert!(
                 matches!(
                     event,
@@ -5410,19 +5446,16 @@ mod tests {
             );
         }
         let chat = MessageSender::Chat(MessageSenderChat { chat_id: 9 });
-        let event = typing_event(
-            &chat_action(chat, None, ChatAction::Typing),
-            &names,
-            &directory,
-        );
+        let event = typing_event(&chat_action(chat, None, ChatAction::Typing), &directory);
         assert!(
             matches!(
                 &event,
-                AdapterEvent::Typing { sender_id, sender, typing: true, .. }
-                    if sender_id == "chat:9" && sender == "Telegram chat"
+                AdapterEvent::Typing { sender_id, typing: true, .. }
+                    if sender_id.as_str() == "telegram:9"
             ),
             "{event:?}"
         );
+        assert_eq!(chat_person(&directory, 9, None).name, "Telegram chat");
     }
 
     /// A typing state goes to the chat, or to its topic. An id that is not a
@@ -5448,29 +5481,5 @@ mod tests {
             typing_target("telegram:42", Some(too_big)).is_none(),
             "never the whole chat in place of the topic"
         );
-    }
-
-    /// The reason of a refused media send shows the text of TDLib, but
-    /// never a file path.
-    #[test]
-    fn a_refused_media_send_names_its_reason_without_a_path() {
-        let error = |message: &str| tdlib_rs::types::Error {
-            code: 400,
-            message: message.into(),
-        };
-        assert_eq!(
-            media_send_failure(&error("PHOTO_INVALID_DIMENSIONS")),
-            "Telegram did not send the photos or videos: PHOTO_INVALID_DIMENSIONS (TDLib 400)."
-        );
-        for hidden in [
-            "",
-            "File \"/Users/ada/cat.png\" is too big",
-            &"x".repeat(200),
-        ] {
-            assert_eq!(
-                media_send_failure(&error(hidden)),
-                "Telegram did not send the photos or videos (TDLib 400)."
-            );
-        }
     }
 }

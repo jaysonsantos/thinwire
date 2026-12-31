@@ -7,8 +7,15 @@ indent_size = 4
 trim_trailing_whitespace = true
 end_of_line = lf
 
-[*.{yml,yaml,nix,json,md,toml}]
+[*.{yml,yaml,nix,json,md,toml,plist.in}]
 indent_size = 2
 
 [*.sh]
 indent_size = 2
+
+[adapters/backlog-*]
+indent_size = 2
+
+# Imported skills align their lists and help text with other widths.
+[.agents/skills/**]
+indent_size = unset

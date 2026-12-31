@@ -200,6 +200,13 @@ impl ProtocolId {
     pub const fn downloads_avatar(self) -> bool {
         self.is(ProtocolKind::Telegram)
     }
+
+    /// The helper of this protocol gets the picture of a chat when the app
+    /// shows that chat (`AdapterCommand::LoadChatPicture`).
+    #[must_use]
+    pub const fn asks_chat_picture(self) -> bool {
+        self.is(ProtocolKind::WhatsApp) || self.is(ProtocolKind::Signal)
+    }
 }
 
 impl fmt::Debug for ProtocolId {
@@ -265,6 +272,9 @@ pub struct ProtocolCapabilities {
     /// The adapter answers `LoadMembers` with `ChatMembers`. The compose
     /// field completes a name after "@" only for such a protocol.
     pub mentions: bool,
+    /// The adapter sets [`ChatMessage::mentions_me`]. The shell offers the
+    /// notification level "Only mentions" only for such a protocol (#486).
+    pub finds_mentions: bool,
     /// The adapter answers `SearchMessages` with `MessagesFound` (#514). The
     /// chat list searches the text of messages only for such a protocol.
     pub message_search: bool,
@@ -272,6 +282,16 @@ pub struct ProtocolCapabilities {
     /// the chat read. The menu of a chat row offers "Mark as read" only for
     /// such a protocol.
     pub mark_read: bool,
+    /// The adapter answers `StartCall` and sends `Call` events (ADR 0019).
+    /// Only a build with the media devices of a call turns it on.
+    pub calls: bool,
+    /// The adapter opens the sound devices of a call (ADR 0020). The app
+    /// opens none, and its pictures have no codec ([`CallMedia::Picture`]).
+    ///
+    /// [`CallMedia::Picture`]: crate::call::CallMedia::Picture
+    pub adapter_call_sound: bool,
+    /// Calls have sound and no picture.
+    pub voice_calls_only: bool,
 }
 
 /// What a user can do with one message, by protocol. The message menu shows
@@ -364,8 +384,9 @@ impl Reaction {
 /// shows no name and no text.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct ReplyQuote {
-    /// The sender name. Empty when the protocol gave no sender.
-    pub sender: String,
+    /// The person who wrote the replied message. `None` when the protocol
+    /// gave no sender.
+    pub sender_id: Option<UserId>,
     pub text: String,
 }
 
@@ -548,7 +569,7 @@ impl TelegramAuthStep {
     }
 }
 
-/// Why Telegram refused a login step. Holds an error name or number only,
+/// Why Telegram refused a login step. Holds no error code and
 /// never a value the user typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelegramAuthError {
@@ -561,13 +582,9 @@ pub enum TelegramAuthError {
         seconds: u32,
     },
     /// TDLib refused `setTdlibParameters`, so no login step can run.
-    ClientSetup {
-        code: i32,
-    },
-    /// Any other error. Only the numeric code crosses the channel.
-    Other {
-        code: i32,
-    },
+    ClientSetup,
+    /// Any other error. Its code is in the log only.
+    Other,
 }
 
 /// How Telegram delivered the login code.
@@ -873,6 +890,13 @@ pub enum AdapterCommand {
         protocol: ProtocolId,
         conversation_id: String,
     },
+    /// The app shows this chat, so its picture is of use. A helper gets it
+    /// when it has none, or when the last check is old, and answers with
+    /// `ChatAvatar`. No answer: there is no picture, or no change.
+    LoadChatPicture {
+        protocol: ProtocolId,
+        conversation_id: String,
+    },
     /// Press a callback button of a bot keyboard under a message. `data` is
     /// the data of that button, so a keyboard that changed in the meantime
     /// cannot make the press hit another button. The adapter answers with
@@ -900,6 +924,42 @@ pub enum AdapterCommand {
         conversation_id: Option<String>,
         query: SearchQuery,
         request: u64,
+    },
+    /// Call the person of a one-to-one chat (ADR 0019). The adapter answers
+    /// with a `Call` event, or with `CommandFailed`.
+    StartCall {
+        protocol: ProtocolId,
+        conversation_id: String,
+        video: bool,
+    },
+    /// Answer the call that rings. `video`: with the camera on.
+    AnswerCall {
+        protocol: ProtocolId,
+        call: u64,
+        video: bool,
+    },
+    /// Decline, cancel, or hang up.
+    EndCall {
+        protocol: ProtocolId,
+        call: u64,
+    },
+    SetCallMuted {
+        protocol: ProtocolId,
+        call: u64,
+        muted: bool,
+    },
+    /// The sound devices of the settings, for an adapter that opens them
+    /// (`adapter_call_sound`). It comes before each start and answer, and
+    /// when the user changes a device.
+    SetCallSound {
+        protocol: ProtocolId,
+        sound: thinwire_ipc::CallSound,
+    },
+    /// Send the camera of this computer, or stop.
+    SetCallCamera {
+        protocol: ProtocolId,
+        call: u64,
+        on: bool,
     },
 }
 
@@ -936,9 +996,16 @@ impl AdapterCommand {
             | Self::SetTyping { protocol, .. }
             | Self::LoadMembers { protocol, .. }
             | Self::MarkRead { protocol, .. }
+            | Self::LoadChatPicture { protocol, .. }
             | Self::PressButton { protocol, .. }
             | Self::SetAutoDownload { protocol, .. }
             | Self::SearchMessages { protocol, .. }
+            | Self::StartCall { protocol, .. }
+            | Self::AnswerCall { protocol, .. }
+            | Self::EndCall { protocol, .. }
+            | Self::SetCallMuted { protocol, .. }
+            | Self::SetCallCamera { protocol, .. }
+            | Self::SetCallSound { protocol, .. }
             | Self::React { protocol, .. } => protocol,
             Self::ToAccount { account, .. } => account,
             Self::ConnectDiscord { .. } => ProtocolId::Discord,
@@ -1012,9 +1079,16 @@ impl AdapterCommand {
             | Self::SetTyping { protocol, .. }
             | Self::LoadMembers { protocol, .. }
             | Self::MarkRead { protocol, .. }
+            | Self::LoadChatPicture { protocol, .. }
             | Self::PressButton { protocol, .. }
             | Self::SetAutoDownload { protocol, .. }
             | Self::SearchMessages { protocol, .. }
+            | Self::StartCall { protocol, .. }
+            | Self::AnswerCall { protocol, .. }
+            | Self::EndCall { protocol, .. }
+            | Self::SetCallMuted { protocol, .. }
+            | Self::SetCallCamera { protocol, .. }
+            | Self::SetCallSound { protocol, .. }
             | Self::React { protocol, .. } => {
                 *protocol = account;
                 true
@@ -1129,6 +1203,16 @@ pub enum AdapterEvent {
         protocol: ProtocolId,
         id: String,
     },
+    /// The chat `from` has the id `to` now: the protocol found that two ids
+    /// are one chat. The draft, the thinwire mute, and an open thread go to
+    /// `to`, and the row of `from` goes away. The row of `to` comes before
+    /// this event, when the app shows it. `from` can be a chat that the app
+    /// does not have: only its saved mute moves then.
+    ConversationMoved {
+        protocol: ProtocolId,
+        from: String,
+        to: String,
+    },
     /// A pending outgoing id was replaced by the sent message id.
     MessageReplaced {
         protocol: ProtocolId,
@@ -1228,16 +1312,18 @@ pub enum AdapterEvent {
         message_id: String,
         reactions: Vec<Reaction>,
     },
-    /// The picture of a person who sends in a group chat (2026-12-10). The
-    /// thread shows it beside the messages of that person. The sender is
-    /// the name that the messages of that person have.
-    SenderAvatar {
+    /// A person who sends messages, or a change of that person: the name,
+    /// the picture, and the phone number. It replaces what the protocol sent
+    /// before for the same id. It comes before the first event that has the
+    /// id of that person (a message, a quote, a search result, or a typing
+    /// state), so the shell always knows the name.
+    User {
         protocol: ProtocolId,
-        conversation_id: String,
-        picture: SenderPicture,
+        user: User,
     },
     /// The small picture of a chat, as image bytes: a contact or a group
-    /// picture. It changes only the picture of that row.
+    /// picture. It changes only the picture of that row. No bytes: the chat
+    /// has no picture any more.
     ChatAvatar {
         protocol: ProtocolId,
         conversation_id: String,
@@ -1328,16 +1414,19 @@ pub enum AdapterEvent {
         protocol: ProtocolId,
     },
     /// A person started (`typing: true`) or stopped typing in a chat, or in
-    /// one topic of a chat. `sender_id` tells one person from another.
-    /// `sender` is the name to show. The core shows the person as typing
-    /// for some seconds after the last event (#510).
+    /// one topic of a chat. The core shows the person as typing for some
+    /// seconds after the last event (#510).
     Typing {
         protocol: ProtocolId,
         conversation_id: String,
         topic: Option<MessageTopic>,
-        sender_id: String,
-        sender: String,
+        sender_id: UserId,
         typing: bool,
+    },
+    /// The state of a call now (ADR 0019).
+    Call {
+        protocol: ProtocolId,
+        update: crate::call::CallUpdate,
     },
     /// The status line of a chat changed: the presence of the other person
     /// of a one-to-one chat, or the size of a group. `None` removes the line.
@@ -1458,6 +1547,7 @@ impl AdapterEvent {
             | Self::StoreAccess { protocol, .. }
             | Self::AccountEnded { protocol }
             | Self::ConversationRemoved { protocol, .. }
+            | Self::ConversationMoved { protocol, .. }
             | Self::MessageBody { protocol, .. }
             | Self::MessageEdited { protocol, .. }
             | Self::MessageMedia { protocol, .. }
@@ -1487,8 +1577,9 @@ impl AdapterEvent {
             | Self::ChatListLoaded { protocol }
             | Self::Typing { protocol, .. }
             | Self::ChatStatus { protocol, .. }
+            | Self::Call { protocol, .. }
             | Self::ChatMembers { protocol, .. }
-            | Self::SenderAvatar { protocol, .. }
+            | Self::User { protocol, .. }
             | Self::MessagesFound { protocol, .. }
             | Self::OlderHistoryLoaded { protocol, .. }
             | Self::HistoryLoaded { protocol, .. }
@@ -1546,6 +1637,7 @@ impl AdapterEvent {
             Self::TopicUpsert { topic } => Some(topic.protocol),
             Self::MessageReceived { message } => Some(message.protocol),
             Self::ConversationRemoved { protocol, .. }
+            | Self::ConversationMoved { protocol, .. }
             | Self::MessageReplaced { protocol, .. }
             | Self::MessageBody { protocol, .. }
             | Self::MessageEdited { protocol, .. }
@@ -1572,8 +1664,9 @@ impl AdapterEvent {
             | Self::ChatListLoaded { protocol }
             | Self::Typing { protocol, .. }
             | Self::ChatStatus { protocol, .. }
+            | Self::Call { protocol, .. }
             | Self::ChatMembers { protocol, .. }
-            | Self::SenderAvatar { protocol, .. }
+            | Self::User { protocol, .. }
             | Self::MessagesFound { protocol, .. }
             | Self::HistoryLoaded { protocol, .. }
             | Self::OlderHistoryLoaded { protocol, .. } => Some(*protocol),
@@ -1670,8 +1763,12 @@ pub struct Conversation {
     /// `OpenChat` for it.
     pub placeholder: bool,
     /// The user muted this chat in the protocol (for example TDLib
-    /// notification settings). A muted chat never notifies (#32).
+    /// notification settings). A muted chat does not notify (#32), but see
+    /// [`Self::mentions_notify`].
     pub muted: bool,
+    /// While the protocol mutes this chat, a message with
+    /// [`ChatMessage::mentions_me`] still notifies (#502).
+    pub mentions_notify: bool,
     /// A forum supergroup, or a chat with a bot that has topics. The sidebar
     /// keeps one row. The center pane lists the topics.
     pub has_topics: bool,
@@ -1725,24 +1822,6 @@ impl ChatMember {
     }
 }
 
-/// The picture of one sender of a group chat: the name on the messages of
-/// that person, and the picture. `Debug` does not show the name.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SenderPicture {
-    /// The sender name, as on [`ChatMessage::sender`].
-    pub sender: String,
-    pub avatar: crate::media::ChatAvatar,
-}
-
-impl std::fmt::Debug for SenderPicture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SenderPicture")
-            .field("file_id", &self.avatar.file_id)
-            .field("accent", &self.avatar.accent)
-            .finish_non_exhaustive()
-    }
-}
-
 /// The text of a message search. `Debug` does not show it: a log line or a
 /// panic text must not have what the user typed.
 #[derive(Clone, PartialEq, Eq)]
@@ -1782,8 +1861,8 @@ pub struct FoundMessage {
     pub message_id: String,
     /// The forum topic or bot thread of the message, as on a `ChatMessage`.
     pub topic: Option<MessageTopic>,
-    /// The name of the sender, as on a `ChatMessage`.
-    pub sender: String,
+    /// The sender, as on a `ChatMessage`.
+    pub sender_id: Option<UserId>,
     pub outbound: bool,
     /// Unix seconds when the message was sent. Zero when unknown.
     pub sent_at: i64,
@@ -2025,7 +2104,6 @@ pub struct ChatMessage {
     pub protocol: ProtocolId,
     pub conversation_id: String,
     pub id: String,
-    pub sender: String,
     pub body: String,
     pub outbound: bool,
     pub delivery: Delivery,
@@ -2060,6 +2138,78 @@ pub struct ChatMessage {
     pub keyboard: Option<crate::keyboard::MessageKeyboard>,
     /// The preview card of a web link, as the protocol sent it.
     pub link_preview: Option<crate::link_preview::LinkPreview>,
+    /// The account that sent the message. [`AdapterEvent::User`] has the name
+    /// and the picture. `None` for a message of this account.
+    pub sender_id: Option<UserId>,
+    /// The message mentions the user of this app, or replies to a message of
+    /// the user (#486). `false` when the adapter cannot tell.
+    pub mentions_me: bool,
+}
+
+/// The id of an account of a person or a bot: the id that the protocol itself
+/// uses, in the form of the conversation id of the one-to-one chat with that
+/// account. Telegram has `telegram:` and the user id. WhatsApp has `whatsapp:`
+/// and the LID, or the phone JID while the LID is not known. Signal has the
+/// ACI. Discord has `discord:user:`, and Slack has `slack:user:`. `Debug`
+/// does not show it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct UserId(String);
+
+impl UserId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for UserId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UserId(<redacted>)")
+    }
+}
+
+/// An account of the protocol that sends messages: a person or a bot, and also
+/// a webhook or a channel that sends in a group. It is never the user of this
+/// app. `Debug` shows no id, no name, and no phone number.
+#[derive(Clone, PartialEq, Eq)]
+pub struct User {
+    /// The same id as [`ChatMessage::sender_id`].
+    pub id: UserId,
+    /// The name to show.
+    pub name: String,
+    /// Not in the address book of this account: the name is their own choice,
+    /// so the shell marks it.
+    pub unsaved: bool,
+    /// The phone number, ready to show.
+    pub phone: Option<String>,
+    pub avatar: crate::media::ChatAvatar,
+}
+
+impl User {
+    /// A user with a name, and nothing else.
+    #[must_use]
+    pub fn named(id: UserId, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            unsaved: false,
+            phone: None,
+            avatar: crate::media::ChatAvatar::default(),
+        }
+    }
+}
+
+impl fmt::Debug for User {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("User")
+            .field("unsaved", &self.unsaved)
+            .finish_non_exhaustive()
+    }
 }
 
 /// How a message reached the app.
@@ -2148,6 +2298,10 @@ pub fn emit_conversation(events: &EventTx, conversation: Conversation) {
 #[cfg_attr(not(feature = "telegram-tdlib"), allow(dead_code))]
 pub(crate) fn emit_topic(events: &EventTx, topic: ChatTopic) {
     let _ = events.send(AdapterEvent::TopicUpsert { topic });
+}
+
+pub fn emit_user(events: &EventTx, protocol: ProtocolId, user: User) {
+    let _ = events.send(AdapterEvent::User { protocol, user });
 }
 
 pub fn emit_message(events: &EventTx, message: ChatMessage) {
@@ -2668,7 +2822,6 @@ mod account_tests {
             protocol: ProtocolId::Telegram,
             conversation_id: "telegram:1".into(),
             id: "telegram:1:1".into(),
-            sender: "Ana".into(),
             body: "hi".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -2686,6 +2839,8 @@ mod account_tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(crate::UserId::new("Ana")),
+            mentions_me: false,
         };
         let AdapterEvent::MessageReplaced {
             protocol, message, ..
@@ -2723,10 +2878,10 @@ mod search_tests {
 
     fn found(text: &str) -> FoundMessage {
         FoundMessage {
+            sender_id: Some(crate::UserId::new("sender-fixture-d1")),
             conversation_id: "chat-fixture-5c2".into(),
             message_id: "message-fixture-88a".into(),
             topic: None,
-            sender: "sender-fixture-d1".into(),
             outbound: false,
             sent_at: 1,
             text: text.into(),

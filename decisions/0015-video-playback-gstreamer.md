@@ -38,10 +38,25 @@ The owner preferred GStreamer and accepted FFmpeg.
 - `scripts/bundle-gstreamer-macos.sh` copies 18 plugins and the libraries that they need into `Thinwire.app`: the libraries into `Contents/Frameworks` and the plugins into `Contents/PlugIns`. These places have no subfolder, because codesign reads a folder there as a nested bundle. It thins each file to arm64. The runtime adds about 30 MB to the app. The decoders are `applemedia` (VideoToolbox and AudioToolbox), Opus, and libvpx. The app does not ship FFmpeg or a GPL plugin.
 - The app scans the plugin folder of the bundle at start. It does not use `gst-plugin-scanner`: GStreamer loads the plugins in the app process.
 - The stage step signs each copied file with the signature of the app before notarization.
-- The Windows zip does not have `video` yet.
 
 ## Packaging on Linux (2026-12-11)
 
 - The Linux zip has the `video` feature. The CI build installs the GStreamer development packages of Ubuntu 24.04 and links the core, app, and video libraries of GStreamer dynamically. The zip ships no GStreamer file.
 - The app uses the GStreamer of the system and its plugin registry. A clip plays only when the system has `playbin` (base), `qtdemux` (good), and an H.264 and AAC decoder (libav or VA-API).
 - The Linux app does not start on a system with no GStreamer core and base libraries. This replaces the rule that the Linux zip starts on such a system. Desktop systems with GNOME or KDE have these libraries. The AUR package depends on them.
+
+## Packaging on Windows (2026-12-31)
+
+- The Windows zip has the `video` feature. `scripts/install-gstreamer-windows.sh` installs the official GStreamer 1.28.8 package for MSVC on the runner. The script pins its SHA-256, and it writes small pkg-config files for the build.
+- `scripts/bundle-gstreamer-windows.sh` copies 23 plugins into the folder `gstreamer-1.0` and the 28 libraries that they need next to `thinwire.exe`, because Windows looks there when a program starts. It reads the import table of each file, and it stops when a file needs a library that is not in the package or in Windows. The runtime adds about 28 MB to the folder and 9 MB to the archive.
+- The decoders are H.264, H.265, and VP9 on the graphics card (`d3d11`), AAC through Media Foundation, Opus, and libvpx (VP8 and VP9). The app does not ship FFmpeg, OpenH264, or a GPL plugin.
+- H.264 and H.265 have no software decoder. On a computer whose graphics card or driver does not decode them, for example many virtual machines, such a clip does not play. Windows N needs the Media Feature Pack for AAC.
+- The installer of an update is a copy of `thinwire.exe` in `.thinwire-update`. The app copies the libraries there too, because that copy does not start without them.
+- Calls (ADR `0019`) use the camera and the H.264 encoder of Media Foundation, WASAPI, `webrtcdsp`, and the H.264 decoder of the graphics card. With no such decoder, the call has sound, but it does not show the other person.
+- No pull request job builds the app on Windows (2026-12-31). The build of `os-zips.yml` on `main` is the first one with the runtime, and it does not play a clip.
+
+## Voice notes and the ringtone (2026-12-31)
+
+- GStreamer is also the speaker of voice notes, audio files, and the ringtone (`app::audio::output`). `rodio`, `cpal`, and ALSA are gone, so the app has one media library on each OS.
+- The app decodes these files itself, with `symphonia`, `ogg`, and `opus`, and keeps its limit of 256 MiB for each note. The bundles of macOS and Windows have no plugin for Ogg, WAV, or FLAC. The decoded samples go through an `appsrc` to `autoaudiosink`.
+- A build with no `video` feature plays no sound. Each release has `video`.

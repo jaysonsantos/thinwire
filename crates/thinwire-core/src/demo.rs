@@ -20,16 +20,17 @@ use thinwire_protocol::demo::{
     DemoAdapter, DemoCounters, DemoLogin, DemoOlder, DemoScript, DemoSend,
 };
 use thinwire_protocol::{
-    AdapterEvent, AdapterHost, AdapterStatus, ChatMessage, ChatTopic, Conversation, Delivery,
-    ImageBytes, MessageAudio, MessageLink, MessagePhoto, MessageTopic, PhotoSize, ProtocolAdapter,
-    ProtocolCapabilities, ProtocolId, Reaction, TelegramApiSource, TelegramAuthError,
-    TelegramAuthPhase, TelegramAuthStep, WhatsAppPhoneVault, topic_mute_id,
+    AdapterEvent, AdapterHost, AdapterStatus, CallPhase, CallUpdate, ChatMessage, ChatTopic,
+    Conversation, Delivery, ImageBytes, MessageAudio, MessageLink, MessagePhoto, MessageTopic,
+    PhotoSize, ProtocolAdapter, ProtocolCapabilities, ProtocolId, Reaction, TelegramApiSource,
+    TelegramAuthError, TelegramAuthPhase, TelegramAuthStep, UserId, WhatsAppPhoneVault,
+    topic_mute_id,
 };
 use tokio::runtime::Handle;
 
 use crate::secrets::SecretStore;
 use crate::settings::Settings;
-use crate::{AuthField, Clock, Core, CoreConfig, Intent, SecretText, TelegramIntent};
+use crate::{AuthField, Clock, Core, CoreConfig, Intent, NotifyLevel, SecretText, TelegramIntent};
 
 /// 2026-03-02 10:00 UTC: "now" in every scenario.
 const NOW: i64 = 1_772_445_600;
@@ -74,8 +75,8 @@ const LINES: [&str; 8] = [
 /// One fixed screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scenario {
-    /// No account. The first-run screen.
-    FirstRun,
+    /// No account, in a build with every service.
+    Welcome,
     /// Telegram signed in, no chats yet.
     EmptyInbox,
     /// A chat with a long history, the newest page open.
@@ -146,12 +147,20 @@ pub enum Scenario {
     /// Link cards under the text: a video with a play mark, an article
     /// with a wide picture, and a page with a small picture.
     LinkPreview,
+    /// A group chat with people who are not in the address book.
+    UnsavedSenders,
+    /// A video call rings over an open chat (ADR 0019).
+    IncomingCall,
+    /// A video call runs, and the other person shows a camera.
+    VideoCall,
+    /// A Telegram voice call runs (ADR 0020). It has no camera.
+    VoiceCall,
 }
 
 impl Scenario {
     /// Every scenario, in a fixed order.
-    pub const ALL: [Self; 32] = [
-        Self::FirstRun,
+    pub const ALL: [Self; 36] = [
+        Self::Welcome,
         Self::EmptyInbox,
         Self::LongChat,
         Self::LongChatLoadingOlder,
@@ -183,13 +192,17 @@ impl Scenario {
         Self::Showcase,
         Self::AllChats,
         Self::LinkPreview,
+        Self::UnsavedSenders,
+        Self::IncomingCall,
+        Self::VideoCall,
+        Self::VoiceCall,
     ];
 
     /// A stable snake_case name, for example for a snapshot file.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::FirstRun => "first_run",
+            Self::Welcome => "welcome",
             Self::EmptyInbox => "empty_inbox",
             Self::LongChat => "long_chat",
             Self::LongChatLoadingOlder => "long_chat_loading_older",
@@ -221,6 +234,10 @@ impl Scenario {
             Self::Showcase => "showcase",
             Self::AllChats => "all_chats",
             Self::LinkPreview => "link_preview",
+            Self::UnsavedSenders => "unsaved_senders",
+            Self::IncomingCall => "incoming_call",
+            Self::VideoCall => "video_call",
+            Self::VoiceCall => "voice_call",
         }
     }
 
@@ -268,6 +285,14 @@ impl Scenario {
         {
             let state = core.state_mut();
             state.extra_visible.extend(setup.visible);
+            for row in &mut state.accounts {
+                row.caps.calls |= setup.calls && row.caps.id == ProtocolId::WhatsApp;
+                if setup.voice_calls && row.caps.id == ProtocolId::Telegram {
+                    row.caps.calls = true;
+                    row.caps.adapter_call_sound = true;
+                    row.caps.voice_calls_only = true;
+                }
+            }
             state.set_api_source(TelegramApiSource::with_publisher("12345", "demo-api-hash"));
         }
         settle(&mut core, runtime, &counters, adapters_count);
@@ -282,7 +307,10 @@ impl Scenario {
         let mut telegram = telegram_linked(inbox_rows());
         let mut setup = Setup::default();
         match self {
-            Self::FirstRun => telegram = telegram_unlinked(),
+            Self::Welcome => {
+                telegram = telegram_unlinked();
+                setup.visible.extend(ProtocolId::ALL);
+            }
             Self::EmptyInbox => telegram = telegram_linked(Vec::new()),
             Self::LongChat => setup.intents.push(select(ADA)),
             Self::LongChatLoadingOlder => {
@@ -337,10 +365,15 @@ impl Scenario {
             }
             Self::MutedInbox | Self::MutedHere | Self::MutedByProtocol => {
                 telegram = telegram_linked(muted_rows());
-                setup.intents.push(Intent::SetChatMute {
+                setup.intents.push(Intent::SetNotifyLevel {
                     protocol: ProtocolId::Telegram,
                     conversation_id: MILO.into(),
-                    muted: true,
+                    level: NotifyLevel::Nothing,
+                });
+                setup.intents.push(Intent::SetNotifyLevel {
+                    protocol: ProtocolId::Telegram,
+                    conversation_id: BOOK_CLUB.into(),
+                    level: NotifyLevel::Mentions,
                 });
                 setup.intents.push(select(match self {
                     Self::MutedHere => MILO,
@@ -350,10 +383,10 @@ impl Scenario {
             }
             Self::ForumTopics | Self::OpenForumTopic | Self::ClosedTopic => {
                 telegram = forum_script();
-                setup.intents.push(Intent::SetChatMute {
+                setup.intents.push(Intent::SetNotifyLevel {
                     protocol: ProtocolId::Telegram,
                     conversation_id: topic_mute_id(CAMP, MessageTopic::Forum(3)),
-                    muted: true,
+                    level: NotifyLevel::Nothing,
                 });
                 setup.intents.push(select(CAMP));
                 let topic = match self {
@@ -386,12 +419,35 @@ impl Scenario {
                 telegram.history.insert(ADA.into(), photo_chat(photo));
                 setup.intents.push(select(ADA));
             }
+            Self::UnsavedSenders => {
+                telegram
+                    .history
+                    .insert(BOOK_CLUB.into(), unsaved_senders_chat());
+                telegram.users = unsaved_senders();
+                setup.intents.push(select(BOOK_CLUB));
+            }
             Self::LinkPreview => {
                 let thread = link_preview_chat();
                 if let Some(last) = thread.last() {
                     set_ada_preview(&mut telegram, &last.body);
                 }
                 telegram.history.insert(ADA.into(), thread);
+                setup.intents.push(select(ADA));
+            }
+            Self::IncomingCall | Self::VideoCall => {
+                setup.scripts.push(calls_demo(self == Self::VideoCall));
+                setup.visible.push(ProtocolId::WhatsApp);
+                setup.calls = true;
+                setup.intents.push(select(ADA));
+            }
+            Self::VoiceCall => {
+                telegram.start.extend(call_events(
+                    ProtocolId::Telegram,
+                    (ADA, "Ada"),
+                    &[CallPhase::Calling, CallPhase::Connecting, CallPhase::Active],
+                    false,
+                ));
+                setup.voice_calls = true;
                 setup.intents.push(select(ADA));
             }
             Self::Showcase | Self::AllChats => {
@@ -403,10 +459,10 @@ impl Scenario {
                     ProtocolId::Slack,
                     ProtocolId::Signal,
                 ]);
-                setup.intents.push(Intent::SetChatMute {
+                setup.intents.push(Intent::SetNotifyLevel {
                     protocol: ProtocolId::Telegram,
                     conversation_id: MILO.into(),
-                    muted: true,
+                    level: NotifyLevel::Nothing,
                 });
                 setup.intents.push(select(BOOK_CLUB));
                 if self == Self::AllChats {
@@ -433,6 +489,10 @@ struct Setup {
     /// Protocols that the shell shows even with their feature off.
     visible: Vec<ProtocolId>,
     intents: Vec<Intent>,
+    /// The WhatsApp account has the devices of a call.
+    calls: bool,
+    /// The Telegram account makes voice calls.
+    voice_calls: bool,
     /// Use a store whose keychain read failed: the Try again screen.
     keychain_failed: bool,
 }
@@ -499,7 +559,10 @@ pub fn summary(core: &Core) -> String {
         let _ = writeln!(
             text,
             "    {} {}: {} [{:?}]",
-            message.sent_at, message.sender, message.body, message.delivery
+            message.sent_at,
+            view.sender_name(message),
+            message.body,
+            message.delivery
         );
     }
     let _ = writeln!(text, "older: {:?}", view.older_state());
@@ -806,6 +869,7 @@ fn row(
         placeholder: false,
         has_topics: false,
         avatar: Default::default(),
+        mentions_notify: false,
     }
 }
 
@@ -819,7 +883,6 @@ fn message(chat: &str, index: usize, sender: &str, body: &str, sent_at: i64) -> 
         protocol,
         conversation_id: chat.into(),
         id: format!("{chat}:{index}"),
-        sender: sender.into(),
         body: body.into(),
         outbound: sender == "You",
         delivery: Delivery::Sent,
@@ -837,6 +900,9 @@ fn message(chat: &str, index: usize, sender: &str, body: &str, sent_at: i64) -> 
         edited: false,
         keyboard: None,
         link_preview: None,
+        // The id is the name, except for people of `DemoScript::people`.
+        sender_id: (sender != "You").then(|| UserId::new(sender)),
+        mentions_me: false,
     }
 }
 
@@ -896,6 +962,62 @@ fn card_photo(bytes: &[u8], width: u32, height: u32) -> MessagePhoto {
         is_secret: false,
         failed: false,
     }
+}
+
+/// A WhatsApp account with one chat and its call: it rings, or it runs.
+fn calls_demo(running: bool) -> DemoScript {
+    const CHAT: &str = "whatsapp:demo-noor";
+    let chat = row(
+        ProtocolId::WhatsApp,
+        CHAT,
+        "Noor Haddad",
+        "Can I call you?",
+        2,
+        false,
+    );
+    let mut script = DemoScript::linked(caps(ProtocolId::WhatsApp), vec![chat], NOW);
+    let phases: &[CallPhase] = if running {
+        &[CallPhase::Calling, CallPhase::Connecting, CallPhase::Active]
+    } else {
+        &[CallPhase::Ringing]
+    };
+    script.start.extend(call_events(
+        ProtocolId::WhatsApp,
+        (CHAT, "Noor Haddad"),
+        phases,
+        true,
+    ));
+    script
+}
+
+/// The states of one call with the person of a chat (its id and name).
+fn call_events(
+    protocol: ProtocolId,
+    (chat, title): (&str, &str),
+    phases: &[CallPhase],
+    video: bool,
+) -> Vec<AdapterEvent> {
+    let state = |&phase: &CallPhase| {
+        let camera = video && phase == CallPhase::Active;
+        AdapterEvent::Call {
+            protocol,
+            update: CallUpdate {
+                call: 1,
+                conversation_id: chat.into(),
+                title: title.into(),
+                outbound: phases.first() != Some(&CallPhase::Ringing),
+                video,
+                phase,
+                muted: false,
+                camera,
+                peer_muted: false,
+                peer_camera: camera,
+                video_asked: false,
+                rings: false,
+            },
+        }
+    };
+    phases.iter().map(state).collect()
 }
 
 /// The thread of [`Scenario::LinkPreview`]. The names and the pages are
@@ -1028,6 +1150,54 @@ fn two_person_chat(chat: &str, count: usize) -> Vec<ChatMessage> {
             )
         })
         .collect()
+}
+
+const LONG_NAME: &str =
+    "Bartholomew Montgomery from the book shop at the corner of the old town square";
+
+/// A group chat with a saved person, a person who is not saved and has the
+/// same name, one with a long name, and one with no name. The people and the
+/// numbers are invented.
+fn unsaved_senders_chat() -> Vec<ChatMessage> {
+    let lines = [
+        ("nora", "Welcome, everyone!", -3 * HOUR),
+        ("nora-2", "Thanks!", -2 * HOUR),
+        (
+            "nora-2",
+            "I bring the second book on Thursday.",
+            -2 * HOUR + MINUTE,
+        ),
+        (
+            "long",
+            "Which edition do you read? I have two copies left in the shop.",
+            -HOUR,
+        ),
+        ("number", "The blue one.", -30 * MINUTE),
+    ];
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, (id, body, offset))| message(BOOK_CLUB, index, id, body, NOW + offset))
+        .collect()
+}
+
+/// The people of [`unsaved_senders_chat`]. Two are not in the address book.
+fn unsaved_senders() -> Vec<thinwire_protocol::User> {
+    [
+        ("nora", "Nora", None, None),
+        ("nora-2", "Nora", Some("+1 212-555-0142"), Some(AVATAR_PNG)),
+        ("long", LONG_NAME, Some("+44 1632 960983"), None),
+        ("number", "+1 212-555-0177", None, None),
+    ]
+    .into_iter()
+    .map(|(id, name, phone, picture)| {
+        let mut user = thinwire_protocol::User::named(UserId::new(id), name);
+        user.unsaved = phone.is_some();
+        user.phone = phone.map(str::to_owned);
+        user.avatar.bytes = picture.map(|png| thinwire_protocol::ImageBytes::new(png.to_vec()));
+        user
+    })
+    .collect()
 }
 
 /// A group chat over two days, so a day break shows.
@@ -1256,7 +1426,7 @@ mod tests {
     #[test]
     fn a_demo_core_stops_every_adapter() {
         let runtime = runtime();
-        for scenario in [Scenario::FirstRun, Scenario::SeveralProtocols] {
+        for scenario in [Scenario::Welcome, Scenario::SeveralProtocols] {
             let mut core = scenario.build(runtime.handle());
             assert!(
                 core.block_until_stopped(Duration::from_secs(2)),
@@ -1492,7 +1662,8 @@ mod tests {
             let view = core.view();
             let name = scenario.name();
             match scenario {
-                Scenario::FirstRun => {
+                Scenario::Welcome => {
+                    assert!(view.welcome(), "{name}");
                     assert!(!view.telegram_ready(), "{name}");
                     assert!(view.visible_conversations().is_empty(), "{name}");
                 }
@@ -1542,6 +1713,22 @@ mod tests {
                 Scenario::PersonColors => {
                     assert_eq!(view.selected_messages().len(), 8, "{name}");
                     assert!(view.person_colors(), "{name}");
+                }
+                Scenario::IncomingCall | Scenario::VideoCall | Scenario::VoiceCall => {
+                    let call = view.call().expect("a call");
+                    let running = scenario != Scenario::IncomingCall;
+                    assert_eq!(call.kind.voice_only, scenario == Scenario::VoiceCall);
+                    assert_eq!(call.has_media(), running, "{name}");
+                    assert_eq!(call.since.is_some(), running, "{name}");
+                    assert!(!view.can_call(call.protocol, &call.update.conversation_id));
+                }
+                Scenario::UnsavedSenders => {
+                    let messages = view.selected_messages();
+                    assert_eq!(messages.len(), 5, "{name}");
+                    let unsaved = messages
+                        .iter()
+                        .filter(|row| view.user(row).is_some_and(|user| user.unsaved));
+                    assert_eq!(unsaved.count(), 3, "{name}");
                 }
                 Scenario::LinkPreview => {
                     let messages = view.selected_messages();
@@ -1729,5 +1916,108 @@ mod tests {
                 assert!(view.shows_in_switcher(ProtocolId::Slack), "{name}");
             }
         }
+    }
+
+    /// An account whose adapter opens the sound devices hears the choice
+    /// before each call. It never gets a video call, and a video call of
+    /// another person rings as a voice call (ADR 0020).
+    #[test]
+    fn a_voice_only_account_gets_its_devices_and_no_video() {
+        use thinwire_protocol::{AdapterCommand, CallSound};
+        let runtime = runtime();
+        let mut core = Scenario::VoiceCall.build(runtime.handle());
+        let telegram = ProtocolId::Telegram;
+        let devices = crate::CallDevices {
+            speaker: Some("Headset".into()),
+            ..Default::default()
+        };
+        let mut ringing = core.view().call().expect("a call").update.clone();
+        let state = core.state_mut();
+        state.end_call();
+        state.take_commands();
+
+        assert!(state.can_call(telegram, ADA));
+        assert!(!state.can_video_call(telegram, ADA));
+        state.send_call_sound(telegram, &devices);
+        state.start_call(telegram, ADA, true);
+        assert_eq!(
+            state.take_commands(),
+            [
+                AdapterCommand::SetCallSound {
+                    protocol: telegram,
+                    sound: CallSound {
+                        microphone: None,
+                        speaker: Some("Headset".into()),
+                    },
+                },
+                AdapterCommand::StartCall {
+                    protocol: telegram,
+                    conversation_id: ADA.into(),
+                    video: false,
+                },
+            ]
+        );
+
+        ringing.call += 1;
+        ringing.outbound = false;
+        ringing.video = true;
+        ringing.phase = CallPhase::Ringing;
+        state.apply(AdapterEvent::Call {
+            protocol: telegram,
+            update: ringing,
+        });
+        assert!(!state.call().expect("it rings").update.video);
+
+        // With the camera of the app, the same account has video calls.
+        state.end_call();
+        for row in &mut state.accounts {
+            row.caps.voice_calls_only = false;
+        }
+        state.take_commands();
+        assert!(state.can_video_call(telegram, ADA));
+        state.start_call(telegram, ADA, true);
+        assert_eq!(
+            state.take_commands(),
+            [AdapterCommand::StartCall {
+                protocol: telegram,
+                conversation_id: ADA.into(),
+                video: true,
+            }]
+        );
+
+        // The app opens the devices of a WhatsApp call by itself.
+        state.send_call_sound(ProtocolId::WhatsApp, &devices);
+        assert!(state.take_commands().is_empty());
+    }
+
+    /// A call that rings shows a desktop notification while the window has
+    /// no focus. The end of the ringing takes it away.
+    #[test]
+    fn a_ringing_call_has_a_notification_until_it_ends() {
+        use crate::notify::NotifyCommand;
+        let runtime = runtime();
+        let mut core = Scenario::IncomingCall.build(runtime.handle());
+        assert!(core.take_notify().is_empty(), "the window has the focus");
+        let mut update = core.view().call().expect("a call").update.clone();
+        core.dispatch(Intent::EndCall);
+        core.dispatch(Intent::WindowFocus(false));
+        update.call += 1;
+        core.state_mut().apply(AdapterEvent::Call {
+            protocol: ProtocolId::WhatsApp,
+            update,
+        });
+        core.pump();
+        let shown = core.take_notify();
+        assert!(
+            matches!(&shown[..], [NotifyCommand::Show(note)] if note.preview == "Incoming video call"),
+            "{shown:?}"
+        );
+        core.dispatch(Intent::EndCall);
+        assert!(core.view().call().is_none());
+        core.pump();
+        assert!(matches!(
+            &core.take_notify()[..],
+            [NotifyCommand::Dismiss(key)] if key.protocol == ProtocolId::WhatsApp
+        ));
     }
 }

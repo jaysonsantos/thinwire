@@ -48,6 +48,12 @@ mod xdg;
 
 use pipe::{Inbox, Next, Policy};
 
+/// The id of the app on every OS: the bundle id of macOS (ADR 0003), the
+/// AppUserModelID of Windows, and on Linux the app id of each window and
+/// the name of the desktop file and of its icons. A Linux desktop finds the
+/// icon of a window by this name, so one constant has it (#485).
+pub const APP_ID: &str = "dev.jaysonsantos.thinwire";
+
 /// A failed OS call. Only a fixed kind, never message data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackendError(pub &'static str);

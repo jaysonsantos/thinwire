@@ -12,7 +12,7 @@ use thinwire_protocol::{
     Arrival, ChatAvatar, ChatMessage, Conversation, ProtocolId, topic_mute_id,
 };
 
-use crate::mutes::ChatMute;
+use crate::mutes::NotifyLevel;
 
 /// A live message older than this does not notify. After a reconnect, a
 /// protocol can push a burst of old messages; they count as unread only.
@@ -125,12 +125,14 @@ pub(crate) struct NotifyContext<'a> {
     /// so it does not notify. It stays unread until its pane has the focus.
     pub also_shown: Option<(ProtocolId, &'a str, Option<thinwire_protocol::MessageTopic>)>,
     pub has_session: bool,
-    /// The chat of the message is muted in thinwire (#153).
-    pub muted_here: bool,
+    /// The level of the chat of the message in thinwire (#153, #486).
+    pub level: NotifyLevel,
     /// This topic is muted in the protocol or in thinwire.
     pub topic_muted: bool,
     /// Name of the message's topic, for the notification title.
     pub topic_name: Option<&'a str>,
+    /// Name of the sender of the message.
+    pub sender: &'a str,
     /// Unix seconds.
     pub now: i64,
 }
@@ -144,6 +146,8 @@ pub(crate) enum SkipReason {
     NoSession,
     UnknownChat,
     Muted,
+    /// The level is "Only mentions", and the message has none (#486).
+    NoMention,
     Viewed,
     Stale,
 }
@@ -170,9 +174,17 @@ pub(crate) fn decide(
     let Some(chat) = chat else {
         return Err(SkipReason::UnknownChat);
     };
-    // A thinwire mute counts like a protocol mute (#153).
-    if ChatMute::of(chat.muted, ctx.muted_here).is_muted() || ctx.topic_muted {
+    // The level Nothing is the thinwire mute (#153). No mention passes it,
+    // and no mention passes the mute of a topic.
+    if ctx.level == NotifyLevel::Nothing || ctx.topic_muted {
         return Err(SkipReason::Muted);
+    }
+    // A mention passes a protocol mute only when the protocol says so.
+    if chat.muted && !(message.mentions_me && chat.mentions_notify) {
+        return Err(SkipReason::Muted);
+    }
+    if ctx.level == NotifyLevel::Mentions && !message.mentions_me {
+        return Err(SkipReason::NoMention);
     }
     let seen = ctx.viewed == Some((message.protocol, message.conversation_id.as_str()))
         && message.topic == ctx.viewed_topic;
@@ -212,6 +224,9 @@ struct Pending {
 /// Pending notifications and the queue for the frontend.
 pub(crate) struct Notifications {
     pending: HashMap<NotifyKey, Pending>,
+    /// The chat whose call has a notification. It is not in `pending`: a
+    /// caller can have no chat, and a call has no unread count.
+    call: Option<NotifyKey>,
     queue: VecDeque<NotifyCommand>,
     window_focused: bool,
     closing: bool,
@@ -221,6 +236,7 @@ impl Notifications {
     pub(crate) fn new() -> Self {
         Self {
             pending: HashMap::new(),
+            call: None,
             queue: VecDeque::new(),
             // A new window has focus until the frontend says otherwise.
             window_focused: true,
@@ -271,7 +287,7 @@ impl Notifications {
         let notification = Notification {
             key: key.clone(),
             title,
-            sender: (ctx.preview && chat.is_group).then(|| message.sender.clone()),
+            sender: (ctx.preview && chat.is_group).then(|| ctx.sender.to_owned()),
             preview: if ctx.preview {
                 let text = if message.body.is_empty() && message.photo.is_some() {
                     "Photo"
@@ -314,6 +330,9 @@ impl Notifications {
     /// The switch "Show notifications" went off: remove every queued and
     /// shown notification (#87 review).
     pub(crate) fn clear_all(&mut self) {
+        if let Some(key) = self.call.clone() {
+            self.dismiss_call(&key);
+        }
         for key in self.pending_keys() {
             self.dismiss(&key);
         }
@@ -346,6 +365,24 @@ impl Notifications {
             self.queue
                 .retain(|command| !matches!(command, NotifyCommand::Update(old) if old.key == key));
             self.push(NotifyCommand::Update(hidden));
+        }
+    }
+
+    /// Show the notification of a call.
+    pub(crate) fn show_call(&mut self, notification: Notification) {
+        if self.closing {
+            return;
+        }
+        self.call = Some(notification.key.clone());
+        self.show(notification);
+    }
+
+    /// Remove the notification of a call, if one shows.
+    pub(crate) fn dismiss_call(&mut self, key: &NotifyKey) {
+        if self.call.take_if(|shown| shown == key).is_some() {
+            self.queue
+                .retain(|command| !(command.is_content() && command.key() == key));
+            self.push(NotifyCommand::Dismiss(key.clone()));
         }
     }
 
@@ -474,6 +511,7 @@ mod tests {
             placeholder: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -482,7 +520,6 @@ mod tests {
             protocol,
             conversation_id: chat.into(),
             id: format!("{chat}:1"),
-            sender: "Bob".into(),
             body: body.into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -500,6 +537,8 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Bob")),
+            mentions_me: false,
         }
     }
 
@@ -510,12 +549,13 @@ mod tests {
             window_focused: focused,
             viewed,
             has_session: true,
-            muted_here: false,
+            level: NotifyLevel::All,
             now: NOW,
             viewed_topic: None,
             also_shown: None,
             topic_muted: false,
             topic_name: None,
+            sender: "Bob",
         }
     }
 
@@ -525,7 +565,7 @@ mod tests {
     #[test]
     fn a_thinwire_mute_counts_like_a_protocol_mute() {
         let here = NotifyContext {
-            muted_here: true,
+            level: NotifyLevel::Nothing,
             ..ctx(None, false)
         };
         for protocol in ProtocolId::ALL {
@@ -551,6 +591,107 @@ mod tests {
                 Err(SkipReason::Muted),
                 "both: {protocol}"
             );
+        }
+    }
+
+    /// #486: with "Only mentions", a mention notifies and another message
+    /// does not. The other rules still hold for a mention.
+    #[test]
+    fn only_mentions_lets_a_mention_through() {
+        let level = NotifyContext {
+            level: NotifyLevel::Mentions,
+            ..ctx(None, false)
+        };
+        for protocol in ProtocolId::ALL {
+            let row = chat(protocol, "chat:1");
+            let plain = message(protocol, "chat:1", "hi");
+            let mention = ChatMessage {
+                mentions_me: true,
+                ..plain.clone()
+            };
+            assert_eq!(
+                decide(&plain, Some(&row), &level),
+                Err(SkipReason::NoMention),
+                "{protocol}"
+            );
+            assert_eq!(decide(&mention, Some(&row), &level), Ok(()), "{protocol}");
+            assert_eq!(decide(&mention, Some(&row), &ctx(None, false)), Ok(()));
+            let history = ChatMessage {
+                arrival: Arrival::History,
+                ..mention.clone()
+            };
+            assert_eq!(
+                decide(&history, Some(&row), &level),
+                Err(SkipReason::History)
+            );
+            let topic_muted = NotifyContext {
+                topic_muted: true,
+                level: NotifyLevel::Mentions,
+                ..ctx(None, false)
+            };
+            assert_eq!(
+                decide(&mention, Some(&row), &topic_muted),
+                Err(SkipReason::Muted),
+                "a muted topic stays silent"
+            );
+        }
+    }
+
+    /// #502: a mention passes the mute of the protocol only when the
+    /// protocol says so. Another message never does.
+    #[test]
+    fn a_mention_passes_a_protocol_mute_only_when_the_protocol_says_so() {
+        for protocol in ProtocolId::ALL {
+            let silent = Conversation {
+                muted: true,
+                ..chat(protocol, "chat:1")
+            };
+            let mentions = Conversation {
+                mentions_notify: true,
+                ..silent.clone()
+            };
+            let plain = message(protocol, "chat:1", "hi");
+            let mention = ChatMessage {
+                mentions_me: true,
+                ..plain.clone()
+            };
+            for level in [NotifyLevel::All, NotifyLevel::Mentions] {
+                let ctx = NotifyContext {
+                    level,
+                    ..ctx(None, false)
+                };
+                let muted = Err(SkipReason::Muted);
+                assert_eq!(decide(&mention, Some(&mentions), &ctx), Ok(()));
+                assert_eq!(decide(&plain, Some(&mentions), &ctx), muted);
+                assert_eq!(decide(&mention, Some(&silent), &ctx), muted);
+            }
+        }
+    }
+
+    /// #486: the level Nothing never notifies, also for a mention.
+    #[test]
+    fn the_level_nothing_stops_a_mention() {
+        let nothing = NotifyContext {
+            level: NotifyLevel::Nothing,
+            ..ctx(None, false)
+        };
+        for protocol in ProtocolId::ALL {
+            let mention = ChatMessage {
+                mentions_me: true,
+                ..message(protocol, "chat:1", "hi")
+            };
+            for muted in [false, true] {
+                let row = Conversation {
+                    muted,
+                    mentions_notify: true,
+                    ..chat(protocol, "chat:1")
+                };
+                assert_eq!(
+                    decide(&mention, Some(&row), &nothing),
+                    Err(SkipReason::Muted),
+                    "{protocol}, muted in the protocol: {muted}"
+                );
+            }
         }
     }
 

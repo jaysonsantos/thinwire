@@ -6,7 +6,9 @@
 //! paint again. The UI thread never waits on GStreamer.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -50,12 +52,30 @@ pub(crate) enum VideoError {
 
 /// The largest picture the player keeps, in pixels for each side. A larger
 /// frame is dropped, so a bad file does not fill the memory.
-const MAX_SIDE: u32 = 4096;
+pub(crate) const MAX_SIDE: u32 = 4096;
+
+/// The shortest round of a clip that plays again and again. A file with one
+/// picture and no length would start again without a pause.
+const MIN_ROUND: Duration = Duration::from_millis(100);
+
+/// The parts of `playbin` that a clip with no sound uses. With no `audio`,
+/// it never opens a sound device.
+const SILENT_FLAGS: &str = "video+soft-colorbalance+deinterlace";
+
+/// Longest wait until a clip is ready to play. GStreamer can lose the error
+/// of a file that it cannot read, and the clip then waits with no end.
+const START_LIMIT: Duration = Duration::from_secs(8);
 
 pub(crate) struct VideoPlayer {
     playbin: gst::Element,
     latest: Arc<Mutex<Option<Frame>>>,
     state: PlayState,
+    /// The start of the clip, until it is ready to play.
+    starting: Option<Instant>,
+    /// The last picture of the file is out. Only a looping clip reads it.
+    ended: Arc<AtomicBool>,
+    /// The start of this round of a clip that plays again and again.
+    round: Option<Instant>,
 }
 
 impl std::fmt::Debug for VideoPlayer {
@@ -76,12 +96,44 @@ impl VideoPlayer {
         Self::open_with(path, None, on_frame)
     }
 
+    /// Start a GIF: it has no sound, and [`Self::poll`] starts it again at
+    /// its end.
+    pub(crate) fn open_gif(
+        path: &Path,
+        on_frame: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, VideoError> {
+        let mut player = Self::start(path, on_frame, |playbin| {
+            playbin.set_property_from_str("flags", SILENT_FLAGS);
+            Ok(())
+        })?;
+        player.round = Some(Instant::now());
+        Ok(player)
+    }
+
     /// As [`Self::open`]. `audio_sink` replaces the audio sink of the
     /// platform: a test plays no sound.
     pub(crate) fn open_with(
         path: &Path,
         audio_sink: Option<&str>,
         on_frame: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, VideoError> {
+        Self::start(path, on_frame, |playbin| {
+            if let Some(name) = audio_sink {
+                let audio = gst::ElementFactory::make(name)
+                    .build()
+                    .map_err(|_| VideoError::Unavailable)?;
+                playbin.set_property("audio-sink", &audio);
+            }
+            Ok(())
+        })
+    }
+
+    /// Play the file at `path`. `sound` sets the audio side of the `playbin`
+    /// before it starts.
+    fn start(
+        path: &Path,
+        on_frame: impl Fn() + Send + Sync + 'static,
+        sound: impl FnOnce(&gst::Element) -> Result<(), VideoError>,
     ) -> Result<Self, VideoError> {
         init()?;
         let uri = gst::glib::filename_to_uri(path, None).map_err(|_| VideoError::NotPlayable)?;
@@ -99,6 +151,10 @@ impl VideoPlayer {
             .build();
         let latest = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&latest);
+        let ended = Arc::new(AtomicBool::new(false));
+        let end = Arc::clone(&ended);
+        let on_frame = Arc::new(on_frame);
+        let on_end = Arc::clone(&on_frame);
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
@@ -109,15 +165,14 @@ impl VideoPlayer {
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })
+                .eos(move |_| {
+                    end.store(true, Ordering::Release);
+                    on_end();
+                })
                 .build(),
         );
         playbin.set_property("video-sink", &sink);
-        if let Some(name) = audio_sink {
-            let audio = gst::ElementFactory::make(name)
-                .build()
-                .map_err(|_| VideoError::Unavailable)?;
-            playbin.set_property("audio-sink", &audio);
-        }
+        sound(&playbin)?;
         playbin
             .set_state(gst::State::Playing)
             .map_err(|_| VideoError::NotPlayable)?;
@@ -125,6 +180,9 @@ impl VideoPlayer {
             playbin,
             latest,
             state: PlayState::Playing,
+            starting: Some(Instant::now()),
+            ended,
+            round: None,
         })
     }
 
@@ -143,7 +201,9 @@ impl VideoPlayer {
         };
         while let Some(message) = bus.pop() {
             match message.view() {
-                gst::MessageView::Eos(_) => self.state = PlayState::Ended,
+                gst::MessageView::Eos(_) if self.round.is_none() => {
+                    self.state = PlayState::Ended;
+                }
                 gst::MessageView::Error(_) => {
                     // The GStreamer text can name the path. It stays out.
                     tracing::warn!("a video could not be played");
@@ -152,7 +212,51 @@ impl VideoPlayer {
                 _ => {}
             }
         }
+        self.check_start();
+        if let Some(round) = self.round
+            && self.state == PlayState::Playing
+            && round.elapsed() >= MIN_ROUND
+            && self.ended.swap(false, Ordering::AcqRel)
+        {
+            self.rewind();
+            self.round = Some(Instant::now());
+        }
         self.state
+    }
+
+    /// Fail a clip that is not ready to play after [`START_LIMIT`]. A clip
+    /// with sound only gets ready too, so this does not wait for a picture.
+    fn check_start(&mut self) {
+        let Some(start) = self.starting else {
+            return;
+        };
+        let (_, reached, _) = self.playbin.state(gst::ClockTime::ZERO);
+        if reached >= gst::State::Paused {
+            self.starting = None;
+        } else if self.state == PlayState::Playing && start.elapsed() >= START_LIMIT {
+            self.starting = None;
+            tracing::warn!("a video did not start in time");
+            self.state = PlayState::Failed;
+        }
+    }
+
+    /// Pause the clip, or play it from where it is.
+    pub(crate) fn set_playing(&mut self, playing: bool) {
+        let now = match self.state {
+            PlayState::Playing => true,
+            PlayState::Paused => false,
+            PlayState::Ended | PlayState::Failed => return,
+        };
+        if now != playing {
+            self.toggle();
+        }
+    }
+
+    fn rewind(&self) {
+        let _ = self.playbin.seek_simple(
+            gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+            gst::ClockTime::ZERO,
+        );
     }
 
     /// Pause a video that plays. Play a paused one. Play an ended one from
@@ -162,10 +266,7 @@ impl VideoPlayer {
             PlayState::Playing => PlayState::Paused,
             PlayState::Paused => PlayState::Playing,
             PlayState::Ended => {
-                let _ = self.playbin.seek_simple(
-                    gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
-                    gst::ClockTime::ZERO,
-                );
+                self.rewind();
                 PlayState::Playing
             }
             PlayState::Failed => return,
@@ -193,23 +294,26 @@ impl Drop for VideoPlayer {
 /// build has none: it uses the plugins of the system or of its bundle.
 const BUILD_PLUGIN_PATH: Option<&str> = option_env!("GST_PLUGIN_SYSTEM_PATH_1_0");
 
-/// The plugin folder of the GStreamer runtime in `Thinwire.app`, for the
-/// binary at `exe` (`Contents/MacOS/thinwire`).
-/// `scripts/stage-os-artifact.sh` copies the runtime to this place.
+/// The plugin folder of the GStreamer runtime that a release ships, for the
+/// binary at `exe`. In `Thinwire.app` the binary is in `Contents/MacOS` and
+/// the plugins are in `Contents/PlugIns`. On Windows the plugins are in
+/// `gstreamer-1.0` next to `thinwire.exe`. `scripts/stage-os-artifact.sh`
+/// copies the runtime to these places. Linux uses the GStreamer of the system.
 fn bundle_plugin_dir(exe: &Path) -> Option<std::path::PathBuf> {
-    let contents = exe.parent()?.parent()?;
-    Some(contents.join(BUNDLE_PLUGIN_DIR))
+    let folder = exe.parent()?;
+    if cfg!(windows) {
+        Some(folder.join("gstreamer-1.0"))
+    } else {
+        Some(folder.parent()?.join("PlugIns"))
+    }
 }
-
-/// The plugin folder in `Contents`, as `scripts/stage-os-artifact.sh` makes it.
-const BUNDLE_PLUGIN_DIR: &str = "PlugIns";
 
 /// Start GStreamer one time. A local build that runs outside its Nix
 /// shell does not see the shell plugins, and `playbin` is in one of them.
 /// So when the environment names no plugin folder, the plugin folders of
-/// the build shell are scanned. A release `Thinwire.app` carries its own
-/// GStreamer runtime, and its plugin folder is scanned too.
-fn init() -> Result<(), VideoError> {
+/// the build shell are scanned. The macOS and Windows releases carry their
+/// own GStreamer runtime, and its plugin folder is scanned too.
+pub(crate) fn init() -> Result<(), VideoError> {
     static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let started = *STARTED.get_or_init(|| {
         if gst::init().is_err() {
@@ -248,7 +352,7 @@ fn init() -> Result<(), VideoError> {
 }
 
 /// The RGBA picture of one sample, with its rows packed.
-fn frame_of(sample: &gst::Sample) -> Option<Frame> {
+pub(crate) fn frame_of(sample: &gst::Sample) -> Option<Frame> {
     let buffer = sample.buffer()?;
     let info = gst_video::VideoInfo::from_caps(sample.caps()?).ok()?;
     let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info).ok()?;
@@ -272,30 +376,48 @@ fn frame_of(sample: &gst::Sample) -> Option<Frame> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use super::*;
 
     #[test]
-    fn the_bundle_plugin_folder_is_the_plugins_folder_of_the_app() {
-        let exe = Path::new("/Applications/Thinwire.app/Contents/MacOS/thinwire");
+    fn the_release_plugins_are_found_from_the_binary() {
+        let (exe, plugins) = if cfg!(windows) {
+            (
+                r"C:\Apps\thinwire\thinwire.exe",
+                r"C:\Apps\thinwire\gstreamer-1.0",
+            )
+        } else {
+            (
+                "/Applications/Thinwire.app/Contents/MacOS/thinwire",
+                "/Applications/Thinwire.app/Contents/PlugIns",
+            )
+        };
         assert_eq!(
-            bundle_plugin_dir(exe).as_deref(),
-            Some(Path::new("/Applications/Thinwire.app/Contents/PlugIns"))
+            bundle_plugin_dir(Path::new(exe)).as_deref(),
+            Some(Path::new(plugins))
         );
-        assert_eq!(bundle_plugin_dir(Path::new("thinwire")), None);
     }
 
     /// The clip is 0.6 s of a 64x36 test picture with a tone: H.264 and
     /// AAC in MP4, made with ffmpeg. It plays to its end with no sound.
     #[test]
     fn an_mp4_clip_plays_to_its_end() {
+        plays_to_its_end("clip.mp4", include_bytes!("fixtures/clip.mp4"));
+    }
+
+    /// The same picture and tone as VP9 and Opus in WebM. It needs no H.264
+    /// decoder, which a Windows computer has only in its graphics card.
+    #[test]
+    fn a_webm_clip_plays_to_its_end() {
+        plays_to_its_end("clip.webm", include_bytes!("fixtures/clip.webm"));
+    }
+
+    fn plays_to_its_end(name: &str, clip: &[u8]) {
         let dir = std::env::temp_dir()
             .join("thinwire-video-tests")
-            .join(std::process::id().to_string());
+            .join(format!("{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("clip.mp4");
-        std::fs::write(&path, include_bytes!("fixtures/clip.mp4")).expect("write");
+        let path = dir.join(name);
+        std::fs::write(&path, clip).expect("write");
         let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = Arc::clone(&frames);
         let mut player = VideoPlayer::open_with(&path, Some("fakesink"), move || {
@@ -324,6 +446,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A GIF starts again at its end, with no sound device. A pause stops
+    /// it, and it goes on after that.
+    #[test]
+    fn a_gif_plays_again_and_again() {
+        let dir = std::env::temp_dir()
+            .join("thinwire-video-tests")
+            .join(format!("{}-gif", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("clip.mp4");
+        std::fs::write(&path, include_bytes!("fixtures/clip.mp4")).expect("write");
+        let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&frames);
+        let mut player = VideoPlayer::open_gif(&path, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("the clip starts");
+        let mut rounds = 0;
+        let mut round = player.round;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline && rounds < 3 {
+            assert_eq!(player.poll(), PlayState::Playing);
+            if player.round != round {
+                round = player.round;
+                rounds += 1;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(rounds, 3, "it starts again at each end");
+        player.set_playing(false);
+        assert_eq!(player.poll(), PlayState::Paused);
+        std::thread::sleep(Duration::from_millis(200));
+        let still = frames.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(frames.load(Ordering::SeqCst), still, "no frame in a pause");
+        player.set_playing(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && frames.load(Ordering::SeqCst) == still {
+            let _ = player.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(frames.load(Ordering::SeqCst) > still);
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_file_that_is_not_a_video_fails() {
         let dir = std::env::temp_dir()
@@ -339,11 +506,31 @@ mod tests {
                 return;
             }
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + START_LIMIT * 3;
         while Instant::now() < deadline && player.poll() != PlayState::Failed {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(player.poll(), PlayState::Failed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GStreamer gives no error for a clip that waits for data with no end.
+    /// The time limit fails it, and not before.
+    #[test]
+    fn a_clip_that_never_gets_ready_fails_after_the_limit() {
+        init().expect("gstreamer");
+        let waits = gst::parse::launch("appsrc ! fakesink").expect("pipeline");
+        waits.set_state(gst::State::Playing).expect("start");
+        let mut player = VideoPlayer {
+            playbin: waits,
+            latest: Arc::new(Mutex::new(None)),
+            state: PlayState::Playing,
+            starting: Some(Instant::now()),
+            ended: Arc::new(AtomicBool::new(false)),
+            round: None,
+        };
+        assert_eq!(player.poll(), PlayState::Playing);
+        player.starting = Instant::now().checked_sub(START_LIMIT);
+        assert_eq!(player.poll(), PlayState::Failed);
     }
 }

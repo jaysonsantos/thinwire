@@ -50,14 +50,17 @@ pub(super) enum Kind {
     Voice,
     Audio,
     Video,
-    /// A video that Signal shows as a GIF. It plays as a video.
+    /// A video that Signal shows as a GIF, or a `.gif` file. It plays in its
+    /// row by itself.
     Gif,
     File,
 }
 
 pub(super) fn kind(pointer: &AttachmentPointer) -> Kind {
     let content = pointer.content_type.as_deref().unwrap_or("");
-    if content.starts_with("image/") {
+    if thinwire_protocol::is_gif_mime(content) {
+        Kind::Gif
+    } else if content.starts_with("image/") {
         Kind::Photo
     } else if content.starts_with("video/") {
         if pointer.flags.unwrap_or(0) & GIF_FLAG != 0 {
@@ -229,7 +232,13 @@ impl MediaBook {
             let file_id = voice_file_id(&message.id);
             let (width, height) = (pointer.width.unwrap_or(0), pointer.height.unwrap_or(0));
             // Signal does not send the length of a video.
-            message.video = MessageVideo::new(0, width, height, file_id, None);
+            message.video = MessageVideo::new(0, width, height, file_id, None).map(|video| {
+                if kind(pointer) == Kind::Gif {
+                    video.into_gif()
+                } else {
+                    video
+                }
+            });
             if message.video.is_some() {
                 book.videos.insert(file_id, pointer.clone());
                 message.photo = video_picture(pointer);
@@ -290,6 +299,29 @@ impl MediaBook {
     /// The attachment of the video `file_id`, when a row of it was shown.
     pub(super) fn video(&self, file_id: i32) -> Option<AttachmentPointer> {
         self.lock().videos.get(&file_id).cloned()
+    }
+
+    /// These messages are gone: their photos, their waiting downloads, and
+    /// their handles go too. Returns the handles whose file can be on disk.
+    pub(super) fn forget(&self, message_ids: &[String]) -> Vec<i32> {
+        let mut book = self.lock();
+        let mut files = Vec::new();
+        for id in message_ids {
+            let file_id = voice_file_id(id);
+            let voice = book.voices.remove(&file_id).is_some();
+            let video = book.videos.remove(&file_id).is_some();
+            if voice || video {
+                files.push(file_id);
+            }
+            if book.photos.remove(id).is_some() {
+                book.order.retain(|known| known != id);
+            }
+        }
+        for jobs in book.waiting.values_mut() {
+            jobs.retain(|job| !message_ids.contains(&job.message.id));
+        }
+        book.waiting.retain(|_, jobs| !jobs.is_empty());
+        files
     }
 
     /// A download of the video `file_id` starts. `false`: one already runs,
@@ -381,7 +413,6 @@ mod tests {
             protocol: ProtocolId::Signal,
             conversation_id: "signal:chat".into(),
             id: id.into(),
-            sender: "Ana".into(),
             body: "[photo]".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -399,6 +430,8 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Ana")),
+            mentions_me: false,
         }
     }
 
@@ -410,11 +443,34 @@ mod tests {
         assert_eq!(kind(&pointer("application/pdf", 0)), Kind::File);
         assert_eq!(kind(&pointer("video/mp4", 0)), Kind::Video);
         assert_eq!(kind(&pointer("video/mp4", 8)), Kind::Gif);
+        assert_eq!(kind(&pointer("image/gif", 0)), Kind::Gif);
         assert_eq!(label(Kind::Video), "[video]");
         assert_eq!(label(Kind::Gif), "[GIF]");
         assert_eq!(label(Kind::Voice), "[voice message]");
         assert_eq!(voice_file_id("m1"), voice_file_id("m1"));
         assert!(voice_file_id("m1") > 0);
+    }
+
+    /// A message that is gone has no handle and no photo that comes later.
+    #[test]
+    fn a_gone_message_leaves_the_book() {
+        let book = MediaBook::default();
+        let mut voice = message("v1");
+        book.dress(&mut voice, &[pointer("audio/aac", 1)], None, None);
+        let mut kept = message("v2");
+        book.dress(&mut kept, &[pointer("audio/aac", 1)], None, None);
+        let mut photo = message("p1");
+        book.dress(&mut photo, &[pointer("image/jpeg", 0)], None, None);
+        let job = book.take_jobs("signal:chat").remove(0);
+        let mut later = message("p2");
+        book.dress(&mut later, &[pointer("image/jpeg", 0)], None, None);
+        let gone = ["v1", "p1", "p2"].map(str::to_string);
+        assert_eq!(book.forget(&gone), vec![voice_file_id("v1")]);
+        assert!(book.voice(voice_file_id("v1")).is_none());
+        assert!(book.voice(voice_file_id("v2")).is_some());
+        assert!(book.waiting_chats().is_empty());
+        assert!(book.finish(job, None).is_none());
+        assert!(book.lock().photos.is_empty(), "a late download adds no row");
     }
 
     /// A new photo waits in the queue of its chat. Its row comes back with
@@ -491,7 +547,7 @@ mod tests {
 
     /// A video gets a handle and keeps its label. Its picture is the
     /// blurred picture of the attachment, at the size of the video. A GIF
-    /// is a video. A video is never a video message: Signal has none.
+    /// is a clip of its own kind. A video is never a video message: Signal has none.
     #[test]
     fn a_video_has_a_handle_and_a_blurred_picture() {
         let book = MediaBook::default();
@@ -509,7 +565,7 @@ mod tests {
         assert_eq!(video.file_id(), voice_file_id("m4"));
         assert_eq!(video.size(), (640, 360));
         assert_eq!(video.duration_secs(), 0, "Signal does not send the length");
-        assert!(!video.is_note());
+        assert!(!video.is_note() && !video.is_gif());
         assert!(video.file().is_none());
         let photo = row.photo.expect("the blurred picture");
         assert_eq!((photo.width, photo.height), (640, 360));
@@ -533,7 +589,7 @@ mod tests {
         gif.body = "look".into();
         book.dress(&mut gif, &[pointer("video/mp4", 8)], Some("look"), None);
         assert_eq!(gif.body, "look");
-        assert!(gif.video.is_some());
+        assert!(gif.video.is_some_and(|video| video.is_gif()));
         assert!(gif.photo.is_none());
 
         // The thumbnail of the attachment wins over the blurred picture.

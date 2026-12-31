@@ -1,0 +1,4 @@
+#!/bin/sh
+# Noodle calls this after a merge into local main. The issue stays open and claimed until the commit
+# is on origin/main: its "Fixes #N" line then closes the issue.
+exit 0

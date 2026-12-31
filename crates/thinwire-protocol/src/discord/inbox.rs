@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::api::{ChannelKind, DiscordApi, DiscordApiError, MessageSummary};
 use super::permissions::{MemberBase, can_read, can_send, channel_permissions};
-use crate::adapter::{ChatMessage, Conversation, Delivery, ProtocolId};
+use crate::adapter::{ChatMessage, Conversation, Delivery, ProtocolId, User, UserId};
 
 /// Messages loaded when a channel opens. Discord allows 1..=100.
 pub(crate) const HISTORY_LIMIT: u16 = 50;
@@ -64,6 +64,7 @@ impl InboxChannel {
             placeholder: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 }
@@ -212,6 +213,9 @@ pub(crate) const STICKER_LABEL: &str = "[sticker]";
 /// shows only this label for the clip.
 const VIDEO_LABEL: &str = "[video]";
 
+/// The label of a `.gif` file. It stays, as [`VIDEO_LABEL`] does.
+const GIF_LABEL: &str = "[GIF]";
+
 /// Visible text. Discord's REST `content` is kept as returned (the Message
 /// Content intent fills it for other people). A message with no content is
 /// labeled from what it does carry.
@@ -231,8 +235,8 @@ pub(crate) fn message_body(message: &MessageSummary) -> String {
             "[audio]"
         });
     }
-    if message.video.is_some() {
-        labels.push(VIDEO_LABEL);
+    if let Some(video) = &message.video {
+        labels.push(if video.gif { GIF_LABEL } else { VIDEO_LABEL });
     }
     // The audio attachment and the video attachment are two of the files.
     let shown = usize::from(message.audio.is_some()) + usize::from(message.video.is_some());
@@ -252,6 +256,18 @@ pub(crate) fn message_body(message: &MessageSummary) -> String {
     }
 }
 
+/// The author of a message. A webhook writes for many people, each with a name
+/// of its own, so its name is part of the id.
+#[must_use]
+pub(crate) fn author(message: &MessageSummary) -> User {
+    let id = if message.webhook {
+        format!("discord:webhook:{}:{}", message.author_id, message.author)
+    } else {
+        format!("discord:user:{}", message.author_id)
+    };
+    User::named(UserId::new(id), message.author.clone())
+}
+
 /// Message row for the right pane. `outbound` marks the bot's own messages.
 #[must_use]
 pub(crate) fn chat_message(
@@ -263,7 +279,6 @@ pub(crate) fn chat_message(
         protocol: ProtocolId::Discord,
         conversation_id: conversation_id.into(),
         id: format!("{CONVERSATION_PREFIX}{}", message.id),
-        sender: message.author.clone(),
         body: message_body(message),
         outbound: message.author_id == bot_id,
         delivery: Delivery::Sent,
@@ -276,13 +291,14 @@ pub(crate) fn chat_message(
             crate::MessageAudio::new(audio.duration_secs, voice_file_id(message.id), None)
         }),
         video: message.video.as_ref().and_then(|video| {
-            crate::MessageVideo::new(
+            let clip = crate::MessageVideo::new(
                 video.duration_secs,
                 video.width,
                 video.height,
                 video_file_id(message.id),
                 None,
-            )
+            )?;
+            Some(if video.gif { clip.into_gif() } else { clip })
         }),
         file: None,
         reactions: message.reactions.clone(),
@@ -293,6 +309,8 @@ pub(crate) fn chat_message(
         edited: message.edited,
         keyboard: None,
         link_preview: None,
+        sender_id: (message.author_id != bot_id).then(|| author(message).id),
+        mentions_me: false,
     }
 }
 
@@ -348,6 +366,7 @@ mod tests {
             &MessageSummary {
                 id,
                 author_id: 3,
+                webhook: false,
                 author: "ada".into(),
                 content: "hi".into(),
                 images: 0,
@@ -386,6 +405,7 @@ mod tests {
         let mut row = MessageSummary {
             id: 1,
             author_id: 2,
+            webhook: false,
             author: "ada".into(),
             content: "hello".into(),
             images: 1,
@@ -430,6 +450,7 @@ mod tests {
             duration_secs: 0,
             width: 1280,
             height: 720,
+            gif: false,
         });
         assert_eq!(message_body(&message), "[video]");
         let row = chat_message("discord:1:2", 9, &message);
@@ -439,18 +460,41 @@ mod tests {
         assert!(video_file_id(7) > 0);
         assert_eq!(video.size(), (1280, 720));
         assert!(video.file().is_none());
-        assert!(!video.is_note());
+        assert!(!video.is_note() && !video.is_gif());
         assert!(row.audio.is_none());
         assert!(!format!("{message:?}").contains("hidden-clip"));
         // A second file that is not the clip keeps its label.
         message.files = 2;
         assert_eq!(message_body(&message), "[video] [attachment]");
+        // A GIF file has its own label, and it plays in its row.
+        message.files = 1;
+        if let Some(video) = message.video.as_mut() {
+            video.gif = true;
+        }
+        assert_eq!(message_body(&message), "[GIF]");
+        let row = chat_message("discord:1:2", 9, &message);
+        assert!(row.video.expect("a clip").is_gif());
         // A caption is the body.
         message.content = "look".into();
         assert_eq!(message_body(&message), "look");
         // A message with no video attachment has no clip.
         message.video = None;
         assert!(chat_message("discord:1:2", 9, &message).video.is_none());
+    }
+
+    /// A user keeps the id with a new name. Two names of one webhook are two
+    /// people.
+    #[test]
+    fn a_webhook_name_is_a_person() {
+        use crate::discord::fake_api::message;
+        let id = |name: &str, webhook: bool| {
+            let mut row = message(1, 5, name, "hi");
+            row.webhook = webhook;
+            super::author(&row).id
+        };
+        assert_eq!(id("ada", false), id("ada2", false));
+        assert_ne!(id("ada", true), id("bob", true));
+        assert_ne!(id("ada", true), id("ada", false));
     }
 
     /// A PNG or APNG sticker has an image address on the Discord CDN. A

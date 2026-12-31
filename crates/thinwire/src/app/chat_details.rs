@@ -7,7 +7,7 @@
 //! member list and a phone number are not there yet.
 
 use eframe::egui::{self, RichText};
-use thinwire_core::mutes::ChatMute;
+use thinwire_core::mutes::{ChatMute, NotifyLevel};
 use thinwire_core::{Intent, View};
 use thinwire_protocol::ProtocolId;
 
@@ -56,10 +56,17 @@ fn close(ctx: &egui::Context) {
 }
 
 /// The notification state of the chat in words.
-fn mute_line(mute: ChatMute, protocol: ProtocolId) -> String {
+///
+/// `mentions` says that a mention passes the mute of the protocol.
+fn mute_line(mute: ChatMute, level: NotifyLevel, mentions: bool, protocol: ProtocolId) -> String {
     match mute {
+        ChatMute::None if level == NotifyLevel::Mentions => "Only mentions notify.".to_owned(),
         ChatMute::None => "Notifications are on.".to_owned(),
         ChatMute::Here => "Muted in thinwire.".to_owned(),
+        ChatMute::Protocol if mentions && level != NotifyLevel::Nothing => format!(
+            "Muted in {}. Mentions still notify.",
+            protocol.first_account().label()
+        ),
         ChatMute::Protocol => format!(
             "Muted in {}. Unmute it there to get notifications.",
             protocol.first_account().label()
@@ -81,6 +88,8 @@ pub(crate) fn dialog(ctx: &egui::Context, snapshot: &View<'_>, out: &mut Vec<Int
         return;
     };
     let mute = snapshot.chat_mute(conversation.protocol, &conversation.id);
+    let level = snapshot.notify_level(conversation.protocol, &conversation.id);
+    let mentions = snapshot.offers_only_mentions(conversation) && conversation.mentions_notify;
     let mut done = false;
     let modal = super::theme::dialog(ctx, open_id().with("modal")).show(ctx, |ui| {
         let palette = theme::palette(ui);
@@ -123,14 +132,22 @@ pub(crate) fn dialog(ctx: &egui::Context, snapshot: &View<'_>, out: &mut Vec<Int
             }
         });
         ui.add_space(space::M);
-        ui.label(RichText::new(mute_line(mute, conversation.protocol)).color(palette.text2));
-        if mute != ChatMute::Protocol {
-            let mut muted = mute == ChatMute::Here;
-            if ui.checkbox(&mut muted, "Mute in thinwire").changed() {
-                out.push(Intent::SetChatMute {
+        ui.label(
+            RichText::new(mute_line(mute, level, mentions, conversation.protocol))
+                .color(palette.text2),
+        );
+        // In a chat that the protocol mutes, the box still acts on mentions.
+        if mute != ChatMute::Protocol || mentions {
+            let mut muted = level == NotifyLevel::Nothing;
+            if theme::checkbox(ui, true, &mut muted, "Mute in thinwire").changed() {
+                out.push(Intent::SetNotifyLevel {
                     protocol: conversation.protocol,
                     conversation_id: conversation.id.clone(),
-                    muted,
+                    level: if muted {
+                        NotifyLevel::Nothing
+                    } else {
+                        NotifyLevel::All
+                    },
                 });
             }
         }
@@ -147,5 +164,29 @@ pub(crate) fn dialog(ctx: &egui::Context, snapshot: &View<'_>, out: &mut Vec<Int
     });
     if done || modal.should_close() {
         close(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #486: the line says which messages notify now.
+    #[test]
+    fn the_line_names_the_level_and_the_mute() {
+        let line = |mute, level, mentions| mute_line(mute, level, mentions, ProtocolId::Telegram);
+        use NotifyLevel::{All, Mentions, Nothing};
+        assert_eq!(line(ChatMute::None, All, true), "Notifications are on.");
+        assert_eq!(
+            line(ChatMute::None, Mentions, true),
+            "Only mentions notify."
+        );
+        assert_eq!(line(ChatMute::Here, Nothing, true), "Muted in thinwire.");
+        let passes = "Muted in Telegram. Mentions still notify.";
+        let silent = "Muted in Telegram. Unmute it there to get notifications.";
+        assert_eq!(line(ChatMute::Protocol, All, true), passes);
+        assert_eq!(line(ChatMute::Protocol, Mentions, true), passes);
+        assert_eq!(line(ChatMute::Protocol, Nothing, true), silent);
+        assert_eq!(line(ChatMute::Protocol, All, false), silent);
     }
 }

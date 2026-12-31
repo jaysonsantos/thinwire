@@ -87,11 +87,7 @@ fn count(view: &ChatFindView) -> String {
 /// One line of a result row: the time, then the sender, then the text
 /// around the match. An own message has "You".
 fn line(hit: &ChatFindHit, now: thinwire_core::ViewNow) -> String {
-    let sender = if hit.outbound {
-        "You"
-    } else {
-        hit.sender.trim()
-    };
+    let sender = hit.sender.trim();
     let time = super::ui::view_list_time(hit.sent_at, now);
     if sender.is_empty() {
         format!("{time}  {}", hit.text)

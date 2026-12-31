@@ -679,6 +679,10 @@ write_build_id() {
 
 sign_macos_app() {
   local app="$1"
+  # The camera and the microphone of a call (ADR 0019). The steps below keep
+  # the entitlements that a target already has.
+  codesign --force --sign - --entitlements crates/thinwire/assets/entitlements.plist \
+    "$app/Contents/MacOS/thinwire"
   if [[ -n "${MACOS_SIGNING_P12:-}" ]]; then
     echo "macOS signing: stable identity"
     import_macos_signing_identity
@@ -689,6 +693,7 @@ sign_macos_app() {
     sign_with_identity "$app" "$app/Contents/MacOS/thinwire"
   else
     echo "macOS signing: ad-hoc signature (MACOS_SIGNING_P12 is empty)"
+    # No hardened runtime here, so the entitlements are not necessary.
     sign_nested_machos "$app" adhoc
     # Ad-hoc signature for the whole bundle. The notification center needs it (#161).
     codesign --force --sign - "$app"
@@ -716,38 +721,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   mv dist/THIRD_PARTY_NOTICES "$app/Contents/Resources/THIRD_PARTY_NOTICES"
   # The bundle icon: Finder, the Dock, and each notification show it.
   cp crates/thinwire/assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
-  cat >"$app/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleExecutable</key>
-  <string>thinwire</string>
-  <key>CFBundleIdentifier</key>
-  <string>dev.jaysonsantos.thinwire</string>
-  <key>CFBundleName</key>
-  <string>Thinwire</string>
-  <key>CFBundleDisplayName</key>
-  <string>Thinwire</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleIconFile</key>
-  <string>AppIcon</string>
-  <key>CFBundleIconName</key>
-  <string>AppIcon</string>
-  <key>CFBundleShortVersionString</key>
-  <string>${version}</string>
-  <key>CFBundleVersion</key>
-  <string>${version}</string>
-  <key>CFBundleInfoDictionaryVersion</key>
-  <string>6.0</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>11.0</string>
-  <key>NSHighResolutionCapable</key>
-  <true/>
-</dict>
-</plist>
-EOF
+  sed "s/@version@/${version}/g" crates/thinwire/assets/Info.plist.in >"$app/Contents/Info.plist"
   if [[ ! -s "$app/Contents/Resources/AppIcon.icns" ]]; then
     echo "::error::Thinwire.app is missing Contents/Resources/AppIcon.icns. Run scripts/make-icons.sh."
     exit 1
@@ -838,14 +812,22 @@ EOF
 fi
 
 if [[ -f dist/thinwire.exe ]]; then
+  # A build with the `video` feature links GStreamer. Copy its runtime next
+  # to the app (ADR 0015). Other builds stay as they are.
+  "${script_dir}/bundle-gstreamer-windows.sh" dist
   leftover="$(find dist -mindepth 1 -maxdepth 1 \
     ! -name 'thinwire.exe' ! -name "${helper_names[0]}.exe" ! -name "${helper_names[1]}.exe" \
+    ! -name '*.dll' ! -name 'gstreamer-1.0' \
     ! -name 'LICENSE' ! -name 'THIRD_PARTY_NOTICES' ! -name 'BUILD_ID' -print)"
   if [[ -n "$leftover" ]]; then
-    echo "::error::Windows payload must be only thinwire.exe, ${helper_names[0]}.exe, ${helper_names[1]}.exe, LICENSE, THIRD_PARTY_NOTICES, and BUILD_ID."
+    echo "::error::Windows payload must be only thinwire.exe, ${helper_names[0]}.exe, ${helper_names[1]}.exe, the GStreamer runtime, LICENSE, THIRD_PARTY_NOTICES, and BUILD_ID."
     printf '%s\n' "$leftover"
     exit 1
   fi
+fi
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  "${script_dir}/linux-desktop-files.sh" stage dist
 fi
 
 if [[ -f dist/thinwire ]]; then
@@ -998,6 +980,9 @@ PY
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
   "${script_dir}/notarize-macos-app.sh" validate-archive "$archive"
+fi
+if [[ "$(uname -s)" == "Linux" ]]; then
+  "${script_dir}/linux-desktop-files.sh" validate-archive "$archive"
 fi
 
 echo "Staged payload:"

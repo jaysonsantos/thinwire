@@ -35,7 +35,7 @@ use crate::adapter::{
     emit_chat_list_loaded, emit_command_failed, emit_conversation, emit_conversation_removed,
     emit_flush_secrets, emit_history_loaded, emit_message, emit_message_body,
     emit_messages_removed, emit_notice, emit_older_history_loaded, emit_send_accepted,
-    emit_send_rejected, emit_status, emit_stopped,
+    emit_send_rejected, emit_status, emit_stopped, emit_user,
 };
 use crate::clip::{Clip, ClipKind};
 use crate::media::{AudioPath, VoiceStop};
@@ -323,6 +323,9 @@ struct Live<T> {
     app_id: String,
     team_name: String,
     bot_user_id: String,
+    /// The member id of the person who installed the app: the user of
+    /// thinwire. `None` for an install from before #506.
+    installer_id: Option<String>,
     stream: Option<T>,
     forwarder: Option<AbortHandle>,
     next_cursor: Option<String>,
@@ -684,12 +687,14 @@ where
         } else {
             identity.app_id().to_string()
         };
+        let installer_id = self.deps.vault.get_secret(SlackSecretKey::InstallerId);
         self.live = Some(Live {
             token,
             team_id: identity.team_id().to_string(),
             app_id,
             team_name: identity.team_name().to_string(),
             bot_user_id: identity.bot_user_id().to_string(),
+            installer_id,
             stream: None,
             forwarder: None,
             next_cursor: None,
@@ -832,6 +837,7 @@ where
         self.deps.vault.set_secret(SlackSecretKey::BotToken, "");
         self.deps.vault.set_secret(SlackSecretKey::TeamId, "");
         self.deps.vault.set_secret(SlackSecretKey::AppId, "");
+        self.deps.vault.set_secret(SlackSecretKey::InstallerId, "");
         emit_flush_secrets(&self.events);
         self.account(AccountState::Unlinked);
         self.status(status, detail);
@@ -940,6 +946,7 @@ where
                     placeholder: false,
                     has_topics: false,
                     avatar: Default::default(),
+                    mentions_notify: false,
                 };
                 if let Some(existing) = self.channels.get(&channel.id) {
                     // Keep live preview, unread, order, and time from Socket Mode.
@@ -1020,6 +1027,25 @@ where
         }
         self.names.insert(user.to_string(), name.clone());
         name
+    }
+
+    /// The person who wrote `post`. An integration writes with names of its
+    /// own, so such a name is part of the id.
+    async fn sender(&mut self, token: &SlackBotToken, post: &SlackPost) -> crate::User {
+        let user = post.user.as_deref();
+        let shown = post.username.as_deref().map(str::trim);
+        let (id, name) = match (user, shown.filter(|name| !name.is_empty())) {
+            (user, Some(name)) => (
+                format!("slack:app:{}:{name}", user.unwrap_or_default()),
+                name.to_owned(),
+            ),
+            (Some(user), None) => (
+                format!("slack:user:{user}"),
+                self.user_name(token, user).await,
+            ),
+            (None, None) => ("slack:app".to_owned(), "Slack".to_owned()),
+        };
+        crate::User::named(crate::UserId::new(id), name)
     }
 
     async fn open_channel(&mut self, conversation: &str) {
@@ -1322,6 +1348,7 @@ where
         } else {
             crate::Arrival::Live
         };
+        let source = post.clone();
         let Some(built) = self.chat_message(&token, post, true).await else {
             // Older than every cached row. `remember` already dropped it
             // without `MessagesRemoved`, so the thread stays at the cap.
@@ -1330,12 +1357,11 @@ where
         let message = ChatMessage { arrival, ..built };
         let preview = message.body.clone();
         let outbound = message.outbound;
-        let sender = message.sender.clone();
         let Some(mut row) = self.channels.get(&channel).cloned() else {
             // A new DM or a channel the bot just joined. `conversations.list` fills the
             // real title on the next load; until then a DM shows the sender.
             let title = if channel.starts_with('D') {
-                sender
+                self.sender(&token, &source).await.name
             } else {
                 format!("#{channel}")
             };
@@ -1357,6 +1383,7 @@ where
                 placeholder: false,
                 has_topics: false,
                 avatar: Default::default(),
+                mentions_notify: false,
             };
             if workspace_denied {
                 let would_post = self
@@ -1745,11 +1772,19 @@ where
             .live
             .as_ref()
             .is_some_and(|live| post.user.as_deref() == Some(live.bot_user_id.as_str()));
-        let sender = match (&post.user, &post.username) {
-            (_, Some(username)) if !username.trim().is_empty() => username.clone(),
-            (Some(user), _) => self.user_name(token, user).await,
-            (None, _) => "Slack".into(),
+        let sender = if outbound {
+            None
+        } else {
+            let sender = self.sender(token, &post).await;
+            let id = sender.id.clone();
+            emit_user(&self.events, ProtocolId::Slack, sender);
+            Some(id)
         };
+        let installer = self
+            .live
+            .as_ref()
+            .and_then(|live| live.installer_id.as_deref());
+        let mentions_me = !outbound && mentions_installer(&post, installer);
         let shown = audio::present(&post.text, &post.channel, &post.ts, &post.files);
         let audio = shown.clip.and_then(|clip| {
             let audio = crate::MessageAudio::new(0, clip.handle, None);
@@ -1759,7 +1794,8 @@ where
         // The Slack model of this client has no thumbnail of a video: the
         // row has the clip and no photo.
         let video = shown.video.and_then(|clip| {
-            let video = crate::MessageVideo::new(0, 0, 0, clip.handle, None);
+            let video = crate::MessageVideo::new(0, 0, 0, clip.handle, None)
+                .map(|video| if clip.gif { video.into_gif() } else { video });
             self.videos.insert(clip.handle, clip.url);
             video
         });
@@ -1767,7 +1803,6 @@ where
             protocol: ProtocolId::Slack,
             conversation_id: conversation_id(&post.channel),
             id: message_id_of(&post.channel, &post.ts),
-            sender,
             body: shown.body,
             outbound,
             delivery: Delivery::Sent,
@@ -1785,6 +1820,8 @@ where
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: sender,
+            mentions_me,
         })
     }
 
@@ -2050,6 +2087,27 @@ fn conversation_id(channel: &str) -> String {
 }
 
 /// `slack:<channel>:<rank>`. The shell parses the last segment as `i64`.
+/// `post` mentions the person who installed the app: `<@U…>` with their
+/// member id, or a mention of the whole channel. With no known member id,
+/// only a mention of the channel counts. An own post is no mention.
+fn mentions_installer(post: &SlackPost, installer: Option<&str>) -> bool {
+    if installer.is_some() && post.user.as_deref() == installer {
+        return false;
+    }
+    // Slack escapes a typed "<" as "&lt;", so each "<" starts a real mention
+    // or a link. A label can follow the target: `<!here|here>`.
+    post.text.split('<').skip(1).any(|part| {
+        let Some((inside, _)) = part.split_once('>') else {
+            return false;
+        };
+        let target = inside.split('|').next().unwrap_or_default();
+        match target.strip_prefix('@') {
+            Some(member) => Some(member) == installer,
+            None => matches!(target, "!channel" | "!here" | "!everyone"),
+        }
+    })
+}
+
 fn message_id_of(channel: &str, ts: &str) -> String {
     format!("{SLACK_CONVERSATION_PREFIX}{channel}:{}", ts_rank(ts))
 }

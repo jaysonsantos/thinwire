@@ -29,3 +29,11 @@ device.sqlite-*
 
 # Before / after UI comparison. Built by scripts/ui-compare.sh.
 docs/ui-revamp/
+
+# Noodle runtime state
+.noodle/
+# No trailing slash: Noodle asks Git about this path before the folder exists.
+.worktrees
+
+# Obsidian state of the brain/ vault
+.obsidian/workspace*.json

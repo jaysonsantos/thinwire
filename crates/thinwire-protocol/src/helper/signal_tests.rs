@@ -63,8 +63,12 @@ const fn caps(protocol: ProtocolId) -> ProtocolCapabilities {
         message_actions: crate::MessageActions::NONE,
         typing: false,
         mentions: false,
+        finds_mentions: false,
         message_search: false,
         mark_read: false,
+        calls: false,
+        adapter_call_sound: false,
+        voice_calls_only: false,
     }
 }
 
@@ -121,6 +125,7 @@ impl HelperLauncher for SiteLauncher {
                 helper_version: "fake",
                 // As the real Signal helper: no phone vault.
                 phone: None,
+                calls: None,
             };
             tokio::select! {
                 _ = serve(Box::new(client), config, helper_in, helper_out) => {}
@@ -167,6 +172,7 @@ impl FakeClient {
             muted: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -247,7 +253,6 @@ impl ProtocolAdapter for FakeClient {
                         protocol,
                         conversation_id: conversation_id.clone(),
                         id: format!("sent:{request}"),
-                        sender: "me".into(),
                         body,
                         outbound: true,
                         delivery: Delivery::Sent,
@@ -265,6 +270,8 @@ impl ProtocolAdapter for FakeClient {
                         edited: false,
                         keyboard: None,
                         link_preview: None,
+                        sender_id: None,
+                        mentions_me: false,
                     },
                 );
                 emit_send_accepted(events, protocol, conversation_id, request);

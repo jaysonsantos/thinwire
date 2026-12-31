@@ -9,8 +9,8 @@ use notify_rust::Urgency;
 use crate::{Backend, BackendError, ClickFn, Notification, NotifyKey};
 
 const APP_NAME: &str = "thinwire";
-// No `desktop-entry` hint: the OS zips install no `thinwire.desktop` file,
-// so the hint would name an entry that does not exist (qa on #87).
+// No `desktop-entry` hint: the Linux archive has the desktop file, but it does
+// not install it, so the hint can name an entry that does not exist (qa on #87).
 const OPEN_ACTION: &str = "default";
 
 /// Most click-waiter threads at one time: one for each shown notification.

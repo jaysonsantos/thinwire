@@ -42,6 +42,7 @@ serde_json.workspace = true
 # The media keys and the video thumbnails in the chat cache: one string each.
 base64 = "0.23"
 dirs.workspace = true
+phonenumber = "0.3.10"
 # `photo-resize`: a WhatsApp photo crosses the pipe as a smaller image.
 thinwire-protocol = { workspace = true, features = ["photo-resize"] }
 # `io-std`: the helper talks over its stdin and stdout.
@@ -59,6 +60,9 @@ whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "3f89
   # client. From 3f8915e it is a feature of its own: with no provider the
   # helper never connects ("No rustls crypto provider configured").
   "ring",
+  # Calls (ADR 0019): signalling, SRTP, the MLOW and Opus codecs, and the
+  # relay transport. The app captures and shows the media.
+  "voip",
 ] }
 # Same SQLCipher build as the Signal helper. Vendored OpenSSL keeps the
 # helper off the system libssl. The key lives in the OS keychain.
@@ -83,6 +87,8 @@ thinwire-ipc.workspace = true
 # record through the same bridge as the helper program.
 log = "0.4"
 tracing-log = "0.2"
+# The clock of the call tests stands still (ADR 0019).
+tokio = { workspace = true, features = ["test-util"] }
 # The test that the client build has a TLS crypto provider.
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 

@@ -5,10 +5,11 @@
 //! protocol.
 
 use thinwire_ipc::{
-    SecretText, WireAccountState, WireArrival, WireAudio, WireCommand, WireConversation,
-    WireDelivery, WireDocument, WireEvent, WireFile, WireFoundMessage, WireHistoryCursor,
-    WireHistorySkip, WireLinkPreview, WireMediaKind, WireMention, WireMessage, WirePhoto,
-    WireProtocol, WireQuote, WireStatus, WireStoreAccess, WireVideo,
+    SecretText, WireAccountState, WireArrival, WireAudio, WireCall, WireCallMedia, WireCallPhase,
+    WireCommand, WireConversation, WireDelivery, WireDocument, WireEvent, WireFile,
+    WireFoundMessage, WireHistoryCursor, WireHistorySkip, WireLinkPreview, WireMediaKind,
+    WireMention, WireMessage, WirePhoto, WireProtocol, WireQuote, WireStatus, WireStoreAccess,
+    WireUser, WireVideo,
 };
 
 use crate::media::{
@@ -22,6 +23,7 @@ use crate::adapter::{
     Delivery, HistorySkipRun, HistoryStoreCursor, MAX_HISTORY_CURSOR_RUNS, ProtocolId,
     RedactedPairingSecret, StoreAccessReason,
 };
+use crate::call::{CallEnd, CallMedia, CallPhase, CallUpdate};
 
 /// The wire name of a protocol that runs in a helper. `None` for a protocol
 /// that runs in the app.
@@ -153,6 +155,23 @@ pub(crate) fn command_to_wire(
             query: query.as_str().to_owned(),
             request: *request,
         },
+        AdapterCommand::LoadChatPicture {
+            conversation_id, ..
+        } => WireCommand::LoadChatPicture {
+            conversation_id: conversation_id.clone(),
+        },
+        // A helper chat has no topics.
+        AdapterCommand::ForwardMessages {
+            from_conversation_id,
+            message_ids,
+            to_conversation_id,
+            to_topic: crate::ForwardTopic::Chat,
+            ..
+        } => WireCommand::ForwardMessages {
+            from_conversation_id: from_conversation_id.clone(),
+            message_ids: message_ids.clone(),
+            to_conversation_id: to_conversation_id.clone(),
+        },
         AdapterCommand::SetAutoDownload { on, .. } => WireCommand::SetAutoDownload { on: *on },
         AdapterCommand::WhatsAppAcknowledgeRisk | AdapterCommand::SignalAcknowledgeNotice => {
             WireCommand::AcknowledgeGate
@@ -175,9 +194,31 @@ pub(crate) fn command_to_wire(
         AdapterCommand::DownloadDocument { file_id, .. } => WireCommand::DownloadDocument {
             file_id: *file_id,
         },
+        AdapterCommand::StartCall {
+            conversation_id,
+            video,
+            ..
+        } => WireCommand::StartCall {
+            conversation_id: conversation_id.clone(),
+            video: *video,
+        },
+        AdapterCommand::AnswerCall { call, video, .. } => WireCommand::AnswerCall {
+            call: *call,
+            video: *video,
+        },
+        AdapterCommand::EndCall { call, .. } => WireCommand::EndCall { call: *call },
+        AdapterCommand::SetCallMuted { call, muted, .. } => WireCommand::SetCallMuted {
+            call: *call,
+            muted: *muted,
+        },
+        AdapterCommand::SetCallCamera { call, on, .. } => WireCommand::SetCallCamera {
+            call: *call,
+            on: *on,
+        },
         // The app answers these itself. They never cross the pipe.
         // Topic commands are Telegram-only. A helper never sees them.
         AdapterCommand::Shutdown { .. }
+        | AdapterCommand::SetCallSound { .. }
         | AdapterCommand::RestartHelper { .. }
         | AdapterCommand::ConnectDiscord { .. }
         | AdapterCommand::TelegramAuth { .. }
@@ -193,7 +234,6 @@ pub(crate) fn command_to_wire(
         | AdapterCommand::DownloadFile { .. }
         // A helper has no edit yet (#519, #520).
         | AdapterCommand::EditMessage { .. }
-        // A helper has no forward yet (#533, #534).
         | AdapterCommand::ForwardMessages { .. }
         // A helper sends no typing state yet (#524, #525).
         | AdapterCommand::SetTyping { .. }
@@ -311,7 +351,44 @@ pub(crate) fn command_from_wire(
             query: crate::SearchQuery::new(query),
             request,
         },
+        WireCommand::LoadChatPicture { conversation_id } => AdapterCommand::LoadChatPicture {
+            protocol,
+            conversation_id,
+        },
+        WireCommand::ForwardMessages {
+            from_conversation_id,
+            message_ids,
+            to_conversation_id,
+        } => AdapterCommand::ForwardMessages {
+            protocol,
+            from_conversation_id,
+            message_ids,
+            to_conversation_id,
+            to_topic: crate::ForwardTopic::Chat,
+        },
         WireCommand::SetAutoDownload { on } => AdapterCommand::SetAutoDownload { protocol, on },
+        WireCommand::StartCall {
+            conversation_id,
+            video,
+        } => AdapterCommand::StartCall {
+            protocol,
+            conversation_id,
+            video,
+        },
+        WireCommand::AnswerCall { call, video } => AdapterCommand::AnswerCall {
+            protocol,
+            call,
+            video,
+        },
+        WireCommand::EndCall { call } => AdapterCommand::EndCall { protocol, call },
+        WireCommand::SetCallMuted { call, muted } => AdapterCommand::SetCallMuted {
+            protocol,
+            call,
+            muted,
+        },
+        WireCommand::SetCallCamera { call, on } => {
+            AdapterCommand::SetCallCamera { protocol, call, on }
+        }
         WireCommand::AcknowledgeGate => match protocol {
             ProtocolId::WhatsApp => AdapterCommand::WhatsAppAcknowledgeRisk,
             ProtocolId::Signal => AdapterCommand::SignalAcknowledgeNotice,
@@ -351,6 +428,111 @@ pub(crate) fn command_from_wire(
 /// The wire copy of an event of `protocol`. `None` for an event that does
 /// not cross the pipe (a Telegram login event, `Stopped`, a helper state),
 /// and for an event of another protocol.
+fn call_to_wire(update: CallUpdate) -> WireCall {
+    WireCall {
+        call: update.call,
+        conversation_id: update.conversation_id,
+        title: update.title,
+        outbound: update.outbound,
+        video: update.video,
+        phase: match update.phase {
+            CallPhase::Ringing => WireCallPhase::Ringing,
+            CallPhase::Calling => WireCallPhase::Calling,
+            CallPhase::Connecting => WireCallPhase::Connecting,
+            CallPhase::Active => WireCallPhase::Active,
+            CallPhase::Ended(CallEnd::HungUp) => WireCallPhase::HungUp,
+            CallPhase::Ended(CallEnd::Declined) => WireCallPhase::Declined,
+            CallPhase::Ended(CallEnd::Missed) => WireCallPhase::Missed,
+            CallPhase::Ended(CallEnd::NoAnswer) => WireCallPhase::NoAnswer,
+            CallPhase::Ended(CallEnd::Elsewhere) => WireCallPhase::Elsewhere,
+            CallPhase::Ended(CallEnd::Failed) => WireCallPhase::Failed,
+        },
+        muted: update.muted,
+        camera: update.camera,
+        peer_muted: update.peer_muted,
+        peer_camera: update.peer_camera,
+        video_asked: update.video_asked,
+        rings: update.rings,
+    }
+}
+
+fn call_from_wire(call: WireCall) -> CallUpdate {
+    CallUpdate {
+        call: call.call,
+        conversation_id: call.conversation_id,
+        title: call.title,
+        outbound: call.outbound,
+        video: call.video,
+        phase: match call.phase {
+            WireCallPhase::Ringing => CallPhase::Ringing,
+            WireCallPhase::Calling => CallPhase::Calling,
+            WireCallPhase::Connecting => CallPhase::Connecting,
+            WireCallPhase::Active => CallPhase::Active,
+            WireCallPhase::HungUp => CallPhase::Ended(CallEnd::HungUp),
+            WireCallPhase::Declined => CallPhase::Ended(CallEnd::Declined),
+            WireCallPhase::Missed => CallPhase::Ended(CallEnd::Missed),
+            WireCallPhase::NoAnswer => CallPhase::Ended(CallEnd::NoAnswer),
+            WireCallPhase::Elsewhere => CallPhase::Ended(CallEnd::Elsewhere),
+            WireCallPhase::Failed => CallPhase::Ended(CallEnd::Failed),
+        },
+        muted: call.muted,
+        camera: call.camera,
+        peer_muted: call.peer_muted,
+        peer_camera: call.peer_camera,
+        video_asked: call.video_asked,
+        rings: call.rings,
+    }
+}
+
+/// `None`: a picture with no codec. Only an adapter in the app takes one.
+pub(crate) fn media_to_wire(media: CallMedia) -> Option<WireCallMedia> {
+    Some(match media {
+        CallMedia::Audio(samples) => WireCallMedia::Audio {
+            pcm: samples
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect(),
+        },
+        CallMedia::Video {
+            data,
+            timestamp,
+            keyframe,
+            orientation,
+        } => WireCallMedia::Video {
+            data,
+            timestamp,
+            keyframe,
+            orientation,
+        },
+        CallMedia::KeyframeNeeded => WireCallMedia::KeyframeNeeded,
+        CallMedia::Picture(_) => return None,
+    })
+}
+
+pub(crate) fn media_from_wire(media: WireCallMedia) -> CallMedia {
+    match media {
+        WireCallMedia::Audio { pcm } => CallMedia::Audio(
+            pcm.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
+                .collect(),
+        ),
+        WireCallMedia::Video {
+            data,
+            timestamp,
+            keyframe,
+            orientation,
+        } => CallMedia::Video {
+            data,
+            timestamp,
+            keyframe,
+            orientation,
+        },
+        WireCallMedia::KeyframeNeeded => CallMedia::KeyframeNeeded,
+    }
+}
+
 pub(crate) fn event_to_wire(protocol: ProtocolId, event: AdapterEvent) -> Option<WireEvent> {
     let own = |seen: ProtocolId| seen == protocol;
     Some(match event {
@@ -390,6 +572,11 @@ pub(crate) fn event_to_wire(protocol: ProtocolId, event: AdapterEvent) -> Option
         AdapterEvent::ConversationRemoved { protocol: seen, id } if own(seen) => {
             WireEvent::ConversationRemoved { id }
         }
+        AdapterEvent::ConversationMoved {
+            protocol: seen,
+            from,
+            to,
+        } if own(seen) => WireEvent::ConversationMoved { from, to },
         AdapterEvent::MessageReceived { message } if own(message.protocol) => {
             WireEvent::MessageReceived {
                 message: message_to_wire(message),
@@ -461,6 +648,12 @@ pub(crate) fn event_to_wire(protocol: ProtocolId, event: AdapterEvent) -> Option
             protocol: seen,
             text,
         } if own(seen) => WireEvent::Notice { text },
+        AdapterEvent::Call {
+            protocol: seen,
+            update,
+        } if own(seen) => WireEvent::Call {
+            call: call_to_wire(update),
+        },
         AdapterEvent::VoiceReady {
             protocol: seen,
             file_id,
@@ -498,21 +691,42 @@ pub(crate) fn event_to_wire(protocol: ProtocolId, event: AdapterEvent) -> Option
             protocol: seen,
             file_id,
         } if own(seen) => WireEvent::FileFailed { file_id },
+        AdapterEvent::User {
+            protocol: seen,
+            user,
+        } if own(seen) => WireEvent::User {
+            user: WireUser {
+                id: user.id.as_str().to_owned(),
+                name: user.name,
+                unsaved: user.unsaved,
+                phone: user.phone,
+                // A picture that does not fit one line does not cross.
+                photo: user
+                    .avatar
+                    .bytes
+                    .filter(|bytes| {
+                        !bytes.is_empty() && bytes.as_slice().len() <= WirePhoto::MAX_BYTES
+                    })
+                    .map(|bytes| WirePhoto {
+                        width: 0,
+                        height: 0,
+                        bytes: bytes.as_slice().to_vec(),
+                    }),
+            },
+        },
         // A picture that does not fit one line does not cross.
         AdapterEvent::ChatAvatar {
             protocol: seen,
             conversation_id,
             bytes,
-        } if own(seen) && !bytes.is_empty() && bytes.as_slice().len() <= WirePhoto::MAX_BYTES => {
-            WireEvent::Avatar {
-                conversation_id,
-                photo: WirePhoto {
-                    width: 0,
-                    height: 0,
-                    bytes: bytes.as_slice().to_vec(),
-                },
-            }
-        }
+        } if own(seen) && bytes.as_slice().len() <= WirePhoto::MAX_BYTES => WireEvent::Avatar {
+            conversation_id,
+            photo: WirePhoto {
+                width: 0,
+                height: 0,
+                bytes: bytes.as_slice().to_vec(),
+            },
+        },
         AdapterEvent::MessageReactions {
             protocol: seen,
             conversation_id,
@@ -600,6 +814,9 @@ pub(crate) fn event_from_wire(protocol: ProtocolId, event: WireEvent) -> Option<
             conversation: conversation_from_wire(protocol, conversation),
         },
         WireEvent::ConversationRemoved { id } => AdapterEvent::ConversationRemoved { protocol, id },
+        WireEvent::ConversationMoved { from, to } => {
+            AdapterEvent::ConversationMoved { protocol, from, to }
+        }
         WireEvent::MessageReceived { message } => AdapterEvent::MessageReceived {
             message: message_from_wire(protocol, message),
         },
@@ -666,6 +883,10 @@ pub(crate) fn event_from_wire(protocol: ProtocolId, event: WireEvent) -> Option<
             detail,
         },
         WireEvent::Notice { text } => AdapterEvent::Notice { protocol, text },
+        WireEvent::Call { call } => AdapterEvent::Call {
+            protocol,
+            update: call_from_wire(call),
+        },
         WireEvent::ChatListLoaded => AdapterEvent::ChatListLoaded { protocol },
         WireEvent::HistoryLoaded {
             conversation_id,
@@ -753,16 +974,27 @@ pub(crate) fn event_from_wire(protocol: ProtocolId, event: WireEvent) -> Option<
         WireEvent::Avatar {
             conversation_id,
             photo,
-        } => {
-            if photo.bytes.is_empty() {
-                return None;
-            }
-            AdapterEvent::ChatAvatar {
-                protocol,
-                conversation_id,
-                bytes: ImageBytes::new(photo.bytes),
-            }
-        }
+        } => AdapterEvent::ChatAvatar {
+            protocol,
+            conversation_id,
+            bytes: ImageBytes::new(photo.bytes),
+        },
+        WireEvent::User { user } => AdapterEvent::User {
+            protocol,
+            user: crate::User {
+                id: crate::UserId::new(user.id),
+                name: user.name,
+                unsaved: user.unsaved,
+                phone: user.phone,
+                avatar: crate::ChatAvatar {
+                    bytes: user
+                        .photo
+                        .filter(|photo| !photo.bytes.is_empty())
+                        .map(|photo| ImageBytes::new(photo.bytes)),
+                    ..Default::default()
+                },
+            },
+        },
         WireEvent::Reactions {
             conversation_id,
             message_id,
@@ -787,7 +1019,7 @@ fn found_to_wire(found: &crate::FoundMessage) -> WireFoundMessage {
     WireFoundMessage {
         conversation_id: found.conversation_id.clone(),
         message_id: found.message_id.clone(),
-        sender: found.sender.clone(),
+        sender_id: found.sender_id.as_ref().map(|id| id.as_str().to_owned()),
         outbound: found.outbound,
         sent_at: found.sent_at,
         text: found.text.clone(),
@@ -799,7 +1031,7 @@ fn found_from_wire(found: WireFoundMessage) -> crate::FoundMessage {
         conversation_id: found.conversation_id,
         message_id: found.message_id,
         topic: None,
-        sender: found.sender,
+        sender_id: found.sender_id.map(crate::UserId::new),
         outbound: found.outbound,
         sent_at: found.sent_at,
         text: found.text,
@@ -984,6 +1216,7 @@ fn conversation_from_wire(protocol: ProtocolId, conversation: WireConversation) 
         muted: conversation.muted,
         has_topics: false,
         avatar: Default::default(),
+        mentions_notify: false,
     }
 }
 
@@ -991,7 +1224,6 @@ fn message_to_wire(message: ChatMessage) -> Box<WireMessage> {
     Box::new(WireMessage {
         conversation_id: message.conversation_id,
         id: message.id,
-        sender: message.sender,
         body: message.body,
         outbound: message.outbound,
         delivery: delivery_to_wire(message.delivery),
@@ -1004,11 +1236,13 @@ fn message_to_wire(message: ChatMessage) -> Box<WireMessage> {
         reactions: reactions_to_wire(&message.reactions),
         reply_to: message.reply_to.clone(),
         reply_quote: message.reply_quote.map(|quote| WireQuote {
-            sender: quote.sender,
+            sender_id: quote.sender_id.map(|id| id.as_str().to_owned()),
             text: quote.text,
         }),
         mentions: mentions_to_wire(&message.links),
         link_preview: message.link_preview.map(link_preview_to_wire),
+        sender_id: message.sender_id.map(|id| id.as_str().to_owned()),
+        mentions_me: message.mentions_me,
     })
 }
 
@@ -1100,6 +1334,7 @@ fn video_to_wire(video: &MessageVideo) -> Option<WireVideo> {
         height,
         file_id: video.file_id(),
         note: video.is_note(),
+        gif: video.is_gif(),
     })
 }
 
@@ -1136,7 +1371,11 @@ fn video_from_wire(video: WireVideo) -> Option<MessageVideo> {
         video.file_id,
         None,
     )?;
-    Some(if video.note { clip.into_note() } else { clip })
+    Some(match (video.note, video.gif) {
+        (true, _) => clip.into_note(),
+        (false, true) => clip.into_gif(),
+        (false, false) => clip,
+    })
 }
 
 /// The first size that holds its bytes. A photo with no bytes, or with too
@@ -1185,7 +1424,6 @@ fn message_from_wire(protocol: ProtocolId, message: Box<WireMessage>) -> ChatMes
         protocol,
         conversation_id: message.conversation_id,
         id: message.id,
-        sender: message.sender,
         body: message.body,
         outbound: message.outbound,
         delivery: delivery_from_wire(message.delivery),
@@ -1202,12 +1440,14 @@ fn message_from_wire(protocol: ProtocolId, message: Box<WireMessage>) -> ChatMes
         reactions: reactions_from_wire(message.reactions),
         reply_to: message.reply_to,
         reply_quote: message.reply_quote.map(|quote| crate::ReplyQuote {
-            sender: quote.sender,
+            sender_id: quote.sender_id.map(crate::UserId::new),
             text: quote.text,
         }),
         edited: false,
         keyboard: None,
         link_preview: message.link_preview.and_then(link_preview_from_wire),
+        sender_id: message.sender_id.map(crate::UserId::new),
+        mentions_me: message.mentions_me,
     }
 }
 
@@ -1343,7 +1583,6 @@ mod tests {
             protocol,
             conversation_id: CHAT.into(),
             id: "m1".into(),
-            sender: "Ana".into(),
             body: "hello".into(),
             outbound: true,
             delivery: Delivery::Pending,
@@ -1361,6 +1600,8 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(crate::UserId::new("ana")),
+            mentions_me: true,
         }
     }
 
@@ -1380,6 +1621,7 @@ mod tests {
             muted: true,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -1545,6 +1787,7 @@ mod tests {
                 height: 360,
                 file_id: 9,
                 note: false,
+                gif: false,
             })
         );
         let back = message_from_wire(ProtocolId::WhatsApp, wire);
@@ -1575,6 +1818,13 @@ mod tests {
         );
         assert_eq!(video.duration_secs(), 3);
 
+        // A GIF stays a GIF: it plays in its row by itself.
+        let mut gif = clip.clone();
+        gif.video = gif.video.map(MessageVideo::into_gif);
+        let back = message_from_wire(ProtocolId::WhatsApp, message_to_wire(gif));
+        let video = back.video.expect("video");
+        assert!(video.is_gif() && !video.is_note());
+
         // A handle that is not positive is not a video.
         let mut bad = message_to_wire(clip);
         bad.video = Some(WireVideo {
@@ -1583,6 +1833,7 @@ mod tests {
             height: 0,
             file_id: 0,
             note: false,
+            gif: false,
         });
         assert!(message_from_wire(ProtocolId::WhatsApp, bad).video.is_none());
 
@@ -1697,7 +1948,39 @@ mod tests {
             conversation_id: "signal:1".into(),
             bytes: ImageBytes::new(Vec::new()),
         };
-        assert!(event_to_wire(ProtocolId::Signal, empty).is_none());
+        let wire = event_to_wire(ProtocolId::Signal, empty.clone()).expect("crosses");
+        assert_eq!(event_from_wire(ProtocolId::Signal, wire), Some(empty));
+    }
+
+    /// A person crosses with the phone number and with or without a picture,
+    /// and a message keeps the id of its sender. `Debug` shows neither.
+    #[test]
+    fn a_person_and_the_sender_id_cross_the_pipe() {
+        let id = crate::UserId::new("whatsapp:223853863252019@lid");
+        for bytes in [Some(ImageBytes::new(vec![0xFF, 0xD8, 1])), None] {
+            let event = AdapterEvent::User {
+                protocol: ProtocolId::WhatsApp,
+                user: crate::User {
+                    id: id.clone(),
+                    name: "Lena".into(),
+                    unsaved: true,
+                    phone: Some("+1 212-555-0142".into()),
+                    avatar: crate::ChatAvatar {
+                        bytes,
+                        ..Default::default()
+                    },
+                },
+            };
+            let shown = format!("{event:?}");
+            assert!(!shown.contains("555") && !shown.contains("lid"), "{shown}");
+            let wire = event_to_wire(ProtocolId::WhatsApp, event.clone()).expect("crosses");
+            assert!(!format!("{wire:?}").contains("555"));
+            assert_eq!(event_from_wire(ProtocolId::WhatsApp, wire), Some(event));
+        }
+        let mut row = message(ProtocolId::WhatsApp);
+        row.sender_id = Some(id.clone());
+        let back = message_from_wire(ProtocolId::WhatsApp, message_to_wire(row));
+        assert_eq!(back.sender_id, Some(id));
     }
 
     /// A sticker image crosses the pipe with its size and its bytes. An
@@ -1747,6 +2030,11 @@ mod tests {
             AdapterEvent::ConversationRemoved {
                 protocol,
                 id: CHAT.into(),
+            },
+            AdapterEvent::ConversationMoved {
+                protocol,
+                from: CHAT.into(),
+                to: "chat:2".into(),
             },
             AdapterEvent::MessageReceived {
                 message: message(protocol),
@@ -1800,11 +2088,15 @@ mod tests {
                     conversation_id: CHAT.into(),
                     message_id: "m1".into(),
                     topic: None,
-                    sender: "Ana".into(),
+                    sender_id: Some(crate::UserId::new("ana")),
                     outbound: false,
                     sent_at: 1_790_000_000,
                     text: "needle here".into(),
                 }],
+            },
+            AdapterEvent::Call {
+                protocol,
+                update: call_update(CallPhase::Ended(CallEnd::NoAnswer)),
             },
             AdapterEvent::ChatListLoaded { protocol },
             AdapterEvent::HistoryLoaded {
@@ -1902,6 +2194,66 @@ mod tests {
         );
     }
 
+    fn call_update(phase: CallPhase) -> CallUpdate {
+        CallUpdate {
+            call: 4,
+            conversation_id: CHAT.into(),
+            title: "Ada".into(),
+            outbound: true,
+            video: true,
+            phase,
+            muted: true,
+            camera: false,
+            peer_muted: false,
+            peer_camera: true,
+            video_asked: false,
+            rings: true,
+        }
+    }
+
+    #[test]
+    fn every_call_phase_survives_the_wire() {
+        let ends = [
+            CallEnd::HungUp,
+            CallEnd::Declined,
+            CallEnd::Missed,
+            CallEnd::NoAnswer,
+            CallEnd::Elsewhere,
+            CallEnd::Failed,
+        ];
+        for phase in [
+            CallPhase::Ringing,
+            CallPhase::Calling,
+            CallPhase::Connecting,
+            CallPhase::Active,
+        ]
+        .into_iter()
+        .chain(ends.map(CallPhase::Ended))
+        {
+            let update = call_update(phase);
+            assert_eq!(call_from_wire(call_to_wire(update.clone())), update);
+        }
+    }
+
+    #[test]
+    fn call_media_survives_the_wire() {
+        for media in [
+            CallMedia::Audio(vec![i16::MIN, -1, 0, 1, i16::MAX]),
+            CallMedia::Video {
+                data: vec![0, 0, 0, 1, 0x65],
+                timestamp: 9,
+                keyframe: true,
+                orientation: 2,
+            },
+            CallMedia::KeyframeNeeded,
+        ] {
+            assert_eq!(
+                media_to_wire(media.clone()).map(media_from_wire),
+                Some(media)
+            );
+        }
+    }
+
     /// Every command of the shell for WhatsApp comes back unchanged. The
     /// phone crosses only with a pairing start.
     #[test]
@@ -1955,7 +2307,39 @@ mod tests {
                 query: crate::SearchQuery::new("needle"),
                 request: 12,
             },
+            AdapterCommand::LoadChatPicture {
+                protocol,
+                conversation_id: CHAT.into(),
+            },
+            AdapterCommand::ForwardMessages {
+                protocol,
+                from_conversation_id: CHAT.into(),
+                message_ids: vec!["m1".into(), "m2".into()],
+                to_conversation_id: "wa:other@s.whatsapp.net".into(),
+                to_topic: crate::ForwardTopic::Chat,
+            },
             AdapterCommand::SetAutoDownload { protocol, on: true },
+            AdapterCommand::StartCall {
+                protocol,
+                conversation_id: CHAT.into(),
+                video: true,
+            },
+            AdapterCommand::AnswerCall {
+                protocol,
+                call: 4,
+                video: false,
+            },
+            AdapterCommand::EndCall { protocol, call: 4 },
+            AdapterCommand::SetCallMuted {
+                protocol,
+                call: 4,
+                muted: true,
+            },
+            AdapterCommand::SetCallCamera {
+                protocol,
+                call: 4,
+                on: true,
+            },
             AdapterCommand::WhatsAppAcknowledgeRisk,
             AdapterCommand::WhatsAppBeginLink { generation: 6 },
             AdapterCommand::WhatsAppCancelLink,

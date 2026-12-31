@@ -257,7 +257,8 @@ impl SlackWebApi for MorphismWebApi {
                 &team_name,
                 &bot_user,
                 response.app_id.value(),
-            ),
+            )
+            .with_installer(response.authed_user.id.value()),
             bot_token: SlackBotToken::new(response.access_token.value().clone()),
         })
     }

@@ -82,7 +82,7 @@ pub(crate) fn group_id(master_key: &[u8]) -> String {
     format!("{GROUP_PREFIX}{}", hex(&digest[..16]))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -145,12 +145,12 @@ mod tests {
             placeholder: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         };
         let message = ChatMessage {
             protocol,
             conversation_id: id.clone(),
             id: "1000".into(),
-            sender: "Ada".into(),
             body: "hi".into(),
             outbound: false,
             delivery: Delivery::Sent,
@@ -168,6 +168,8 @@ mod tests {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: Some(thinwire_protocol::UserId::new("Ada")),
+            mentions_me: false,
         };
         let commands = [
             AdapterCommand::Connect { protocol },
@@ -231,7 +233,7 @@ mod tests {
                 phase: TelegramAuthPhase::Ready,
             },
             AdapterEvent::TelegramAuthRejected {
-                error: TelegramAuthError::Other { code: 1 },
+                error: TelegramAuthError::Other,
             },
             AdapterEvent::TelegramDataReset {
                 moved_to: "tdlib.stale".into(),

@@ -14,10 +14,7 @@ use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::core::{HSTRING, h};
 
 use crate::tagged::TagService;
-use crate::{BackendError, ClickFn, Notification};
-
-/// AppUserModelID of thinwire: the macOS bundle id too (ADR 0003).
-const APP_ID: &str = "dev.jaysonsantos.thinwire";
+use crate::{APP_ID, BackendError, ClickFn, Notification};
 
 /// The app's own key. Windows shows `DisplayName` on each toast.
 const APP_ID_KEY: &str = r"Software\Classes\AppUserModelId\dev.jaysonsantos.thinwire";

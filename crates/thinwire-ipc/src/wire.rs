@@ -33,9 +33,18 @@ use crate::SecretText;
 /// [`WireCommand::SetAutoDownload`]. Version 13 adds
 /// [`WireReaction::names`]. Version 14 adds [`WireMessage::reply_quote`].
 /// Version 15 adds [`WireMessage::link_preview`]. Version 16 adds
-/// [`WireCommand::SearchMessages`] and [`WireEvent::MessagesFound`]. An
-/// older peer cannot read those lines.
-pub const PROTOCOL_VERSION: u32 = 16;
+/// [`WireCommand::ForwardMessages`]. Version 17 adds [`WireVideo::gif`].
+/// Version 18 adds calls: [`WireCommand::StartCall`] and the call commands
+/// after it, [`WireEvent::Call`], [`AppLine::CallMedia`], and
+/// [`HelperLine::CallMedia`]. An older peer cannot read those lines.
+/// Version 19 adds [`WireMessage::sender_id`] and [`WireEvent::User`].
+/// Version 20 moves the sender names from [`WireMessage`] and [`WireQuote`]
+/// to [`WireUser::name`], and adds [`WireEvent::ConversationMoved`].
+/// Version 21 adds [`WireCommand::LoadChatPicture`].
+/// Version 22 adds [`WireMessage::mentions_me`].
+/// Version 23 adds [`WireCommand::SearchMessages`] and
+/// [`WireEvent::MessagesFound`].
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// One unreadable stretch on a history page.
 ///
@@ -87,6 +96,9 @@ pub enum AppLine {
         protocol: WireProtocol,
         command: WireCommand,
     },
+    /// Sound or a picture of this computer for a call. It gets no `Ack`,
+    /// and the helper drops it when the call is over.
+    CallMedia { call: u64, media: WireCallMedia },
     /// The app closes. The helper closes its sessions, sends `Stopped`, and
     /// exits. This is not a log out: the session store stays.
     Shutdown,
@@ -112,6 +124,8 @@ pub enum HelperLine {
         protocol: WireProtocol,
         event: WireEvent,
     },
+    /// Sound or a picture of the other side of a call.
+    CallMedia { call: u64, media: WireCallMedia },
     /// Every session of this protocol closed after `Shutdown`.
     Stopped { protocol: WireProtocol },
 }
@@ -195,6 +209,19 @@ pub enum WireCommand {
     MarkRead {
         conversation_id: String,
     },
+    /// The app shows this chat: get its picture when the helper has none or
+    /// an old one (version 21). The answer is [`WireEvent::Avatar`].
+    LoadChatPicture {
+        conversation_id: String,
+    },
+    /// Send copies of messages of one chat to another chat of the same
+    /// account, with their media. The helper sends a notice when it is
+    /// done, or `CommandFailed`.
+    ForwardMessages {
+        from_conversation_id: String,
+        message_ids: Vec<String>,
+        to_conversation_id: String,
+    },
     /// Photos download by themselves also for a chat that is not open
     /// (`on`), or only for the open chat. The app sends it again after a
     /// restart of the helper.
@@ -239,6 +266,30 @@ pub enum WireCommand {
     /// Read the session key again. This is not a new link and it does not
     /// move the store.
     RetryStoreKey,
+    /// Call the person of a one-to-one chat. The helper answers with
+    /// [`WireEvent::Call`], or with [`WireEvent::CommandFailed`].
+    StartCall {
+        conversation_id: String,
+        video: bool,
+    },
+    /// Answer the call that rings. `video`: with the camera on.
+    AnswerCall {
+        call: u64,
+        video: bool,
+    },
+    /// Decline, cancel, or hang up.
+    EndCall {
+        call: u64,
+    },
+    SetCallMuted {
+        call: u64,
+        muted: bool,
+    },
+    /// Send the camera of this computer, or stop.
+    SetCallCamera {
+        call: u64,
+        on: bool,
+    },
 }
 
 impl WireCommand {
@@ -259,6 +310,8 @@ impl WireCommand {
             Self::SendMedia { .. } => "send_media",
             Self::ViewChat { .. } => "view_chat",
             Self::MarkRead { .. } => "mark_read",
+            Self::LoadChatPicture { .. } => "load_chat_picture",
+            Self::ForwardMessages { .. } => "forward_messages",
             Self::SetAutoDownload { .. } => "set_auto_download",
             Self::SearchMessages { .. } => "search_messages",
             Self::DownloadVoice { .. } => "download_voice",
@@ -268,6 +321,11 @@ impl WireCommand {
             Self::BeginLink { .. } => "begin_link",
             Self::CancelLink => "cancel_link",
             Self::RetryStoreKey => "retry_store_key",
+            Self::StartCall { .. } => "start_call",
+            Self::AnswerCall { .. } => "answer_call",
+            Self::EndCall { .. } => "end_call",
+            Self::SetCallMuted { .. } => "set_call_muted",
+            Self::SetCallCamera { .. } => "set_call_camera",
         }
     }
 
@@ -384,7 +442,6 @@ impl fmt::Debug for WireConversation {
 pub struct WireMessage {
     pub conversation_id: String,
     pub id: String,
-    pub sender: String,
     pub body: String,
     pub outbound: bool,
     pub delivery: WireDelivery,
@@ -425,6 +482,40 @@ pub struct WireMessage {
     /// it (version 15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_preview: Option<WireLinkPreview>,
+    /// The account that sent the message. [`WireEvent::User`] has the name.
+    /// Absent for a message of this account (version 19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
+    /// The message mentions this account, or replies to a message of it
+    /// (version 22).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mentions_me: bool,
+}
+
+/// An account that sends messages: a person or a bot. `Debug` shows no
+/// id, no name, and no phone number.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireUser {
+    /// The same id as [`WireMessage::sender_id`].
+    pub id: String,
+    /// The name to show (version 20).
+    pub name: String,
+    /// The person is not in the address book: the name is their own choice.
+    #[serde(default)]
+    pub unsaved: bool,
+    /// The phone number, ready to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    /// The small picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo: Option<WirePhoto>,
+}
+
+impl fmt::Debug for WireUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WireUser(<redacted>)")
+    }
 }
 
 /// The preview card of a web link: the title, the text, the site, and a
@@ -488,9 +579,10 @@ impl fmt::Debug for WireMention {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireQuote {
-    /// The sender name. Empty when the helper knows no sender.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub sender: String,
+    /// The person who wrote the replied message. Absent when the helper
+    /// knows no sender (version 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
     pub text: String,
 }
 
@@ -547,6 +639,9 @@ pub struct WireVideo {
     /// plays in its row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub note: bool,
+    /// A GIF: a clip with no sound. It plays in its row again and again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gif: bool,
 }
 
 /// The document of a message. `file_id` is a handle of the helper, not a
@@ -647,6 +742,11 @@ pub enum WireEvent {
     ConversationRemoved {
         id: String,
     },
+    /// The chat `from` has the id `to` now (version 20).
+    ConversationMoved {
+        from: String,
+        to: String,
+    },
     // Boxed: a message is much larger than the other events.
     MessageReceived {
         message: Box<WireMessage>,
@@ -746,10 +846,16 @@ pub enum WireEvent {
     FileFailed {
         file_id: i32,
     },
-    /// The small picture of the chat `conversation_id`.
+    /// The small picture of the chat `conversation_id`. A photo with no
+    /// bytes removes the picture (version 19).
     Avatar {
         conversation_id: String,
         photo: WirePhoto,
+    },
+    /// A person who sends messages, or a change of that person. It comes
+    /// before the first message of that person.
+    User {
+        user: WireUser,
     },
     /// The reactions of one message now. An empty list has none.
     Reactions {
@@ -758,10 +864,14 @@ pub enum WireEvent {
         reactions: Vec<WireReaction>,
     },
     /// The answer to [`WireCommand::SearchMessages`]: the cached messages
-    /// that hold the text, newest first (version 16).
+    /// that hold the text, newest first (version 23).
     MessagesFound {
         request: u64,
         results: Vec<WireFoundMessage>,
+    },
+    /// The state of a call now.
+    Call {
+        call: WireCall,
     },
 }
 
@@ -771,7 +881,10 @@ pub enum WireEvent {
 pub struct WireFoundMessage {
     pub conversation_id: String,
     pub message_id: String,
-    pub sender: String,
+    /// The same id as [`WireMessage::sender_id`]. [`WireEvent::User`] has
+    /// the name. Absent for a message of this account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
     pub outbound: bool,
     /// Unix seconds when the message was sent. Zero when unknown.
     pub sent_at: i64,
@@ -784,6 +897,79 @@ impl fmt::Debug for WireFoundMessage {
         f.debug_struct("WireFoundMessage")
             .field("outbound", &self.outbound)
             .finish_non_exhaustive()
+    }
+}
+
+/// The state of one call. A wire copy of `CallUpdate`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireCall {
+    pub call: u64,
+    pub conversation_id: String,
+    pub title: String,
+    pub outbound: bool,
+    pub video: bool,
+    pub phase: WireCallPhase,
+    pub muted: bool,
+    pub camera: bool,
+    pub peer_muted: bool,
+    pub peer_camera: bool,
+    pub video_asked: bool,
+    /// A device of the other person rings.
+    pub rings: bool,
+}
+
+impl fmt::Debug for WireCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WireCall({}, {:?})", self.call, self.phase)
+    }
+}
+
+/// A wire copy of `CallPhase` and `CallEnd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireCallPhase {
+    Ringing,
+    Calling,
+    Connecting,
+    Active,
+    HungUp,
+    Declined,
+    Missed,
+    NoAnswer,
+    Elsewhere,
+    Failed,
+}
+
+/// One piece of call media. `Debug` shows its size only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WireCallMedia {
+    /// 16 kHz mono sound, 16 bits for each sample, little endian.
+    Audio {
+        #[serde(with = "base64_bytes")]
+        pcm: Vec<u8>,
+    },
+    /// One H.264 access unit in Annex B form.
+    Video {
+        #[serde(with = "base64_bytes")]
+        data: Vec<u8>,
+        timestamp: u32,
+        keyframe: bool,
+        /// Quarter turns clockwise that make the picture upright, 0 to 3.
+        orientation: u8,
+    },
+    /// The receiver needs a keyframe of this side's camera.
+    KeyframeNeeded,
+}
+
+impl fmt::Debug for WireCallMedia {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Audio { pcm } => write!(f, "WireCallMedia(audio, {} bytes)", pcm.len()),
+            Self::Video { data, .. } => write!(f, "WireCallMedia(video, {} bytes)", data.len()),
+            Self::KeyframeNeeded => f.write_str("WireCallMedia(keyframe needed)"),
+        }
     }
 }
 
@@ -807,6 +993,7 @@ impl WireEvent {
             Self::AccountEnded => "account_ended",
             Self::ConversationUpsert { .. } => "conversation_upsert",
             Self::ConversationRemoved { .. } => "conversation_removed",
+            Self::ConversationMoved { .. } => "conversation_moved",
             Self::MessageReceived { .. } => "message_received",
             Self::MessageReplaced { .. } => "message_replaced",
             Self::MessageBody { .. } => "message_body",
@@ -829,8 +1016,10 @@ impl WireEvent {
             Self::FileReady { .. } => "file_ready",
             Self::FileFailed { .. } => "file_failed",
             Self::Avatar { .. } => "avatar",
+            Self::User { .. } => "person",
             Self::Reactions { .. } => "reactions",
             Self::MessagesFound { .. } => "messages_found",
+            Self::Call { .. } => "call",
         }
     }
 }
@@ -855,7 +1044,6 @@ mod tests {
         WireMessage {
             conversation_id: CHAT.into(),
             id: "m1".into(),
-            sender: "Ana".into(),
             body: BODY.into(),
             outbound: false,
             delivery: WireDelivery::Sent,
@@ -870,6 +1058,8 @@ mod tests {
             reply_to: None,
             mentions: Vec::new(),
             link_preview: None,
+            sender_id: Some("Ana".into()),
+            mentions_me: false,
         }
     }
 
@@ -916,7 +1106,7 @@ mod tests {
         );
     }
 
-    /// The lines of wire version 16: a search command and its answer. A
+    /// The lines of wire version 23: a search command and its answer. A
     /// search of every chat has no chat key. `Debug` shows no query, no
     /// sender, and no text.
     #[test]
@@ -960,7 +1150,7 @@ mod tests {
                 results: vec![WireFoundMessage {
                     conversation_id: CHAT.into(),
                     message_id: "m1".into(),
-                    sender: "Ana".into(),
+                    sender_id: Some("Ana".into()),
                     outbound: false,
                     sent_at: 1_790_000_000,
                     text: BODY.into(),
@@ -978,7 +1168,7 @@ mod tests {
 
     /// The lines of wire version 9. A video crosses as a handle with its
     /// length and its size. A message with no video has no key for it, and
-    /// a clip that is not a video message has no `note` key. The download
+    /// a clip that is not a video message or a GIF has no key for that. The download
     /// request and both answers read back. `Debug` shows no path.
     #[test]
     fn a_video_and_its_download_lines_survive_the_wire() {
@@ -990,6 +1180,7 @@ mod tests {
             height: 360,
             file_id: 7,
             note: false,
+            gif: false,
         });
         let text = serde_json::to_string(&with_video).expect("encode");
         assert!(
@@ -1010,6 +1201,14 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<WireMessage>(&text).expect("decode"),
             note
+        );
+        let mut gif = with_video.clone();
+        gif.video = gif.video.map(|video| WireVideo { gif: true, ..video });
+        let text = serde_json::to_string(&gif).expect("encode");
+        assert!(text.contains(r#""gif":true"#), "{text}");
+        assert_eq!(
+            serde_json::from_str::<WireMessage>(&text).expect("decode"),
+            gif
         );
         let plain = serde_json::to_string(&message()).expect("encode");
         assert!(!plain.contains("video"), "{plain}");
@@ -1247,6 +1446,54 @@ mod tests {
         assert!(!plain.contains("photo"), "{plain}");
         let debug = format!("{:?}", with_photo.photo);
         assert!(!debug.contains("82"), "{debug}");
+    }
+
+    #[test]
+    fn call_lines_survive_the_wire_and_show_no_user_data() {
+        let call = HelperLine::Event {
+            protocol: WireProtocol::WhatsApp,
+            event: WireEvent::Call {
+                call: WireCall {
+                    call: 3,
+                    conversation_id: CHAT.into(),
+                    title: "Ana".into(),
+                    outbound: false,
+                    video: true,
+                    phase: WireCallPhase::Ringing,
+                    muted: false,
+                    camera: false,
+                    peer_muted: false,
+                    peer_camera: true,
+                    video_asked: false,
+                    rings: false,
+                },
+            },
+        };
+        let picture = HelperLine::CallMedia {
+            call: 3,
+            media: WireCallMedia::Video {
+                data: vec![0, 0, 0, 1, 0x65, 0xff],
+                timestamp: u32::MAX,
+                keyframe: true,
+                orientation: 3,
+            },
+        };
+        for line in [call, picture] {
+            let text = encode(&line).expect("encode");
+            assert_eq!(decode::<HelperLine>(text.trim_end()).expect("decode"), line);
+            let shown = format!("{line:?}");
+            assert!(!shown.contains(CHAT) && !shown.contains("Ana"), "{shown}");
+        }
+        for media in [
+            WireCallMedia::Audio {
+                pcm: vec![1, 0, 255, 127],
+            },
+            WireCallMedia::KeyframeNeeded,
+        ] {
+            let line = AppLine::CallMedia { call: 3, media };
+            let text = encode(&line).expect("encode");
+            assert_eq!(decode::<AppLine>(text.trim_end()).expect("decode"), line);
+        }
     }
 
     #[test]

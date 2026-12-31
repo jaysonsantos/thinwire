@@ -20,11 +20,12 @@ use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{Client, ClientError, Jid, RunCompletionReason};
 
+use super::calls::{CallFuture, CallWires, Offer};
 use super::inbox::TargetRef;
 use super::inbox::{
-    Document, HistoryChat, LINK_THUMBNAIL_BYTES, Link, ME, MEDIA_MAX_BYTES, MediaClass, MediaRef,
-    Mute, PHOTO_LABEL, Quote, STICKER_DOWNLOAD_MAX, Sticker, THUMBNAIL_MAX_BYTES, Video, Voice,
-    WaContact, WaMessage, WaReaction,
+    Document, GIF_LABEL, HistoryChat, LINK_THUMBNAIL_BYTES, Link, ME, MEDIA_MAX_BYTES, MediaClass,
+    MediaRef, Mute, PHOTO_LABEL, Quote, STICKER_DOWNLOAD_MAX, Sticker, THUMBNAIL_MAX_BYTES, Video,
+    Voice, WaContact, WaMessage, WaReaction,
 };
 use super::link::{Callbacks, LinkBackend, StartError, Started};
 use super::path::{
@@ -33,7 +34,8 @@ use super::path::{
 };
 use super::session::{
     ActionFuture, DownloadFuture, HistoryAsk, LinkEvent, MediaSendFuture, NamesFuture, PhoneFuture,
-    SendFailure, SendFuture, SentMedia, SubjectFuture, VideoFuture, WhatsAppSender,
+    PictureAnswer, PictureFuture, SendFailure, SendFuture, SentMedia, SubjectFuture, VideoFuture,
+    WhatsAppSender,
 };
 use thinwire_protocol::RedactedPairingSecret;
 
@@ -224,6 +226,10 @@ const INBOX_EVENTS: &[EventKind] = &[
     EventKind::MarkChatAsReadUpdate,
     EventKind::ContactUpdate,
     EventKind::ContactRemoved,
+    EventKind::PictureUpdate,
+    EventKind::IncomingCall,
+    EventKind::MissedCall,
+    EventKind::CallEndedElsewhere,
 ];
 
 async fn build_bot(
@@ -234,11 +240,19 @@ async fn build_bot(
     let mut builder = Bot::builder()
         .with_backend(backend)
         .with_device_props(device_props())
-        .on_event_for(INBOX_EVENTS, move |event, _client| {
+        .on_event_for(INBOX_EVENTS, move |event, client| {
             let callbacks = callbacks.clone();
             async move {
-                if let Some(link_event) = map_event(&event) {
+                let own: Vec<String> = [client.pn(), client.lid()]
+                    .into_iter()
+                    .flatten()
+                    .map(|jid| jid.to_non_ad().to_string())
+                    .collect();
+                if let Some(link_event) = map_event(&event, &own) {
                     callbacks.send(link_event);
+                }
+                if let Some(news) = super::live_call::news_of(&event) {
+                    callbacks.send(LinkEvent::Call(news));
                 }
                 if let Some(reactions) = map_reactions(&event) {
                     callbacks.send(LinkEvent::Reactions(reactions));
@@ -263,7 +277,9 @@ fn device_props() -> DevicePropsOverride {
     DevicePropsOverride::new().with_os(DEVICE_NAME)
 }
 
-fn map_event(event: &Event) -> Option<LinkEvent> {
+/// The event for the link. `own` has the JIDs of this account: its phone JID
+/// and its LID, with no device part.
+fn map_event(event: &Event, own: &[String]) -> Option<LinkEvent> {
     Some(match event {
         Event::PairingQrCode(qr) => LinkEvent::Qr(RedactedPairingSecret::new(qr.code.clone())),
         Event::PairingCode(code) => {
@@ -325,6 +341,7 @@ fn map_event(event: &Event) -> Option<LinkEvent> {
                 .filter_map(|inbound| {
                     let info = &inbound.info;
                     Some(WaMessage {
+                        lost_media: lost_media(&inbound.message),
                         chat_jid: info.source.chat.to_string(),
                         id: info.id.to_string(),
                         from_me: info.source.is_from_me,
@@ -346,6 +363,7 @@ fn map_event(event: &Event) -> Option<LinkEvent> {
                         quote: quote_of(&inbound.message),
                         mentions: mentions_of(&inbound.message),
                         link: link_of(&inbound.message),
+                        mentions_me: !info.source.is_from_me && mentions_own(&inbound.message, own),
                     })
                 })
                 .collect(),
@@ -359,6 +377,10 @@ fn map_event(event: &Event) -> Option<LinkEvent> {
             lid: None,
             phone: None,
         }]),
+        Event::PictureUpdate(update) => LinkEvent::Picture {
+            jid: update.jid.to_non_ad().to_string(),
+            removed: update.removed,
+        },
         _ => return None,
     })
 }
@@ -456,7 +478,9 @@ fn map_history_message(chat_jid: &str, info: &wa::WebMessageInfo) -> Option<WaMe
         .clone()
         .or_else(|| info.participant.clone())
         .or_else(|| (!from_me).then(|| chat_jid.to_string()));
+    let message = info.message.as_option()?;
     Some(WaMessage {
+        lost_media: lost_media(message),
         chat_jid: chat_jid.to_string(),
         id: key.id.clone()?,
         from_me,
@@ -481,7 +505,26 @@ fn map_history_message(chat_jid: &str, info: &wa::WebMessageInfo) -> Option<WaMe
             .map(mentions_of)
             .unwrap_or_default(),
         link: info.message.as_option().and_then(link_of),
+        mentions_me: false,
     })
+}
+
+/// `true` when `message` has media that the cache keeps no reference
+/// for: a view-once file, or a file larger than the helper keeps.
+fn lost_media(message: &wa::Message) -> bool {
+    let base = message.get_base_message();
+    let has_media = base.image_message.is_set()
+        || base.video_message.is_set()
+        || base.ptv_message.is_set()
+        || base.audio_message.is_set()
+        || base.document_message.is_set()
+        || base.sticker_message.is_set()
+        || base.lottie_sticker_message.is_set();
+    let kept = picture_of(message).is_some()
+        || voice_of(message).is_some()
+        || video_of(message).is_some()
+        || document_of(message).is_some_and(|document| document.media.is_some());
+    has_media && !kept
 }
 
 /// The id of the message that `message` replies to.
@@ -504,10 +547,7 @@ fn quote_of(message: &wa::Message) -> Option<Quote> {
             .participant
             .as_deref()
             .and_then(non_empty)
-            .map(|jid| {
-                jid.parse::<Jid>()
-                    .map_or(jid, |parsed| parsed.to_non_ad().to_string())
-            }),
+            .map(|jid| without_device(&jid)),
         text: body_of(quoted)?,
     })
 }
@@ -549,6 +589,26 @@ fn link_of(message: &wa::Message) -> Option<Link> {
         thumbnail,
         video: text.preview_type == Some(PreviewType::VIDEO),
     })
+}
+
+/// `jid` with no device part. A text that is no JID stays as it is.
+fn without_device(jid: &str) -> String {
+    jid.parse::<Jid>()
+        .map_or_else(|_| jid.to_owned(), |parsed| parsed.to_non_ad().to_string())
+}
+
+/// `message` mentions this account, or replies to a message of it (#503).
+/// `own` is the same list as in [`map_event`].
+fn mentions_own(message: &wa::Message, own: &[String]) -> bool {
+    let is_own = |jid: &str| own.contains(&without_device(jid.trim()));
+    let replied = message.context_info().is_some_and(|context| {
+        context
+            .stanza_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+            && context.participant.as_deref().is_some_and(is_own)
+    });
+    replied || mentions_of(message).iter().any(|jid| is_own(jid))
 }
 
 /// The JIDs that `message` mentions. An empty or repeated JID is left out.
@@ -615,7 +675,7 @@ fn map_reactions(event: &Event) -> Option<Vec<WaReaction>> {
 /// The download reference of an encrypted media file. `None` when the
 /// message has no path, no key of 32 bytes, or no hashes of 32 bytes: such
 /// a file does not download.
-fn media_ref(class: MediaClass, media: &dyn Downloadable) -> Option<MediaRef> {
+fn media_ref(class: MediaClass, media: &dyn Downloadable, mime: Option<&str>) -> Option<MediaRef> {
     const HASH: usize = 32;
     let direct_path = media.direct_path().filter(|path| !path.is_empty())?;
     let media_key = media.media_key().filter(|key| key.len() == HASH)?;
@@ -628,6 +688,7 @@ fn media_ref(class: MediaClass, media: &dyn Downloadable) -> Option<MediaRef> {
         file_sha256: file_sha256.to_vec(),
         file_enc_sha256: file_enc_sha256.to_vec(),
         file_length: media.file_length().unwrap_or(0),
+        mime: mime.unwrap_or_default().to_owned(),
     })
 }
 
@@ -656,7 +717,7 @@ fn sticker_of(message: &wa::Message) -> Option<Sticker> {
     Some(Sticker {
         width: sticker.width.unwrap_or(0),
         height: sticker.height.unwrap_or(0),
-        media: media_ref(MediaClass::Sticker, sticker)?,
+        media: media_ref(MediaClass::Sticker, sticker, sticker.mimetype.as_deref())?,
         photo: false,
     })
 }
@@ -682,7 +743,7 @@ fn photo_of(message: &wa::Message) -> Option<Sticker> {
     Some(Sticker {
         width: image.width.unwrap_or(0),
         height: image.height.unwrap_or(0),
-        media: media_ref(MediaClass::Image, image)?,
+        media: media_ref(MediaClass::Image, image, image.mimetype.as_deref())?,
         photo: true,
     })
 }
@@ -702,7 +763,7 @@ fn voice_of(message: &wa::Message) -> Option<Voice> {
     }
     Some(Voice {
         seconds: audio.seconds.unwrap_or(0),
-        media: media_ref(MediaClass::Audio, audio)?,
+        media: media_ref(MediaClass::Audio, audio, audio.mimetype.as_deref())?,
     })
 }
 
@@ -731,8 +792,9 @@ fn video_of(message: &wa::Message) -> Option<Video> {
         seconds: video.seconds.unwrap_or(0),
         width: video.width.unwrap_or(0),
         height: video.height.unwrap_or(0),
-        media: media_ref(MediaClass::Video, video)?,
+        media: media_ref(MediaClass::Video, video, video.mimetype.as_deref())?,
         note,
+        gif: !note && video.gif_playback == Some(true),
         thumbnail: video
             .jpeg_thumbnail
             .clone()
@@ -750,7 +812,7 @@ fn document_of(message: &wa::Message) -> Option<Document> {
             document.file_length,
             thinwire_protocol::voice_files::DOCUMENT_MAX_BYTES as u64,
         ))
-    .then(|| media_ref(MediaClass::Document, document))
+    .then(|| media_ref(MediaClass::Document, document, document.mimetype.as_deref()))
     .flatten();
     Some(Document {
         name: document
@@ -778,7 +840,7 @@ fn body_of(message: &wa::Message) -> Option<String> {
         .as_option()
         .is_some_and(|video| video.gif_playback == Some(true))
     {
-        "[GIF]"
+        GIF_LABEL
     } else if base.video_message.is_set() {
         "[video]"
     } else if base.ptv_message.is_set() {
@@ -804,6 +866,130 @@ fn body_of(message: &wa::Message) -> Option<String> {
         return None;
     };
     Some(label.to_string())
+}
+
+/// The rows that are only a label. A label row with no media that the
+/// cache keeps (a contact, a place, a view-once file, a file larger than
+/// the helper keeps) does not forward: its text is not the message.
+const LABELS: [&str; 9] = [
+    PHOTO_LABEL,
+    GIF_LABEL,
+    "[video]",
+    "[video message]",
+    "[voice message]",
+    "[audio]",
+    "[sticker]",
+    "[contact]",
+    "[location]",
+];
+
+/// The caption of a media row: its body, when the body is not the label
+/// that the helper gave a media message with no caption.
+fn caption_of(body: &str, label: &str) -> Option<String> {
+    let body = body.trim();
+    (!body.is_empty() && body != label && !LABELS.contains(&body)).then(|| body.to_owned())
+}
+
+/// The MIME type of a file: the type that the message gave, else the
+/// common type of its kind.
+fn mime_of(media: &MediaRef, fallback: &str) -> String {
+    if media.mime.is_empty() {
+        fallback.to_owned()
+    } else {
+        media.mime.clone()
+    }
+}
+
+/// The message to forward, made again from a cached row: the text, or the
+/// media with its download reference and its caption. whatsapp-rust marks
+/// it as forwarded and sends the file from the same place on the server.
+/// `None`: the cache does not keep what the message was.
+fn forward_source(message: &WaMessage) -> Option<wa::Message> {
+    use whatsapp_rust::waproto::protobuf::MessageField;
+    if message.lost_media {
+        return None;
+    }
+    let body = message.body.as_str();
+    let mut out = wa::Message::default();
+    // The proto structs are non-exhaustive: set the fields one by one.
+    macro_rules! file {
+        ($proto:ident, $media:expr, $mime:expr) => {{
+            let media: &MediaRef = $media;
+            $proto.mimetype = Some(mime_of(media, $mime));
+            $proto.direct_path = Some(media.direct_path.clone());
+            $proto.media_key = Some(media.media_key.clone());
+            $proto.file_sha256 = Some(media.file_sha256.clone());
+            $proto.file_enc_sha256 = Some(media.file_enc_sha256.clone());
+            $proto.file_length = (media.file_length > 0).then_some(media.file_length);
+        }};
+    }
+    if let Some(video) = &message.video {
+        let mut clip = wa::message::VideoMessage::default();
+        file!(clip, &video.media, "video/mp4");
+        clip.seconds = (video.seconds > 0).then_some(video.seconds);
+        clip.width = (video.width > 0).then_some(video.width);
+        clip.height = (video.height > 0).then_some(video.height);
+        clip.jpeg_thumbnail.clone_from(&video.thumbnail);
+        if video.note {
+            out.ptv_message = MessageField::some(clip);
+        } else {
+            let gif = video.gif || body == GIF_LABEL;
+            clip.gif_playback = gif.then_some(true);
+            clip.caption = caption_of(body, if gif { GIF_LABEL } else { "[video]" });
+            out.video_message = MessageField::some(clip);
+        }
+    } else if let Some(picture) = &message.sticker {
+        if picture.photo {
+            let mut image = wa::message::ImageMessage::default();
+            file!(image, &picture.media, "image/jpeg");
+            image.width = (picture.width > 0).then_some(picture.width);
+            image.height = (picture.height > 0).then_some(picture.height);
+            image.caption = caption_of(body, PHOTO_LABEL);
+            out.image_message = MessageField::some(image);
+        } else {
+            let mut sticker = wa::message::StickerMessage::default();
+            file!(sticker, &picture.media, "image/webp");
+            sticker.width = (picture.width > 0).then_some(picture.width);
+            sticker.height = (picture.height > 0).then_some(picture.height);
+            out.sticker_message = MessageField::some(sticker);
+        }
+    } else if let Some(voice) = &message.voice {
+        let mut audio = wa::message::AudioMessage::default();
+        let note = body == "[voice message]";
+        file!(
+            audio,
+            &voice.media,
+            if note {
+                "audio/ogg; codecs=opus"
+            } else {
+                "audio/mpeg"
+            }
+        );
+        audio.seconds = (voice.seconds > 0).then_some(voice.seconds);
+        audio.ptt = note.then_some(true);
+        out.audio_message = MessageField::some(audio);
+    } else if let Some(document) = &message.document {
+        let media = document.media.as_ref()?;
+        let mut file = wa::message::DocumentMessage::default();
+        file!(file, media, "application/octet-stream");
+        if !document.mime.is_empty() {
+            file.mimetype = Some(document.mime.clone());
+        }
+        let name = document.name.trim();
+        if !name.is_empty() {
+            file.file_name = Some(name.to_owned());
+            file.title = Some(name.to_owned());
+        }
+        file.caption = caption_of(body, document.label());
+        out.document_message = MessageField::some(file);
+    } else {
+        let text = body.trim();
+        if text.is_empty() || LABELS.contains(&text) {
+            return None;
+        }
+        return Some(wa::Message::text(text));
+    }
+    Some(out)
 }
 
 fn non_empty(value: &str) -> Option<String> {
@@ -888,7 +1074,47 @@ struct LiveSender {
 /// The largest profile picture the helper reads. A preview is far less.
 const PICTURE_MAX_BYTES: usize = 1024 * 1024;
 
+/// The address of a one-to-one chat for WhatsApp. An account that moved to
+/// LIDs has its chats, also the old ones, under the LID. Another account has
+/// them under the phone JID. `other` is the other JID of `jid`: with none,
+/// and for a group, `jid` stays.
+fn chat_address(jid: Jid, migrated: bool, other: Option<Jid>) -> Jid {
+    match other {
+        Some(other) if (migrated && jid.is_pn()) || (!migrated && jid.is_lid()) => other,
+        _ => jid,
+    }
+}
+
 impl LiveSender {
+    /// The phone JID of a LID, or the LID of a phone JID.
+    async fn paired(&self, jid: &Jid) -> Option<Jid> {
+        let entry = self.client.get_lid_pn_entry(jid).await.ok()??;
+        let (user, server) = if jid.is_lid() {
+            (entry.phone_number.trim(), "s.whatsapp.net")
+        } else {
+            (entry.lid.trim(), "lid")
+        };
+        (!user.is_empty())
+            .then(|| format!("{user}@{server}").parse().ok())
+            .flatten()
+    }
+
+    /// The address that WhatsApp has for the chat `jid` of the inbox. The
+    /// inbox names a chat by its LID, also when the account did not move.
+    async fn address(&self, jid: &str) -> Option<Jid> {
+        let jid: Jid = jid.parse().ok()?;
+        if !jid.is_lid() && !jid.is_pn() {
+            return Some(jid);
+        }
+        let migrated = self.client.is_lid_migrated().await;
+        let other = if migrated == jid.is_lid() {
+            None
+        } else {
+            self.paired(&jid).await
+        };
+        Some(chat_address(jid, migrated, other))
+    }
+
     /// The address of a cached message. A group message of another person
     /// needs its sender.
     fn reference<'a>(
@@ -902,6 +1128,23 @@ impl LiveSender {
 }
 
 impl WhatsAppSender for LiveSender {
+    fn start_call<'a>(&'a self, jid: &'a str, video: bool, wires: CallWires) -> CallFuture<'a> {
+        Box::pin(super::live_call::start(&self.client, jid, video, wires))
+    }
+
+    fn answer_call<'a>(
+        &'a self,
+        offer: &'a Offer,
+        camera: bool,
+        wires: CallWires,
+    ) -> CallFuture<'a> {
+        Box::pin(super::live_call::answer(&self.client, offer, camera, wires))
+    }
+
+    fn reject_call<'a>(&'a self, offer: &'a Offer) -> ActionFuture<'a> {
+        Box::pin(super::live_call::reject(&self.client, offer))
+    }
+
     fn send_reply<'a>(
         &'a self,
         chat_jid: &'a str,
@@ -909,7 +1152,7 @@ impl WhatsAppSender for LiveSender {
         quote: &'a TargetRef,
     ) -> SendFuture<'a> {
         Box::pin(async move {
-            let jid: Jid = chat_jid.parse().map_err(|_| SendFailure::Rejected)?;
+            let jid = self.address(chat_jid).await.ok_or(SendFailure::Rejected)?;
             // The quote names who wrote the message: this account, the sender
             // in a group, or the other person of a direct chat.
             let author = if quote.from_me {
@@ -938,7 +1181,7 @@ impl WhatsAppSender for LiveSender {
         emoji: &'a str,
     ) -> ActionFuture<'a> {
         Box::pin(async move {
-            let chat: Jid = chat_jid.parse().map_err(|_| ())?;
+            let chat = self.address(chat_jid).await.ok_or(())?;
             let sender: Option<Jid> = target
                 .sender_jid
                 .as_deref()
@@ -954,7 +1197,7 @@ impl WhatsAppSender for LiveSender {
 
     fn revoke<'a>(&'a self, chat_jid: &'a str, target: &'a TargetRef) -> ActionFuture<'a> {
         Box::pin(async move {
-            let chat: Jid = chat_jid.parse().map_err(|_| ())?;
+            let chat = self.address(chat_jid).await.ok_or(())?;
             let sender: Option<Jid> = target
                 .sender_jid
                 .as_deref()
@@ -970,7 +1213,7 @@ impl WhatsAppSender for LiveSender {
 
     fn delete_for_me<'a>(&'a self, chat_jid: &'a str, target: &'a TargetRef) -> ActionFuture<'a> {
         Box::pin(async move {
-            let chat: Jid = chat_jid.parse().map_err(|_| ())?;
+            let chat = self.address(chat_jid).await.ok_or(())?;
             let sender: Option<Jid> = target
                 .sender_jid
                 .as_deref()
@@ -981,6 +1224,18 @@ impl WhatsAppSender for LiveSender {
                 .delete_message_for_me(&reference, true, Some(target.timestamp))
                 .await
                 .map_err(|_| ())
+        })
+    }
+
+    fn forward<'a>(&'a self, chat_jid: &'a str, message: &'a WaMessage) -> SendFuture<'a> {
+        Box::pin(async move {
+            let jid = self.address(chat_jid).await.ok_or(SendFailure::Rejected)?;
+            let source = forward_source(message).ok_or(SendFailure::Rejected)?;
+            self.client
+                .forward_message(jid, &source)
+                .await
+                .map(|sent| sent.message_id.to_string())
+                .map_err(|error| classify_send_error(&error))
         })
     }
 
@@ -1018,12 +1273,35 @@ impl WhatsAppSender for LiveSender {
         })
     }
 
-    fn phone_of<'a>(&'a self, lid: &'a str) -> PhoneFuture<'a> {
+    fn group_phones<'a>(&'a self, jid: &'a str) -> NamesFuture<'a> {
         Box::pin(async move {
-            let jid: Jid = lid.parse().ok()?;
-            let entry = self.client.get_lid_pn_entry(&jid).await.ok()??;
-            let phone = entry.phone_number.trim();
-            (!phone.is_empty()).then(|| format!("{phone}@s.whatsapp.net"))
+            let jid: Jid = jid.parse().map_err(|_| ())?;
+            let group = self
+                .client
+                .groups()
+                .fetch_metadata(&jid)
+                .await
+                .map_err(|_| ())?;
+            Ok(group
+                .participants
+                .into_iter()
+                .filter_map(|member| {
+                    // One of the two JIDs is the LID, by the group mode.
+                    let (lid, phone) = match (member.lid, member.phone_number) {
+                        (_, Some(phone)) => (member.jid, phone),
+                        (Some(lid), None) => (lid, member.jid),
+                        (None, None) => return None,
+                    };
+                    Some((lid.to_non_ad().to_string(), phone.to_non_ad().to_string()))
+                })
+                .collect())
+        })
+    }
+
+    fn other_jid<'a>(&'a self, jid: &'a str) -> PhoneFuture<'a> {
+        Box::pin(async move {
+            let jid: Jid = jid.parse().ok()?;
+            self.paired(&jid).await.map(|other| other.to_string())
         })
     }
 
@@ -1033,7 +1311,7 @@ impl WhatsAppSender for LiveSender {
 
     fn request_history<'a>(&'a self, ask: &'a HistoryAsk<'a>) -> ActionFuture<'a> {
         Box::pin(async move {
-            let chat: Jid = ask.chat_jid.parse().map_err(|_| ())?;
+            let chat = self.address(ask.chat_jid).await.ok_or(())?;
             let request_id = whatsapp_rust::MessageId::new(ask.request_id).map_err(|_| ())?;
             self.client
                 .fetch_message_history_with_id(
@@ -1050,7 +1328,7 @@ impl WhatsAppSender for LiveSender {
         })
     }
 
-    fn profile_picture<'a>(&'a self, jid: &'a str) -> DownloadFuture<'a> {
+    fn profile_picture<'a>(&'a self, jid: &'a str, known: Option<&'a str>) -> PictureFuture<'a> {
         use whatsapp_rust::wacore::iq::contacts::ProfilePictureLookup;
         use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
         Box::pin(async move {
@@ -1063,14 +1341,21 @@ impl WhatsAppSender for LiveSender {
             let lookup = self
                 .client
                 .pictures()
-                .lookup(ProfilePictureRequest::new(
-                    target,
-                    ProfilePictureType::Preview,
-                ))
+                .lookup(
+                    ProfilePictureRequest::new(target, ProfilePictureType::Preview)
+                        .existing_id(known),
+                )
                 .await
                 .map_err(|_| ())?;
-            let ProfilePictureLookup::Found(picture) = lookup else {
-                return Err(());
+            let picture = match lookup {
+                ProfilePictureLookup::Found(picture) => picture,
+                ProfilePictureLookup::Unchanged if known.is_some() => {
+                    return Ok(PictureAnswer::Unchanged);
+                }
+                ProfilePictureLookup::NotFound | ProfilePictureLookup::NotAuthorized => {
+                    return Ok(PictureAnswer::Gone);
+                }
+                _ => return Err(()),
             };
             // The URL holds a signed token. It stays out of the log.
             let response = self
@@ -1085,13 +1370,16 @@ impl WhatsAppSender for LiveSender {
             {
                 return Err(());
             }
-            Ok(response.body)
+            Ok(PictureAnswer::Found {
+                id: picture.id,
+                bytes: response.body,
+            })
         })
     }
 
     fn send_text<'a>(&'a self, chat_jid: &'a str, body: &'a str) -> SendFuture<'a> {
         Box::pin(async move {
-            let jid: Jid = chat_jid.parse().map_err(|_| SendFailure::Rejected)?;
+            let jid = self.address(chat_jid).await.ok_or(SendFailure::Rejected)?;
             self.client
                 .send_message(jid, wa::Message::text(body))
                 .await
@@ -1109,7 +1397,7 @@ impl WhatsAppSender for LiveSender {
         Box::pin(async move {
             use whatsapp_rust::download::MediaType;
             use whatsapp_rust::waproto::protobuf::MessageField;
-            let jid: Jid = chat_jid.parse().map_err(|_| SendFailure::Rejected)?;
+            let jid = self.address(chat_jid).await.ok_or(SendFailure::Rejected)?;
             // An error can hold the path. It stays out of the log.
             let size = tokio::fs::metadata(&file.path)
                 .await
@@ -1140,6 +1428,7 @@ impl WhatsAppSender for LiveSender {
                 file_sha256: upload.file_sha256.to_vec(),
                 file_enc_sha256: upload.file_enc_sha256.to_vec(),
                 file_length: upload.file_length,
+                mime: file.mime().to_string(),
             };
             let (sticker, video) = match file.kind {
                 thinwire_protocol::MediaKind::Photo => (
@@ -1163,6 +1452,7 @@ impl WhatsAppSender for LiveSender {
                         height: 0,
                         media: reference(MediaClass::Video),
                         note: false,
+                        gif: false,
                         thumbnail: None,
                     }),
                 ),
@@ -1403,6 +1693,55 @@ mod tests {
         assert!(link_of(&plain).is_none());
     }
 
+    /// #503: a mention can have the phone JID or the LID of this account,
+    /// with or without a device part.
+    #[test]
+    fn a_mention_of_this_account_and_a_reply_to_it_are_found() {
+        use whatsapp_rust::waproto::protobuf::MessageField;
+
+        let own = [
+            "5511999990000@s.whatsapp.net".to_owned(),
+            "223853863252019@lid".to_owned(),
+        ];
+        let with = |edit: &dyn Fn(&mut wa::ContextInfo)| {
+            let mut context = wa::ContextInfo::default();
+            edit(&mut context);
+            let mut text = wa::message::ExtendedTextMessage::default();
+            text.text = Some("hi".into());
+            text.context_info = MessageField::some(context);
+            let mut message = wa::Message::default();
+            message.extended_text_message = MessageField::some(text);
+            message
+        };
+        let mention = |jid: &str| {
+            let jid = jid.to_owned();
+            with(&move |context| context.mentioned_jid = vec!["1@lid".into(), jid.clone()])
+        };
+        assert!(mentions_own(&mention("5511999990000@s.whatsapp.net"), &own));
+        assert!(mentions_own(&mention("223853863252019@lid"), &own));
+        assert!(mentions_own(&mention("223853863252019:7@lid"), &own));
+        assert!(!mentions_own(
+            &mention("223853863252019@s.whatsapp.net"),
+            &own
+        ));
+        assert!(!mentions_own(&mention("2@lid"), &own));
+        assert!(!mentions_own(&mention("2@lid"), &[]), "own JIDs not known");
+
+        let reply = |author: &str| {
+            let author = author.to_owned();
+            with(&move |context| {
+                context.stanza_id = Some("3EB0OLD".into());
+                context.participant = Some(author.clone());
+            })
+        };
+        assert!(mentions_own(&reply("5511999990000:3@s.whatsapp.net"), &own));
+        assert!(mentions_own(&reply("223853863252019@lid"), &own));
+        assert!(!mentions_own(&reply("2@lid"), &own));
+        let mut plain = wa::Message::default();
+        plain.conversation = Some("@223853863252019".into());
+        assert!(!mentions_own(&plain, &own));
+    }
+
     #[test]
     fn a_reply_keeps_the_sender_and_the_text_of_its_quote() {
         use whatsapp_rust::waproto::protobuf::MessageField;
@@ -1497,6 +1836,21 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_address_follows_the_move_to_lids() {
+        let jid = |value: &str| value.parse::<Jid>().expect("a jid");
+        let lid = || jid("223853863252019@lid");
+        let phone = || jid("12125550142@s.whatsapp.net");
+        assert_eq!(chat_address(phone(), true, Some(lid())), lid());
+        assert_eq!(chat_address(lid(), true, Some(phone())), lid());
+        assert_eq!(chat_address(lid(), false, Some(phone())), phone());
+        assert_eq!(chat_address(phone(), false, Some(lid())), phone());
+        // No known pair: the JID of the inbox is the best address.
+        assert_eq!(chat_address(phone(), true, None), phone());
+        let group = || jid("120363000000000010@g.us");
+        assert_eq!(chat_address(group(), true, None), group());
+    }
+
+    #[test]
     fn send_errors_map_to_failure_classes_without_text() {
         assert_eq!(
             classify_send_error(&SendError::Client(ClientError::NotConnected)),
@@ -1560,8 +1914,124 @@ mod tests {
         message
     }
 
+    /// The row that the cache keeps for `message`.
+    fn cached(message: wa::Message) -> WaMessage {
+        let mut info = wa::WebMessageInfo::default();
+        let mut key = wa::MessageKey::default();
+        key.id = Some("m1".into());
+        info.key = whatsapp_rust::waproto::protobuf::MessageField::some(key);
+        info.message = whatsapp_rust::waproto::protobuf::MessageField::some(message);
+        map_history_message("111@s.whatsapp.net", &info).expect("a row")
+    }
+
+    /// A forward of a cached video sends the same file: the reference, the
+    /// type, the length, the size, the thumbnail, and the caption. A label
+    /// is not a caption, and a GIF stays a GIF.
+    #[test]
+    fn a_forward_of_a_video_sends_the_same_file() {
+        let source = cached(video_message(video_with(|video| {
+            video.caption = Some("look".into());
+        })));
+        let out = forward_source(&source).expect("a forward");
+        let video = out.video_message.as_option().expect("a video");
+        assert_eq!(video.direct_path.as_deref(), Some("/v/t62/fixture.enc"));
+        assert_eq!(video.media_key.as_deref(), Some(&[7; 32][..]));
+        assert_eq!(video.file_sha256.as_deref(), Some(&[8; 32][..]));
+        assert_eq!(video.file_enc_sha256.as_deref(), Some(&[9; 32][..]));
+        assert_eq!(video.mimetype.as_deref(), Some("video/mp4"));
+        assert_eq!(video.file_length, Some(2_000_000));
+        assert_eq!(
+            (video.seconds, video.width, video.height),
+            (Some(12), Some(640), Some(360))
+        );
+        assert_eq!(
+            video.jpeg_thumbnail.as_deref(),
+            Some(&[0xFF, 0xD8, 0xFF, 0xD9][..])
+        );
+        assert_eq!(video.caption.as_deref(), Some("look"));
+        assert_eq!(video.gif_playback, None);
+
+        let plain = forward_source(&cached(video_message(video_with(|_| {})))).expect("a forward");
+        assert_eq!(
+            plain.video_message.as_option().expect("a video").caption,
+            None
+        );
+        let gif = forward_source(&cached(video_message(video_with(|video| {
+            video.gif_playback = Some(true);
+        }))))
+        .expect("a forward");
+        let gif = gif.video_message.as_option().expect("a video");
+        assert_eq!(
+            (gif.gif_playback, gif.caption.as_deref()),
+            (Some(true), None)
+        );
+
+        let mut note = wa::Message::default();
+        note.ptv_message = whatsapp_rust::waproto::protobuf::MessageField::some(video_with(|_| {}));
+        let note = forward_source(&cached(note)).expect("a forward");
+        assert!(note.ptv_message.is_set() && !note.video_message.is_set());
+    }
+
+    /// A photo, a voice note, a document, and a text forward as what they
+    /// were. A row that is only a label, such as a contact, does not.
+    #[test]
+    fn a_forward_keeps_the_kind_of_each_message() {
+        let mut image = wa::message::ImageMessage::default();
+        downloadable!(image);
+        image.mimetype = Some("image/png".into());
+        image.file_length = Some(1000);
+        let mut photo = wa::Message::default();
+        photo.image_message = whatsapp_rust::waproto::protobuf::MessageField::some(image);
+        let out = forward_source(&cached(photo)).expect("a forward");
+        let image = out.image_message.as_option().expect("a photo");
+        assert_eq!(image.mimetype.as_deref(), Some("image/png"));
+        assert_eq!(image.caption, None, "the label is not a caption");
+
+        let mut audio = wa::message::AudioMessage::default();
+        downloadable!(audio);
+        audio.ptt = Some(true);
+        audio.seconds = Some(4);
+        let mut voice = wa::Message::default();
+        voice.audio_message = whatsapp_rust::waproto::protobuf::MessageField::some(audio);
+        let out = forward_source(&cached(voice)).expect("a forward");
+        let audio = out.audio_message.as_option().expect("a voice note");
+        assert_eq!((audio.ptt, audio.seconds), (Some(true), Some(4)));
+        assert_eq!(audio.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
+
+        let mut file = wa::message::DocumentMessage::default();
+        downloadable!(file);
+        file.mimetype = Some("application/pdf".into());
+        file.file_name = Some("plan.pdf".into());
+        file.file_length = Some(5000);
+        let mut document = wa::Message::default();
+        document.document_message = whatsapp_rust::waproto::protobuf::MessageField::some(file);
+        let out = forward_source(&cached(document)).expect("a forward");
+        let file = out.document_message.as_option().expect("a document");
+        assert_eq!(file.file_name.as_deref(), Some("plan.pdf"));
+        assert_eq!(file.mimetype.as_deref(), Some("application/pdf"));
+        assert_eq!(file.caption, None, "the name is not a caption");
+
+        let out = forward_source(&cached(wa::Message::text("hi"))).expect("a forward");
+        assert_eq!(out.text_content(), Some("hi"));
+
+        // A video larger than the helper keeps, with a caption, does not
+        // go out as its caption only.
+        let huge = cached(video_message(video_with(|video| {
+            video.caption = Some("look".into());
+            video.file_length = Some(u64::MAX);
+        })));
+        assert_eq!(huge.body, "look");
+        assert!(forward_source(&huge).is_none());
+
+        let mut contact = wa::Message::default();
+        contact.contact_message = whatsapp_rust::waproto::protobuf::MessageField::some(
+            wa::message::ContactMessage::default(),
+        );
+        assert!(forward_source(&cached(contact)).is_none());
+    }
+
     /// A video message has a download reference, its length, its size, and
-    /// its thumbnail. A GIF is a normal clip with its own label. A caption
+    /// its thumbnail. A GIF is a clip with its own mark and label. A caption
     /// is the body.
     #[test]
     fn a_video_and_a_gif_are_clips() {
@@ -1582,7 +2052,9 @@ mod tests {
 
         let gif = video_message(video_with(|video| video.gif_playback = Some(true)));
         assert_eq!(body_of(&gif).as_deref(), Some("[GIF]"));
-        assert!(!video_of(&gif).expect("a clip").note);
+        let clip = video_of(&gif).expect("a clip");
+        assert!(clip.gif && !clip.note, "it plays in its row by itself");
+        assert!(!video.gif);
 
         let caption = video_message(video_with(|video| video.caption = Some("look".into())));
         assert_eq!(body_of(&caption).as_deref(), Some("look"));
@@ -1732,7 +2204,7 @@ mod tests {
         let mut sticker = wa::message::StickerMessage::default();
         downloadable!(sticker);
         sticker.file_length = Some(40_000);
-        let reference = media_ref(MediaClass::Sticker, &sticker).expect("a reference");
+        let reference = media_ref(MediaClass::Sticker, &sticker, None).expect("a reference");
         let params = download_params(&reference).expect("values");
         assert_eq!(params.direct_path(), Some("/v/t62/fixture.enc"));
         assert_eq!(params.media_key(), Some(&[7; 32][..]));

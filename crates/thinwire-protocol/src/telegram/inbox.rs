@@ -10,7 +10,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::adapter::{ChatMessage, ChatTopic, Conversation, Delivery, MessageTopic, ProtocolId};
+use super::status_text::OLDER_NOT_LOADED;
+use crate::adapter::{
+    ChatMessage, ChatTopic, Conversation, Delivery, MessageTopic, ProtocolId, User, UserId,
+};
 
 /// Page size passed to TDLib `loadChats` for the main list.
 pub(super) const MAIN_CHAT_LIMIT: i32 = 30;
@@ -53,6 +56,16 @@ pub(super) enum MessageParty {
     Chat(i64),
 }
 
+impl MessageParty {
+    /// The id of the person: the id of the chat with that user, or of the
+    /// chat that sends. A private chat has the id of its user in TDLib.
+    #[must_use]
+    pub(super) fn id(self) -> UserId {
+        let (Self::User(id) | Self::Chat(id)) = self;
+        UserId::new(conversation_id(id))
+    }
+}
+
 /// Plain-text view of a TDLib message. Media becomes a short label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct InboxMessage {
@@ -64,6 +77,9 @@ pub(super) struct InboxMessage {
     pub delivery: Delivery,
     pub sent_at: i64,
     pub topic: Option<crate::MessageTopic>,
+    /// TDLib `contains_unread_mention`: a mention of this account, or a
+    /// reply to its message, that is not read.
+    pub mentions_me: bool,
 }
 
 /// What the shell should do after a chat-list mutation.
@@ -90,6 +106,19 @@ pub(super) struct ChatMute {
     pub use_default: bool,
     /// Seconds left of the mute. Zero is not muted.
     pub mute_for: i32,
+    /// Follow the scope setting for mentions.
+    pub use_default_mentions: bool,
+    /// TDLib `disable_mention_notifications`: a mention follows the mute
+    /// (#502).
+    pub mentions_off: bool,
+}
+
+/// The mute setting of a scope, from TDLib `scopeNotificationSettings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct ScopeMute {
+    pub muted: bool,
+    /// TDLib `disable_mention_notifications`.
+    pub mentions_off: bool,
 }
 
 impl Default for ChatMute {
@@ -97,6 +126,8 @@ impl Default for ChatMute {
         Self {
             use_default: true,
             mute_for: 0,
+            use_default_mentions: true,
+            mentions_off: false,
         }
     }
 }
@@ -157,8 +188,8 @@ pub(super) enum TopicOwner {
 #[derive(Debug, Default)]
 pub(super) struct ChatDirectory {
     chats: HashMap<i64, ChatRecord>,
-    /// Scopes that TDLib reports as muted (`updateScopeNotificationSettings`).
-    muted_scopes: HashMap<MuteScope, bool>,
+    /// The settings of each scope (`updateScopeNotificationSettings`).
+    scopes: HashMap<MuteScope, ScopeMute>,
     /// Bots and forum supergroups whose chats have topics.
     topic_owners: std::collections::HashSet<TopicOwner>,
 }
@@ -168,16 +199,26 @@ impl ChatDirectory {
         Self::default()
     }
 
-    fn muted(&self, chat: &ChatRecord) -> bool {
-        if chat.mute.use_default {
-            self.muted_scopes.get(&chat.scope).copied().unwrap_or(false)
-        } else {
-            chat.mute.mute_for > 0
+    /// The mute that acts for a chat of `scope`: each setting is its own, or
+    /// the one of the scope.
+    fn mute_in(scope: ScopeMute, chat: &ChatRecord) -> ScopeMute {
+        ScopeMute {
+            muted: if chat.mute.use_default {
+                scope.muted
+            } else {
+                chat.mute.mute_for > 0
+            },
+            mentions_off: if chat.mute.use_default_mentions {
+                scope.mentions_off
+            } else {
+                chat.mute.mentions_off
+            },
         }
     }
 
     fn row(&self, chat_id: i64, chat: &ChatRecord) -> Conversation {
-        conversation_from(chat_id, chat, self.muted(chat))
+        let scope = self.scopes.get(&chat.scope).copied().unwrap_or_default();
+        conversation_from(chat_id, chat, Self::mute_in(scope, chat))
     }
 
     /// New mute setting of one chat (`updateChatNotificationSettings`).
@@ -190,15 +231,17 @@ impl ChatDirectory {
     }
 
     /// New mute setting of a scope. Every listed chat of that scope that
-    /// follows the default gets a new row.
-    pub(super) fn set_scope_mute(&mut self, scope: MuteScope, muted: bool) -> Vec<ChatEffect> {
-        if self.muted_scopes.insert(scope, muted) == Some(muted) {
-            return Vec::new();
-        }
+    /// changes with it gets a new row.
+    pub(super) fn set_scope_mute(&mut self, scope: MuteScope, mute: ScopeMute) -> Vec<ChatEffect> {
+        let old = self.scopes.insert(scope, mute).unwrap_or_default();
         let mut rows: Vec<Conversation> = self
             .chats
             .iter()
-            .filter(|(_, chat)| chat.order > 0 && chat.scope == scope && chat.mute.use_default)
+            .filter(|(_, chat)| {
+                chat.order > 0
+                    && chat.scope == scope
+                    && Self::mute_in(old, chat) != Self::mute_in(mute, chat)
+            })
             .map(|(chat_id, chat)| self.row(*chat_id, chat))
             .collect();
         rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -453,6 +496,9 @@ pub(super) struct NameBook {
     /// The small profile photo (file id) and the accent of each user, for
     /// the picture beside the messages of a group (2026-12-10).
     pictures: HashMap<i64, (Option<i32>, u8)>,
+    /// The users that the app got as an [`AdapterEvent::User`].
+    /// Shared: a mapped message reads the book and marks its user.
+    sent: Mutex<HashSet<i64>>,
 }
 
 impl NameBook {
@@ -460,6 +506,7 @@ impl NameBook {
         Self {
             users: HashMap::new(),
             pictures: HashMap::new(),
+            sent: Mutex::default(),
         }
     }
 
@@ -468,15 +515,31 @@ impl NameBook {
         self.pictures.insert(user_id, (file_id, accent));
     }
 
-    /// The picture of a user as a chat avatar, with no download state.
-    /// `None` for a user that `updateUser` did not describe.
-    pub(super) fn picture(&self, user_id: i64) -> Option<crate::media::ChatAvatar> {
-        let (file_id, accent) = *self.pictures.get(&user_id)?;
-        Some(crate::media::ChatAvatar {
-            file_id,
-            accent,
-            ..crate::media::ChatAvatar::default()
-        })
+    /// What the app shows about a user: the name and the picture, with no
+    /// download state.
+    pub(super) fn user(&self, user_id: i64) -> User {
+        let mut user = User::named(MessageParty::User(user_id).id(), self.user_label(user_id));
+        if let Some((file_id, accent)) = self.pictures.get(&user_id) {
+            user.avatar.file_id = *file_id;
+            user.avatar.accent = *accent;
+        }
+        user
+    }
+
+    /// The app gets this user now.
+    pub(super) fn mark_sent(&self, user_id: i64) {
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(user_id);
+    }
+
+    /// The app has this user, so a change must go out too.
+    pub(super) fn was_sent(&self, user_id: i64) -> bool {
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&user_id)
     }
 
     pub(super) fn remember_user(&mut self, user_id: i64, first_name: &str, last_name: &str) {
@@ -936,13 +999,10 @@ impl OlderHistory {
 /// A failed page is a note for the chat, not an account `Error` status, and
 /// it is not the start of the chat, so a later scroll can try again. A
 /// success sends no note, which clears an earlier one (#57).
-pub(super) fn older_end(result: Result<bool, i32>) -> (bool, Option<String>) {
+pub(super) fn older_end(result: Result<bool, ()>) -> (bool, Option<String>) {
     match result {
         Ok(more) => (more, None),
-        Err(code) => (
-            true,
-            Some(format!("Could not load older messages (TDLib {code}).")),
-        ),
+        Err(()) => (true, Some(OLDER_NOT_LOADED.into())),
     }
 }
 
@@ -997,27 +1057,11 @@ pub(super) fn chronological<T>(newest_first: Vec<T>) -> Vec<T> {
 }
 
 #[must_use]
-pub(super) fn to_chat_message(
-    message: &InboxMessage,
-    names: &NameBook,
-    chat_title: Option<&str>,
-) -> ChatMessage {
-    let sender = if message.outgoing {
-        "you".into()
-    } else {
-        match message.party {
-            MessageParty::User(user_id) => names.user_label(user_id),
-            MessageParty::Chat(_) => chat_title
-                .filter(|title| !title.is_empty())
-                .unwrap_or("chat")
-                .to_string(),
-        }
-    };
+pub(super) fn to_chat_message(message: &InboxMessage) -> ChatMessage {
     ChatMessage {
         protocol: ProtocolId::Telegram,
         conversation_id: conversation_id(message.chat_id),
         id: message_id(message.chat_id, message.message_id),
-        sender,
         body: message.body.clone(),
         sent_at: message.sent_at,
         arrival: crate::Arrival::History,
@@ -1039,10 +1083,12 @@ pub(super) fn to_chat_message(
         edited: false,
         keyboard: None,
         link_preview: None,
+        sender_id: (!message.outgoing).then(|| message.party.id()),
+        mentions_me: message.mentions_me,
     }
 }
 
-fn conversation_from(chat_id: i64, chat: &ChatRecord, muted: bool) -> Conversation {
+fn conversation_from(chat_id: i64, chat: &ChatRecord, mute: ScopeMute) -> Conversation {
     Conversation {
         protocol: ProtocolId::Telegram,
         id: conversation_id(chat_id),
@@ -1055,7 +1101,8 @@ fn conversation_from(chat_id: i64, chat: &ChatRecord, muted: bool) -> Conversati
         is_group: chat.is_group,
         writable: true,
         placeholder: false,
-        muted,
+        muted: mute.muted,
+        mentions_notify: !mute.mentions_off,
         has_topics: chat.has_topics,
         avatar: crate::media::ChatAvatar {
             file_id: chat.photo_file_id,
@@ -1472,6 +1519,7 @@ mod tests {
         let own = ChatMute {
             use_default: false,
             mute_for: 3600,
+            ..ChatMute::default()
         };
         assert!(muted_row(directory.set_mute(1, own)));
         // The private scope is muted: chat 2 follows it, chat 1 keeps its own.
@@ -1483,7 +1531,11 @@ mod tests {
                 ..seed("Team", 7, 0, "")
             },
         );
-        let changed = directory.set_scope_mute(MuteScope::Private, true);
+        let muted = ScopeMute {
+            muted: true,
+            mentions_off: false,
+        };
+        let changed = directory.set_scope_mute(MuteScope::Private, muted);
         let ids: Vec<String> = changed
             .iter()
             .map(|effect| match effect {
@@ -1497,7 +1549,7 @@ mod tests {
         assert_eq!(ids, vec!["telegram:2"], "only chats that follow the scope");
         assert!(
             directory
-                .set_scope_mute(MuteScope::Private, true)
+                .set_scope_mute(MuteScope::Private, muted)
                 .is_empty()
         );
         assert!(!muted_row(directory.set_preview(3, "hi", 1)), "other scope");
@@ -1505,8 +1557,60 @@ mod tests {
         let unmuted = ChatMute {
             use_default: false,
             mute_for: 0,
+            ..ChatMute::default()
         };
         assert!(!muted_row(directory.set_mute(1, unmuted)));
+    }
+
+    /// #502: a mention notifies in a muted chat unless
+    /// `disable_mention_notifications` is on: the value of the chat, or of
+    /// its scope when the chat follows the scope.
+    #[test]
+    fn mentions_notify_by_the_chat_setting_or_by_its_scope() {
+        fn mentions(effect: Option<ChatEffect>) -> (bool, bool) {
+            match effect {
+                Some(ChatEffect::Upsert(row)) => (row.muted, row.mentions_notify),
+                other => panic!("expected an upsert, got {other:?}"),
+            }
+        }
+        let group = |title| ChatSeed {
+            scope: MuteScope::Group,
+            ..seed(title, 9, 0, "")
+        };
+        let muted = ChatMute {
+            use_default: false,
+            mute_for: 3600,
+            ..ChatMute::default()
+        };
+        let mut directory = ChatDirectory::new();
+        directory.upsert(1, group("Team"));
+        assert_eq!(mentions(directory.set_mute(1, muted)), (true, true));
+        let own_off = ChatMute {
+            use_default_mentions: false,
+            mentions_off: true,
+            ..muted
+        };
+        assert_eq!(mentions(directory.set_mute(1, own_off)), (true, false));
+
+        // Chat 1 has its own mute and follows the scope for mentions. Chat 2
+        // has its own value for mentions, so the scope does not change it.
+        directory.set_mute(1, muted);
+        directory.upsert(2, group("Club"));
+        directory.set_mute(
+            2,
+            ChatMute {
+                use_default_mentions: false,
+                ..muted
+            },
+        );
+        let scope_off = ScopeMute {
+            muted: false,
+            mentions_off: true,
+        };
+        let changed = directory.set_scope_mute(MuteScope::Group, scope_off);
+        assert_eq!(changed.len(), 1, "only the chat that follows the scope");
+        assert_eq!(mentions(changed.into_iter().next()), (true, false));
+        assert_eq!(mentions(directory.set_preview(2, "hi", 1)), (true, true));
     }
 
     #[test]
@@ -1695,24 +1799,27 @@ mod tests {
             delivery: Delivery::Sent,
             sent_at: 1_700_000_000,
             topic: None,
+            mentions_me: true,
         };
-        let mapped = to_chat_message(&message, &names, Some("Ada"));
-        assert_eq!(mapped.sender, "Ada Lovelace");
+        let mapped = to_chat_message(&message);
+        assert_eq!(mapped.sender_id, Some(names.user(7).id));
+        assert_eq!(names.user(7).name, "Ada Lovelace");
+        assert_eq!(names.user(7).id.as_str(), conversation_id(7));
         assert_eq!(mapped.sent_at, 1_700_000_000);
         assert!(!mapped.outbound);
+        assert!(mapped.mentions_me);
         assert_eq!(mapped.id, "telegram:9:3");
         let mine = InboxMessage {
             outgoing: true,
             body: "ping".into(),
             ..message
         };
-        assert_eq!(to_chat_message(&mine, &names, None).sender, "you");
-        assert!(to_chat_message(&mine, &names, None).outbound);
+        assert_eq!(to_chat_message(&mine).sender_id, None);
+        assert!(to_chat_message(&mine).outbound);
     }
 
     #[test]
     fn delivery_maps_only_for_outgoing_and_message_ids_parse_back() {
-        let names = NameBook::new();
         let failed = InboxMessage {
             chat_id: 9,
             message_id: 4,
@@ -1722,20 +1829,15 @@ mod tests {
             delivery: Delivery::Failed,
             sent_at: 0,
             topic: None,
+            mentions_me: false,
         };
-        assert_eq!(
-            to_chat_message(&failed, &names, None).delivery,
-            Delivery::Failed
-        );
+        assert_eq!(to_chat_message(&failed).delivery, Delivery::Failed);
         let inbound = InboxMessage {
             outgoing: false,
             delivery: Delivery::Pending,
             ..failed
         };
-        assert_eq!(
-            to_chat_message(&inbound, &names, None).delivery,
-            Delivery::Sent
-        );
+        assert_eq!(to_chat_message(&inbound).delivery, Delivery::Sent);
         assert_eq!(parse_message_id("telegram:9:4"), Some((9, 4)));
         assert_eq!(parse_message_id("telegram:-100:7"), Some((-100, 7)));
         assert_eq!(parse_message_id("telegram:9"), None);
@@ -1862,12 +1964,9 @@ mod tests {
 
     #[test]
     fn a_failed_older_page_is_a_chat_note_and_a_success_clears_it() {
-        let (more, note) = older_end(Err(500));
+        let (more, note) = older_end(Err(()));
         assert!(more, "a later scroll can try again");
-        assert_eq!(
-            note.as_deref(),
-            Some("Could not load older messages (TDLib 500).")
-        );
+        assert_eq!(note.as_deref(), Some(OLDER_NOT_LOADED));
         assert_eq!(older_end(Ok(true)), (true, None), "success clears the note");
         assert_eq!(older_end(Ok(false)), (false, None));
 
@@ -1878,7 +1977,7 @@ mod tests {
             !load.contains("emit_status("),
             "no account error for one page"
         );
-        assert!(load.contains("older_end(Err(error.code))"));
+        assert!(load.contains("older_end(Err(()))"));
         assert!(load.contains("older_end(Ok(more))"));
     }
 

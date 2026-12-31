@@ -8,15 +8,19 @@
 
 #[cfg(feature = "whatsapp-web")]
 mod cache;
+mod calls;
 mod inbox;
 mod link;
 mod path;
+mod pictures;
 mod session;
 
 #[cfg(feature = "whatsapp-web")]
 mod cipher;
 #[cfg(feature = "whatsapp-web")]
 mod live;
+#[cfg(feature = "whatsapp-web")]
+mod live_call;
 
 pub use path::{
     SessionLock, SessionLockError, clear_voice_files, lock_session, set_account, set_session_dir,
@@ -52,8 +56,12 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: thinwire_protocol::MessageActions::NONE,
     typing: false,
     mentions: false,
+    finds_mentions: true,
     message_search: true,
     mark_read: true,
+    calls: false,
+    adapter_call_sound: false,
+    voice_calls_only: false,
 };
 
 /// Longest wait at shutdown for the sends in flight, before the client
@@ -86,6 +94,8 @@ const UNKNOWN_MESSAGE: &str = "That WhatsApp message is not in this chat any mor
 const NOT_OWN_MESSAGE: &str = "Only your own WhatsApp messages can be deleted for everyone.";
 const DELETE_FAILED: &str = "WhatsApp did not delete the message.";
 const REACT_FAILED: &str = "WhatsApp did not take the reaction.";
+const FORWARD_FAILED: &str = "WhatsApp did not forward the message.";
+const NO_GROUP_CALLS: &str = "Call one person: group calls work on your phone only.";
 const EMPTY_BODY: &str = "the message is empty";
 
 const RISK_GATE_REQUIRED: &str =
@@ -201,6 +211,32 @@ impl WhatsAppAdapter {
             session: session::Session::default(),
             link: None,
             sends: SendsInFlight::default(),
+        }
+    }
+
+    /// The media of the calls goes through `bus` (ADR 0019). With no bus, a
+    /// call rings on the phone only.
+    #[must_use]
+    pub fn with_calls(self, bus: Arc<thinwire_protocol::CallBus>) -> Self {
+        self.session.calls().set_bus(bus);
+        self
+    }
+
+    /// Call the person of a one-to-one chat.
+    fn start_call(&self, conversation_id: &str, video: bool, events: &EventTx) {
+        let started = (|| {
+            let jid = inbox::parse_conversation_id(conversation_id).ok_or(BAD_CHAT_ID)?;
+            if inbox::is_group(jid) {
+                return Err(NO_GROUP_CALLS);
+            }
+            let (_, sender) = self.session.sender().ok_or(NOT_CONNECTED)?;
+            let peer = self.session.call_peer(jid);
+            self.session
+                .calls()
+                .start(sender, jid.to_string(), peer, video, events)
+        })();
+        if let Err(reason) = started {
+            command_failed(events, Some(conversation_id), &unavailable(reason));
         }
     }
 
@@ -396,9 +432,8 @@ impl WhatsAppAdapter {
 
     /// The first chat-list page (connect, Refresh while connected).
     fn load_chats(&self, events: &EventTx) {
-        for event in self.session.with_inbox(inbox::Inbox::chat_page) {
-            let _ = events.send(event);
-        }
+        let page = self.session.with_inbox(inbox::Inbox::chat_page);
+        self.session.send_rows(page, events);
     }
 
     /// The next chat-list page (`LoadChats`: "load another page"). After the
@@ -413,9 +448,7 @@ impl WhatsAppAdapter {
                 page
             }
         });
-        for event in page {
-            let _ = events.send(event);
-        }
+        self.session.send_rows(page, events);
     }
 
     fn require_connected(&self) -> Result<(), AdapterError> {
@@ -434,11 +467,10 @@ impl WhatsAppAdapter {
             .session
             .with_inbox(|inbox| inbox.open_chat(jid))
             .ok_or_else(|| unavailable(UNKNOWN_CHAT))?;
-        for event in &opened {
-            let _ = events.send(event.clone());
-        }
+        self.session.send_rows(opened.clone(), events);
         // The rows go first. A sticker image comes later with its row.
         self.session.fetch_media(&opened, events);
+        self.session.chat_opened(events);
         Ok(())
     }
 
@@ -470,11 +502,9 @@ impl WhatsAppAdapter {
                 .unwrap_or(shown);
             (pending, shown, upsert, quote)
         });
-        let _ = events.send(shown);
         // The sidebar preview and order come from the chat upsert.
-        if let Some(upsert) = upsert {
-            let _ = events.send(upsert);
-        }
+        let rows = std::iter::once(shown).chain(upsert).collect();
+        self.session.send_rows(rows, events);
         // SendAccepted or SendRejected comes with the network result.
         let answer = session::SendRequest {
             conversation_id: conversation_id.to_string(),
@@ -550,6 +580,82 @@ impl WhatsAppAdapter {
         });
     }
 
+    /// Forward cached messages of one chat to another chat, oldest first,
+    /// one message each. Each forward that the server takes gets its row
+    /// in the other chat. The end is a notice with the count, or
+    /// `CommandFailed` when nothing went out.
+    fn forward_messages(
+        &self,
+        from_conversation_id: &str,
+        message_ids: &[String],
+        to_conversation_id: &str,
+        events: &EventTx,
+    ) {
+        let (Some(from), Some(to)) = (
+            inbox::parse_conversation_id(from_conversation_id).map(str::to_string),
+            inbox::parse_conversation_id(to_conversation_id).map(str::to_string),
+        ) else {
+            command_failed(
+                events,
+                Some(from_conversation_id),
+                &unavailable(BAD_CHAT_ID),
+            );
+            return;
+        };
+        let Some((_, sender)) = self.session.sender() else {
+            command_failed(
+                events,
+                Some(from_conversation_id),
+                &unavailable(NOT_CONNECTED),
+            );
+            return;
+        };
+        let mut sources: Vec<inbox::WaMessage> = self.session.with_inbox(|inbox| {
+            message_ids
+                .iter()
+                .filter_map(|id| inbox.message(&from, id))
+                .collect()
+        });
+        if sources.is_empty() {
+            command_failed(
+                events,
+                Some(from_conversation_id),
+                &unavailable(UNKNOWN_MESSAGE),
+            );
+            return;
+        }
+        sources.sort_by_key(|message| message.timestamp);
+        let total = message_ids.len();
+        let session = self.session.clone();
+        let events = events.clone();
+        let from_conversation_id = from_conversation_id.to_string();
+        tokio::spawn(async move {
+            let mut sent = 0;
+            for source in &sources {
+                let Ok(id) = sender.forward(&to, source).await else {
+                    continue;
+                };
+                sent += 1;
+                let rows =
+                    session.with_inbox(|inbox| inbox.record_forward(&to, source, id, unix_now()));
+                session.send_rows(rows, &events);
+            }
+            match forward_notice(sent, total) {
+                Some(text) => {
+                    let _ = events.send(AdapterEvent::Notice {
+                        protocol: ProtocolId::WhatsApp,
+                        text,
+                    });
+                }
+                None => command_failed(
+                    &events,
+                    Some(&from_conversation_id),
+                    &unavailable(FORWARD_FAILED),
+                ),
+            }
+        });
+    }
+
     /// Set or remove the reaction of this account. The row changes at once.
     fn react(
         &self,
@@ -578,9 +684,7 @@ impl WhatsAppAdapter {
                 emoji: emoji.clone(),
             }])
         });
-        for row in rows {
-            let _ = events.send(row);
-        }
+        self.session.send_rows(rows, events);
         let events = events.clone();
         let conversation_id = conversation_id.to_string();
         tokio::spawn(async move {
@@ -617,10 +721,8 @@ impl WhatsAppAdapter {
             inbox.mark_media_send(&jid, &begun.0);
             begun
         });
-        let _ = events.send(shown);
-        if let Some(upsert) = upsert {
-            let _ = events.send(upsert);
-        }
+        let rows = std::iter::once(shown).chain(upsert).collect();
+        self.session.send_rows(rows, events);
         let answer = session::SendRequest {
             conversation_id: conversation_id.to_string(),
             request,
@@ -676,9 +778,7 @@ impl WhatsAppAdapter {
         if needs_phone && self.ask_for_older(conversation_id, before, &page, events) {
             return;
         }
-        for event in &page.events {
-            let _ = events.send(event.clone());
-        }
+        self.session.send_rows(page.events.clone(), events);
         self.session.fetch_media(&page.events, events);
         let more = if needs_phone {
             true
@@ -770,7 +870,7 @@ impl WhatsAppAdapter {
             emit_send_rejected(events, ProtocolId::WhatsApp, conversation_id, request);
             return;
         };
-        let _ = events.send(event);
+        self.session.send_rows(vec![event], events);
         let answer = session::SendRequest {
             conversation_id: conversation_id.to_string(),
             request,
@@ -876,6 +976,18 @@ fn command_failed(events: &EventTx, conversation_id: Option<&str>, error: &Adapt
     });
 }
 
+/// The notice after a forward. `None`: nothing was forwarded.
+fn forward_notice(sent: usize, total: usize) -> Option<String> {
+    match sent {
+        0 => None,
+        1 if total == 1 => Some("Message forwarded.".into()),
+        n if n == total => Some(format!("{n} messages forwarded.")),
+        n => Some(format!(
+            "{n} of {total} messages forwarded. WhatsApp did not take the others, or this computer does not keep them."
+        )),
+    }
+}
+
 const fn unavailable(reason: &'static str) -> AdapterError {
     AdapterError::Unavailable {
         protocol: ProtocolId::WhatsApp,
@@ -911,7 +1023,8 @@ impl ProtocolAdapter for WhatsAppAdapter {
     fn shutdown(&mut self, events: &EventTx) {
         self.risk_acknowledged = false;
         let link = self.link.take();
-        if link.is_none() && self.sends.is_idle() {
+        let call = self.session.calls().close(events);
+        if link.is_none() && self.sends.is_idle() && call.is_none() {
             // No row comes after `Stopped` (Codex r4139029620).
             self.session.close();
             thinwire_protocol::emit_stopped(events, ProtocolId::WhatsApp);
@@ -923,7 +1036,14 @@ impl ProtocolAdapter for WhatsAppAdapter {
         tokio::spawn(async move {
             // A message sent just before the close still goes out, and its
             // answer comes before `Stopped`.
-            if !sends.wait_idle(SEND_DRAIN).await {
+            // The other side of a call hears the end in the same time.
+            let hang_up = async {
+                if let Some(call) = &call {
+                    let _ = tokio::time::timeout(SEND_DRAIN, call.end()).await;
+                }
+            };
+            let (idle, ()) = tokio::join!(sends.wait_idle(SEND_DRAIN), hang_up);
+            if !idle {
                 // The client stops now. Each send that still runs is named
                 // (redacted chat id, no text). A result that comes before
                 // `Stopped` still answers it; a later one is dropped.
@@ -949,6 +1069,7 @@ impl ProtocolAdapter for WhatsAppAdapter {
         if let Some(upsert) = self.session.with_inbox(|inbox| inbox.view(jid)) {
             let _ = events.send(upsert);
         }
+        self.session.chat_opened(events);
     }
 
     fn handle(&mut self, command: AdapterCommand, events: &EventTx) -> Result<(), AdapterError> {
@@ -1015,6 +1136,21 @@ impl ProtocolAdapter for WhatsAppAdapter {
                 add,
             } => {
                 self.react(&conversation_id, &message_id, &emoji, add, events);
+                Ok(())
+            }
+            AdapterCommand::ForwardMessages {
+                protocol: ProtocolId::WhatsApp,
+                from_conversation_id,
+                message_ids,
+                to_conversation_id,
+                to_topic: thinwire_protocol::ForwardTopic::Chat,
+            } => {
+                self.forward_messages(
+                    &from_conversation_id,
+                    &message_ids,
+                    &to_conversation_id,
+                    events,
+                );
                 Ok(())
             }
             AdapterCommand::SendMedia {
@@ -1108,11 +1244,67 @@ impl ProtocolAdapter for WhatsAppAdapter {
                         None => Vec::new(),
                     },
                 };
-                let _ = events.send(AdapterEvent::MessagesFound {
+                // The senders go before the answer (ADR 0010, rule 11).
+                let found = AdapterEvent::MessagesFound {
                     protocol: ProtocolId::WhatsApp,
                     request,
                     results,
-                });
+                };
+                self.session.send_rows(vec![found], events);
+                Ok(())
+            }
+            AdapterCommand::LoadChatPicture {
+                protocol: ProtocolId::WhatsApp,
+                conversation_id,
+            } => {
+                if let Some(jid) = inbox::parse_conversation_id(&conversation_id) {
+                    self.session.chat_shown(jid, events);
+                }
+                Ok(())
+            }
+            AdapterCommand::StartCall {
+                protocol: ProtocolId::WhatsApp,
+                conversation_id,
+                video,
+            } => {
+                self.start_call(&conversation_id, video, events);
+                Ok(())
+            }
+            AdapterCommand::AnswerCall {
+                protocol: ProtocolId::WhatsApp,
+                call,
+                video,
+            } => {
+                match self.session.sender() {
+                    Some((_, sender)) => {
+                        self.session.calls().answer(sender, call, video, events);
+                    }
+                    None => command_failed(events, None, &unavailable(NOT_CONNECTED)),
+                }
+                Ok(())
+            }
+            AdapterCommand::EndCall {
+                protocol: ProtocolId::WhatsApp,
+                call,
+            } => {
+                let sender = self.session.sender().map(|(_, sender)| sender);
+                self.session.calls().end(sender, call, events);
+                Ok(())
+            }
+            AdapterCommand::SetCallMuted {
+                protocol: ProtocolId::WhatsApp,
+                call,
+                muted,
+            } => {
+                self.session.calls().set_muted(call, muted, events);
+                Ok(())
+            }
+            AdapterCommand::SetCallCamera {
+                protocol: ProtocolId::WhatsApp,
+                call,
+                on,
+            } => {
+                self.session.calls().set_camera(call, on, events);
                 Ok(())
             }
             AdapterCommand::Disconnect {
@@ -1683,6 +1875,103 @@ mod tests {
         let mut actions = sender.actions.lock().expect("fake lock").clone();
         actions.sort();
         assert_eq!(actions, vec!["delete_for_me h1", "react h1 👍", "reply h2"]);
+    }
+
+    /// A forward sends each message to the other chat, oldest first. Each
+    /// forward that WhatsApp takes gets an own row there, and a notice
+    /// counts them. A forward that WhatsApp refuses for every message ends
+    /// with `CommandFailed`.
+    #[tokio::test]
+    async fn a_forward_sends_each_message_and_adds_its_row() {
+        const OTHER: &str = "333@s.whatsapp.net";
+        let (tx, mut rx) = unbounded_channel();
+        let sender = Arc::new(FakeSender::default());
+        let mut adapter = with_sender(Arc::clone(&sender));
+        let LinkEvent::History {
+            mut chats,
+            push_names,
+            request_id,
+            ended,
+        } = history()
+        else {
+            unreachable!("history");
+        };
+        chats[0].messages.push(message(CHAT, "h3", "refused", 11));
+        chats.push(inbox::HistoryChat {
+            mute: Default::default(),
+            jid: OTHER.into(),
+            name: Some("Bia".into()),
+            unread: 0,
+            timestamp: 5,
+            messages: vec![message(OTHER, "o1", "hello", 5)],
+        });
+        adapter.session.apply(
+            LinkEvent::History {
+                chats,
+                push_names,
+                request_id,
+                ended,
+            },
+            1,
+            &tx,
+        );
+        adapter.session.apply(LinkEvent::Connected, 1, &tx);
+        drain(&mut rx);
+        let forward = |ids: &[&str]| AdapterCommand::ForwardMessages {
+            protocol: ProtocolId::WhatsApp,
+            from_conversation_id: inbox::conversation_id(CHAT),
+            message_ids: ids.iter().map(|id| (*id).to_string()).collect(),
+            to_conversation_id: inbox::conversation_id(OTHER),
+            to_topic: thinwire_protocol::ForwardTopic::Chat,
+        };
+        adapter
+            .handle(forward(&["h2", "h1"]), &tx)
+            .expect("forward");
+        let mut rows = Vec::new();
+        let mut notice = None;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            for event in drain(&mut rx) {
+                match event {
+                    AdapterEvent::MessageReceived { message }
+                        if message.conversation_id == inbox::conversation_id(OTHER) =>
+                    {
+                        assert!(message.outbound, "a forward is an own message");
+                        rows.push((message.id, message.body));
+                    }
+                    AdapterEvent::Notice { text, .. } => notice = Some(text),
+                    _ => {}
+                }
+            }
+            if notice.is_some() {
+                break;
+            }
+        }
+        assert_eq!(notice.as_deref(), Some("2 messages forwarded."));
+        assert_eq!(
+            rows,
+            vec![
+                ("fwd-h1".to_string(), "first".to_string()),
+                ("fwd-h2".to_string(), "second".to_string()),
+            ]
+        );
+        assert_eq!(
+            *sender.actions.lock().expect("fake lock"),
+            vec![format!("forward h1 {OTHER}"), format!("forward h2 {OTHER}")]
+        );
+
+        adapter.handle(forward(&["h3"]), &tx).expect("forward");
+        let mut failed = false;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            failed |= drain(&mut rx)
+                .iter()
+                .any(|event| matches!(event, AdapterEvent::CommandFailed { .. }));
+            if failed {
+                break;
+            }
+        }
+        assert!(failed, "a refused forward says so");
     }
 
     #[test]
@@ -3050,6 +3339,93 @@ mod tests {
         );
     }
 
+    /// The answer of the phone can have the phone JID. It goes to the chat
+    /// of the LID.
+    #[tokio::test]
+    async fn an_older_page_under_the_phone_jid_goes_to_the_lid_chat() {
+        const LID: &str = "223853863252019@lid";
+        let (tx, mut rx) = unbounded_channel();
+        let sender = Arc::new(FakeSender::default());
+        let mut adapter = with_sender(sender.clone());
+        adapter.session.apply(LinkEvent::Connected, 1, &tx);
+        adapter.session.apply(
+            LinkEvent::Messages(vec![
+                message(CHAT, "p1", "old", 5),
+                message(LID, "l1", "new", 6),
+            ]),
+            1,
+            &tx,
+        );
+        adapter.session.apply(
+            LinkEvent::Contacts(vec![inbox::WaContact {
+                jid: CHAT.into(),
+                name: Some("Ada".into()),
+                lid: Some(LID.into()),
+                phone: None,
+            }]),
+            1,
+            &tx,
+        );
+        drain(&mut rx);
+        adapter
+            .handle(
+                AdapterCommand::LoadOlderMessages {
+                    protocol: ProtocolId::WhatsApp,
+                    conversation_id: inbox::conversation_id(LID),
+                    before_message_id: "p1".into(),
+                    store_cursor: None,
+                },
+                &tx,
+            )
+            .expect("never an adapter error");
+        let ask = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let ask = sender
+                    .history_asks
+                    .lock()
+                    .expect("fake lock")
+                    .first()
+                    .cloned();
+                if let Some(ask) = ask {
+                    return ask;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the phone is asked");
+        assert_eq!(ask.chat_jid, LID);
+        adapter.session.apply(
+            LinkEvent::History {
+                chats: vec![inbox::HistoryChat {
+                    mute: Default::default(),
+                    jid: CHAT.into(),
+                    name: None,
+                    unread: 0,
+                    timestamp: 0,
+                    messages: vec![message(CHAT, "p0", "older", 4)],
+                }],
+                push_names: Vec::new(),
+                request_id: Some(ask.request_id.clone()),
+                ended: Vec::new(),
+            },
+            1,
+            &tx,
+        );
+        let events = drain(&mut rx);
+        let lid_chat = inbox::conversation_id(LID);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::MessageReceived { message }
+                if message.id == "p0" && message.conversation_id == lid_chat
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(AdapterEvent::OlderHistoryLoaded { conversation_id, more: true, .. })
+                if *conversation_id == lid_chat
+        ));
+    }
+
     #[tokio::test]
     async fn a_full_cache_still_delivers_the_phones_older_page() {
         let (tx, mut rx) = unbounded_channel();
@@ -3369,7 +3745,23 @@ mod tests {
             1,
             &tx,
         );
-        drain(&mut rx);
+        let mut users = std::collections::HashSet::new();
+        let mut note_users = |events: &[AdapterEvent]| {
+            for event in events {
+                match event {
+                    AdapterEvent::User { user, .. } => {
+                        users.insert(user.id.clone());
+                    }
+                    AdapterEvent::MessagesFound { results, .. } => {
+                        for id in results.iter().filter_map(|hit| hit.sender_id.as_ref()) {
+                            assert!(users.contains(id), "the sender goes before the hit");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        note_users(&drain(&mut rx));
         let mut search =
             |adapter: &mut WhatsAppAdapter, conversation_id: Option<String>, request: u64| {
                 adapter
@@ -3383,7 +3775,9 @@ mod tests {
                         &tx,
                     )
                     .expect("handled");
-                drain(&mut rx)
+                let answer = drain(&mut rx);
+                note_users(&answer);
+                answer
                     .into_iter()
                     .find_map(|event| match event {
                         AdapterEvent::MessagesFound {
@@ -3398,6 +3792,7 @@ mod tests {
         let all = search(&mut adapter, None, 1);
         let ids: Vec<&str> = all.iter().map(|hit| hit.message_id.as_str()).collect();
         assert_eq!(ids, ["b1", "a1"], "every chat, newest first");
+        assert!(all.iter().all(|hit| hit.sender_id.is_some()));
         let one = search(&mut adapter, Some(format!("whatsapp:{CHAT}")), 2);
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].message_id, "a1");

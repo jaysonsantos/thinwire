@@ -63,6 +63,7 @@ pub struct SlackInstalledWorkspace {
     team_name: String,
     bot_user_id: String,
     app_id: String,
+    installer_id: String,
 }
 
 impl SlackInstalledWorkspace {
@@ -73,7 +74,16 @@ impl SlackInstalledWorkspace {
             team_name: team_name.trim().to_string(),
             bot_user_id: bot_user_id.trim().to_string(),
             app_id: app_id.trim().to_string(),
+            installer_id: String::new(),
         }
+    }
+
+    /// Add the member id of the person who installed the app: `authed_user`
+    /// of `oauth.v2.access`.
+    #[must_use]
+    pub fn with_installer(mut self, member_id: &str) -> Self {
+        self.installer_id = member_id.trim().to_string();
+        self
     }
 
     #[must_use]
@@ -96,11 +106,12 @@ impl SlackInstalledWorkspace {
         &self.app_id
     }
 
-    /// Store the bot token and team id. Clear the one-time OAuth code and state.
+    /// Store the bot token and the ids of the install. Clear the one-time OAuth code and state.
     pub fn remember(&self, vault: &dyn SlackSecretVault, bot_token: &str) {
         vault.set_secret(SlackSecretKey::BotToken, bot_token);
         vault.set_secret(SlackSecretKey::TeamId, &self.team_id);
         vault.set_secret(SlackSecretKey::AppId, &self.app_id);
+        vault.set_secret(SlackSecretKey::InstallerId, &self.installer_id);
         vault.set_secret(SlackSecretKey::OAuthCode, "");
         vault.set_secret(SlackSecretKey::OAuthState, "");
     }
@@ -113,7 +124,7 @@ impl fmt::Debug for SlackInstalledWorkspace {
             .field("team_name", &self.team_name)
             .field("bot_user_id", &self.bot_user_id)
             .field("app_id", &self.app_id)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -348,7 +359,8 @@ mod tests {
         let vault = MemorySlackVault::new();
         vault.set_secret(SlackSecretKey::OAuthCode, "oauth-code-test");
         vault.set_secret(SlackSecretKey::OAuthState, "state-test");
-        let install = SlackInstalledWorkspace::new("T-test", "Workspace", "B-test", "A-test");
+        let install = SlackInstalledWorkspace::new("T-test", "Workspace", "B-test", "A-test")
+            .with_installer("U-installer");
         install.remember(&vault, "bot-token-test");
         assert_eq!(
             vault.get_secret(SlackSecretKey::BotToken).as_deref(),
@@ -362,11 +374,16 @@ mod tests {
             vault.get_secret(SlackSecretKey::AppId).as_deref(),
             Some("A-test")
         );
+        assert_eq!(
+            vault.get_secret(SlackSecretKey::InstallerId).as_deref(),
+            Some("U-installer")
+        );
         assert_eq!(vault.get_secret(SlackSecretKey::OAuthCode), None);
         assert_eq!(vault.get_secret(SlackSecretKey::OAuthState), None);
         let debug = format!("{install:?}");
         assert!(debug.contains("T-test"));
         assert!(!debug.contains("bot-token-test"));
+        assert!(!debug.contains("U-installer"));
     }
 
     #[test]

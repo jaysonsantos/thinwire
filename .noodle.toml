@@ -1,0 +1,21 @@
+mode = "auto"
+
+[routing.defaults]
+provider = "claude"
+model = "claude-opus-5-6"
+
+[skills]
+paths = [".agents/skills"]
+
+# One slot is for the scheduler, which stays alive for the full run. So 2 means
+# one worker at a time: a build of this workspace needs much memory.
+[concurrency]
+max_concurrency = 2
+
+[adapters.backlog.scripts]
+sync = "adapters/backlog-sync"
+# Issues are made and edited on GitHub. Noodle needs a value here: with none, it looks for its
+# default scripts and does not start.
+add = "false"
+edit = "false"
+done = "adapters/backlog-done"

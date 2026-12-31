@@ -6,6 +6,10 @@
 //! log them, never commit them.
 
 mod auth_error;
+#[cfg(feature = "telegram-tdlib")]
+mod call_map;
+#[cfg_attr(not(feature = "telegram-tdlib"), allow(dead_code))]
+mod calls;
 mod credentials;
 mod data_dir;
 mod db_key;
@@ -13,6 +17,7 @@ mod engine;
 mod inbox;
 mod lifecycle;
 mod router;
+mod status_text;
 
 #[cfg(feature = "telegram-tdlib")]
 mod media_map;
@@ -32,11 +37,16 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use engine::TelegramAuthEngine;
 
+pub use calls::{TELEGRAM_CALLS_HELPER_PROGRAM, TelegramCalls};
 pub use credentials::{
     TelegramApiOrigin, TelegramApiSource, resolve_telegram_api, telegram_api_available,
 };
 pub use data_dir::has_database as telegram_database_exists;
 pub use inbox::parse_telegram_chat_id;
+pub use status_text::{
+    TELEGRAM_CHATS_NOT_LOADED, TELEGRAM_MESSAGES_NOT_LOADED, TELEGRAM_NOT_MARKED_READ,
+    telegram_failure_shown_elsewhere,
+};
 
 #[cfg(test)]
 use super::adapter::TelegramCodeVia;
@@ -71,8 +81,12 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: crate::MessageActions::ALL,
     typing: true,
     mentions: true,
+    finds_mentions: true,
     message_search: true,
     mark_read: true,
+    calls: false,
+    adapter_call_sound: false,
+    voice_calls_only: false,
 };
 
 /// Official Telegram path. Default builds report TDLib unavailable.
@@ -80,6 +94,8 @@ pub struct TelegramAdapter {
     secrets: Arc<dyn TelegramSecretVault>,
     api_source: TelegramApiSource,
     engine: TelegramAuthEngine,
+    /// The parts of a call (ADR 0020). `None`: this app cannot call.
+    calls: Option<TelegramCalls>,
     /// Host login epoch. A step sent under an older value is ignored.
     login_epoch: super::adapter::LoginEpoch,
     #[cfg(feature = "telegram-tdlib")]
@@ -112,10 +128,20 @@ impl TelegramAdapter {
             secrets,
             api_source,
             engine: TelegramAuthEngine::new(),
+            calls: None,
             login_epoch: std::sync::Arc::clone(&login_epoch),
             #[cfg(feature = "telegram-tdlib")]
             tdlib: tdlib::TdlibRuntime::with_login_epoch(login_epoch),
         }
+    }
+
+    /// Make and take calls with the call helper (ADR 0020).
+    #[must_use]
+    pub(crate) fn with_calls(mut self, calls: Option<TelegramCalls>) -> Self {
+        #[cfg(feature = "telegram-tdlib")]
+        self.tdlib.set_calls(calls.clone());
+        self.calls = calls;
+        self
     }
 
     /// Test helper that owns a process-local vault.
@@ -249,7 +275,14 @@ impl ProtocolAdapter for TelegramAdapter {
     }
 
     fn capabilities(&self) -> ProtocolCapabilities {
-        CAPABILITIES
+        let calls = uses_tdlib_hook() && self.calls.as_ref().is_some_and(TelegramCalls::installed);
+        ProtocolCapabilities {
+            calls,
+            adapter_call_sound: calls,
+            voice_calls_only: calls
+                && !self.calls.as_ref().is_some_and(TelegramCalls::has_pictures),
+            ..CAPABILITIES
+        }
     }
 
     fn start(&mut self, events: EventTx) {
@@ -627,6 +660,49 @@ impl ProtocolAdapter for TelegramAdapter {
                 protocol: ProtocolId::Telegram,
                 conversation_id,
             } => self.dispatch_live(events, LiveCall::LoadMembers { conversation_id }),
+            AdapterCommand::StartCall {
+                protocol: ProtocolId::Telegram,
+                conversation_id,
+                video,
+            } => self.dispatch_live(
+                events,
+                LiveCall::Call(calls::CallAction::Start {
+                    conversation_id,
+                    video,
+                }),
+            ),
+            AdapterCommand::AnswerCall {
+                protocol: ProtocolId::Telegram,
+                call,
+                video,
+            } => self.dispatch_live(
+                events,
+                LiveCall::Call(calls::CallAction::Answer { call, video }),
+            ),
+            AdapterCommand::SetCallCamera {
+                protocol: ProtocolId::Telegram,
+                call,
+                on,
+            } => self.dispatch_live(
+                events,
+                LiveCall::Call(calls::CallAction::Camera { call, on }),
+            ),
+            AdapterCommand::EndCall {
+                protocol: ProtocolId::Telegram,
+                call,
+            } => self.dispatch_live(events, LiveCall::Call(calls::CallAction::End { call })),
+            AdapterCommand::SetCallMuted {
+                protocol: ProtocolId::Telegram,
+                call,
+                muted,
+            } => self.dispatch_live(
+                events,
+                LiveCall::Call(calls::CallAction::Mute { call, muted }),
+            ),
+            AdapterCommand::SetCallSound {
+                protocol: ProtocolId::Telegram,
+                sound,
+            } => self.dispatch_live(events, LiveCall::Call(calls::CallAction::Sound(sound))),
             AdapterCommand::MarkRead {
                 protocol: ProtocolId::Telegram,
                 conversation_id,
@@ -732,6 +808,8 @@ fn phase_detail(phase: TelegramAuthPhase, backend: &str) -> String {
 
 #[cfg_attr(not(feature = "telegram-tdlib"), allow(dead_code))]
 enum LiveCall {
+    /// Make, take, or change a voice call.
+    Call(calls::CallAction),
     LoadChats,
     OpenChat(String),
     SendText {
@@ -838,6 +916,12 @@ impl TelegramAdapter {
             let source = self.api_source.clone();
             match call {
                 LiveCall::LoadChats => self.tdlib.load_chats(secrets, source, events),
+                LiveCall::Call(action) => self.tdlib.enqueue_message_action(
+                    tdlib::TdlibCommand::Call(action),
+                    secrets,
+                    source,
+                    events,
+                ),
                 LiveCall::OpenChat(conversation_id) => {
                     self.tdlib
                         .open_chat(conversation_id, secrets, source, events);
@@ -1095,7 +1179,7 @@ impl TelegramAdapter {
             let _ = (events, call);
             Err(AdapterError::Unavailable {
                 protocol: ProtocolId::Telegram,
-                reason: "TDLib unavailable in this build",
+                reason: status_text::NO_CLIENT,
             })
         }
     }
@@ -1373,7 +1457,7 @@ mod tests {
                 resend
                     .expect_err("feature off")
                     .to_string()
-                    .contains("TDLib unavailable")
+                    .contains(status_text::NO_CLIENT)
             );
         }
         let src = include_str!("tdlib.rs");
@@ -1619,6 +1703,8 @@ mod tests {
             "\"loadChats\"",
             "\"viewMessages\"",
             "\"getChatHistory\"",
+            "\"getChatHistory (older)\"",
+            "\"sendMessageAlbum\"",
             "\"sendMessage\"",
             "\"resendMessages\"",
             "\"setTdlibParameters\"",
@@ -1964,7 +2050,7 @@ mod tests {
                 valid
                     .expect_err("feature off")
                     .to_string()
-                    .contains("TDLib unavailable")
+                    .contains(status_text::NO_CLIENT)
             );
             assert!(matches!(
                 rx.try_recv().expect("ends without TDLib"),
@@ -2458,12 +2544,12 @@ mod tests {
             assert!(
                 send.expect_err("feature off")
                     .to_string()
-                    .contains("TDLib unavailable")
+                    .contains(status_text::NO_CLIENT)
             );
             assert!(
                 load.expect_err("feature off")
                     .to_string()
-                    .contains("TDLib unavailable")
+                    .contains(status_text::NO_CLIENT)
             );
         }
         while let Ok(event) = rx.try_recv() {

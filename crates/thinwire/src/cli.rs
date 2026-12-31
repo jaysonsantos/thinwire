@@ -304,7 +304,6 @@ const fn ask(command: Command) -> Action {
 }
 
 /// Run one command line. The result is the exit code of the process.
-#[must_use]
 pub fn run(invocation: Invocation) -> ExitCode {
     let lock = invocation.instance.or_else(InstanceLock::default_path);
     match invocation.action {
@@ -725,6 +724,7 @@ mod tests {
             loaded: true,
             messages: vec![MessageInfo {
                 id: "1".into(),
+                sender_id: None,
                 sender: "Ada".into(),
                 text: "hello".into(),
                 outbound: true,

@@ -6,7 +6,7 @@
 
 use eframe::egui::{self, RichText};
 use thinwire_core::{Intent, View};
-use thinwire_protocol::{ChatMessage, MessageActions, ProtocolId, Reaction};
+use thinwire_protocol::{ChatMessage, MessageActions, ProtocolId, Reaction, UserId};
 
 use super::theme::{self, radius, space};
 
@@ -235,22 +235,41 @@ pub(crate) fn reactions(
 /// paints its fill ([`Quote::paint`]) when its width is known, and makes the
 /// block a click target. A message that is not in the thread shows the
 /// quote that the reply carries (`carried`), else "An older message".
+/// `person` is the id and the name of the other person who wrote it.
+///
+/// In a bubble of another person in a group chat, the bar and the name of
+/// the quote have the color of the quoted sender ([`theme::sender_ink`]),
+/// as the name over a bubble of that sender has. A quote of an own message
+/// keeps the accent.
 pub(crate) fn quote(
     ui: &mut egui::Ui,
     replied: Option<&ChatMessage>,
     carried: Option<&thinwire_protocol::ReplyQuote>,
+    person: Option<(&UserId, &str)>,
     outbound: bool,
+    group: bool,
 ) -> Quote {
     let palette = theme::palette(ui);
+    let name = person.map_or("", |(_, name)| name);
+    let (sender, snippet, own) = match (replied, carried) {
+        (Some(message), _) => (
+            if message.outbound { "You" } else { name },
+            snippet(&message.body),
+            message.outbound,
+        ),
+        (None, Some(quote)) => (name, snippet(&quote.text), false),
+        (None, None) => ("", "An older message".to_owned(), false),
+    };
     let (bar, name, text) = if outbound {
         (palette.on_out, palette.on_out, palette.out_meta)
+    } else if group
+        && !own
+        && let Some((id, _)) = person
+    {
+        let ink = theme::sender_ink(id, ui.visuals().dark_mode);
+        (ink, ink, palette.text2)
     } else {
         (palette.accent, palette.accent, palette.text2)
-    };
-    let (sender, snippet) = match (replied, carried) {
-        (Some(message), _) => (message.sender.as_str(), snippet(&message.body)),
-        (None, Some(quote)) => (quote.sender.as_str(), snippet(&quote.text)),
-        (None, None) => ("", "An older message".to_owned()),
     };
     // The fill goes under the quote: its shape is added first and set when
     // the width of the bubble is known (`Quote::paint`).
@@ -315,7 +334,7 @@ pub(crate) fn reply_bar(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<In
     } else if let Some(message) = snapshot.reply_target() {
         (
             message,
-            format!("Reply to {}", message.sender),
+            format!("Reply to {}", snapshot.sender_name(message)),
             "Cancel reply",
             Intent::CancelReply,
         )
@@ -445,7 +464,7 @@ pub(crate) fn delete_dialog(ctx: &egui::Context, out: &mut Vec<Intent>) {
         ui.label(RichText::new("Delete this message?").strong());
         ui.add_space(space::S);
         if ask.me && ask.everyone {
-            ui.checkbox(&mut ask.for_everyone, "Also delete for everyone");
+            theme::checkbox(ui, true, &mut ask.for_everyone, "Also delete for everyone");
         } else if ask.everyone {
             ui.label("Every member of the chat loses it.");
         } else {

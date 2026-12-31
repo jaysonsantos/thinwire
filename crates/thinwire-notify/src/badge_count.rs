@@ -5,7 +5,7 @@
 //! - macOS: the badge of the Dock icon (`NSDockTile`). AppKit allows the
 //!   call on the main thread only, so [`BadgeCount::set`] runs there.
 //! - Linux: the signal `Update` of `com.canonical.Unity.LauncherEntry` on
-//!   the session bus, for `application://thinwire.desktop`. A launcher
+//!   the session bus, for the desktop file of [`crate::APP_ID`]. A launcher
 //!   that knows this interface shows the count on the entry of that
 //!   desktop file (KDE Plasma, Dash to Dock, Unity). A thread sends the
 //!   signal, so no D-Bus call runs on the UI thread.

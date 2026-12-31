@@ -115,8 +115,12 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     // needs the gateway (#487, #526).
     typing: cfg!(feature = "discord-bot"),
     mentions: false,
+    finds_mentions: false,
     message_search: false,
     mark_read: true,
+    calls: false,
+    adapter_call_sound: false,
+    voice_calls_only: false,
 };
 
 /// Builds the bot HTTP backend from an accepted token. Runs on the tokio worker.
@@ -1296,6 +1300,7 @@ mod tests {
             vec![super::api::MessageSummary {
                 id: 9,
                 author_id: 42,
+                webhook: false,
                 author: "ada".into(),
                 content: "news line".into(),
                 images: 0,
@@ -1552,7 +1557,13 @@ mod tests {
             vec!["hello guild", "[no text]", "reply from the bot"]
         );
         assert!(rows.iter().all(|row| row.conversation_id == id));
-        assert_eq!(rows[0].sender, "alice");
+        let alice = events.iter().find_map(|event| match event {
+            AdapterEvent::User { user, .. } => Some(user),
+            _ => None,
+        });
+        let alice = alice.expect("the author comes before the row");
+        assert_eq!(alice.name, "alice");
+        assert_eq!(rows[0].sender_id.as_ref(), Some(&alice.id));
         assert!(!rows[0].outbound);
         assert!(rows[2].outbound, "bot {BOT_ID} messages are outbound");
     }
@@ -1742,6 +1753,7 @@ mod tests {
                 duration_secs: 0,
                 width: 640,
                 height: 360,
+                gif: false,
             };
             let row = history
                 .iter_mut()

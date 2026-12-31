@@ -284,7 +284,11 @@ pub struct ChatInfo {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageInfo {
     pub id: String,
-    /// The sender name. Empty for an own message of some protocols.
+    /// The id of the sender. Two people can have one name, and a name can
+    /// change. An own message has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
+    /// The sender name, for a person who reads the reply.
     pub sender: String,
     pub text: String,
     pub outbound: bool,
@@ -492,7 +496,9 @@ fn status(view: &View<'_>) -> Reply {
     let accounts = view
         .accounts
         .iter()
-        .filter(|row| row.signal_retained.is_none() && view.shows_in_switcher(row.caps.id))
+        .filter(|row| row.signal_retained.is_none() && view.account_surface_visible(row.caps.id))
+        // A new account after account 0 is no account before it links.
+        .filter(|row| row.caps.id.slot() == 0 || !view.is_unfinished(row.caps.id))
         .map(|row| AccountInfo {
             account: row.caps.id.key(),
             name: row.caps.id.label(),
@@ -583,11 +589,14 @@ fn messages(view: &View<'_>, account: &str, chat: &str, limit: Option<u32>) -> R
     let skip = rows.len().saturating_sub(row_count(limit));
     Reply::Messages {
         loaded: true,
-        messages: rows[skip..].iter().map(message_info).collect(),
+        messages: rows[skip..]
+            .iter()
+            .map(|row| message_info(row, view.sender_name(row)))
+            .collect(),
     }
 }
 
-fn message_info(row: &ChatMessage) -> MessageInfo {
+fn message_info(row: &ChatMessage, sender: &str) -> MessageInfo {
     let media = if row.video.is_some() {
         Some("video")
     } else if row.photo.is_some() {
@@ -607,7 +616,8 @@ fn message_info(row: &ChatMessage) -> MessageInfo {
     });
     MessageInfo {
         id: row.id.clone(),
-        sender: row.sender.clone(),
+        sender_id: row.sender_id.as_ref().map(|id| id.as_str().to_owned()),
+        sender: sender.to_owned(),
         text: row.body.clone(),
         outbound: row.outbound,
         sent_at: row.sent_at,
@@ -1176,6 +1186,19 @@ mod tests {
         };
         assert!(loaded);
         assert_eq!(messages.len(), 2);
+        let view = core.view();
+        for info in &messages {
+            let rows = view.selected_messages();
+            let row = rows.iter().find(|row| row.id == info.id).expect("the row");
+            assert_eq!(info.sender_id.is_none(), info.outbound);
+            assert_eq!(
+                info.sender_id.as_deref(),
+                row.sender_id
+                    .as_ref()
+                    .map(thinwire_protocol::UserId::as_str)
+            );
+            assert_eq!(info.sender, view.sender_name(row));
+        }
         let newest = core
             .view()
             .selected_messages()
@@ -1347,6 +1370,7 @@ mod tests {
             loaded: true,
             messages: vec![MessageInfo {
                 id: "1".into(),
+                sender_id: Some("telegram:777".into()),
                 sender: "Ada Park".into(),
                 text: "the door code is 4711".into(),
                 outbound: false,
@@ -1358,7 +1382,7 @@ mod tests {
             }],
         };
         let text = format!("{reply:?}");
-        for secret in ["Ada", "4711"] {
+        for secret in ["777", "Ada", "4711"] {
             assert!(!text.contains(secret), "{text}");
         }
     }

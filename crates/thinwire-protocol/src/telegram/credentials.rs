@@ -318,12 +318,17 @@ mod tests {
             "macOS payload must be an app bundle"
         );
         assert!(stage.contains("Contents/MacOS/thinwire"));
-        assert!(stage.contains("dev.jaysonsantos.thinwire"));
-        assert!(stage.contains("CFBundleExecutable"));
-        assert!(stage.contains("CFBundlePackageType"));
-        assert!(stage.contains("<string>APPL</string>"));
-        assert!(stage.contains("NSHighResolutionCapable"));
-        assert!(stage.contains("<string>11.0</string>"));
+        assert!(
+            stage.contains("crates/thinwire/assets/Info.plist.in"),
+            "the bundle must get its Info.plist from the shared template"
+        );
+        let plist = include_str!("../../../thinwire/assets/Info.plist.in");
+        assert!(plist.contains("<string>dev.jaysonsantos.thinwire</string>"));
+        assert!(plist.contains("CFBundleExecutable"));
+        assert!(plist.contains("CFBundlePackageType"));
+        assert!(plist.contains("<string>APPL</string>"));
+        assert!(plist.contains("NSHighResolutionCapable"));
+        assert!(plist.contains("<string>11.0</string>"));
         assert!(stage.contains("Contents/Resources"));
         assert!(
             stage.contains("codesign --force --sign - \"$app\""),

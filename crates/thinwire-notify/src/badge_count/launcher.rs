@@ -11,10 +11,8 @@ use std::time::Duration;
 
 use zbus::zvariant::Value;
 
-use crate::BackendError;
+use crate::{APP_ID, BackendError};
 
-/// The launcher finds the entry by the desktop file of the app.
-const APP_URI: &str = "application://thinwire.desktop";
 const INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
 /// The path has no meaning for a launcher: it reads the signal of each path.
 const OBJECT_PATH: &str = "/com/thinwire/LauncherEntry";
@@ -102,13 +100,14 @@ fn run(messages: &Receiver<Message>, mut emit: impl Emit) {
     }
 }
 
-/// The body of the `Update` signal: the app and its properties.
-fn update_body(count: u32) -> (&'static str, HashMap<&'static str, Value<'static>>) {
+/// The body of the `Update` signal: the app and its properties. The
+/// launcher finds the entry by the name of the desktop file of the app.
+fn update_body(count: u32) -> (String, HashMap<&'static str, Value<'static>>) {
     let properties = HashMap::from([
         ("count", Value::I64(i64::from(count))),
         ("count-visible", Value::Bool(count > 0)),
     ]);
-    (APP_URI, properties)
+    (format!("application://{APP_ID}.desktop"), properties)
 }
 
 /// The session bus. The connection opens with the first signal.
@@ -158,7 +157,7 @@ mod tests {
     #[test]
     fn the_signal_has_the_count_and_shows_it_only_over_zero() {
         let (app, properties) = update_body(3);
-        assert_eq!(app, "application://thinwire.desktop");
+        assert_eq!(app, "application://dev.jaysonsantos.thinwire.desktop");
         assert_eq!(properties.get("count"), Some(&Value::I64(3)));
         assert_eq!(properties.get("count-visible"), Some(&Value::Bool(true)));
         let (_, properties) = update_body(0);

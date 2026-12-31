@@ -4,7 +4,7 @@
 //! The query, the text, the names, and the ids are user data. Nothing here
 //! goes to a log line.
 
-use super::inbox::{self, InboxMessage, NameBook};
+use super::inbox::{self, InboxMessage};
 use crate::{FOUND_MESSAGES_LIMIT, FoundMessage};
 
 /// The most messages that one request asks TDLib for.
@@ -36,18 +36,13 @@ pub(super) fn scope(conversation_id: Option<&str>, query: &str) -> Option<Scope>
 /// are those of the same message in a history page (`to_chat_message`), so
 /// the core finds the message in its thread. The text is cut around the
 /// match.
-pub(super) fn found(
-    message: &InboxMessage,
-    names: &NameBook,
-    chat_title: Option<&str>,
-    query: &str,
-) -> FoundMessage {
-    let row = inbox::to_chat_message(message, names, chat_title);
+pub(super) fn found(message: &InboxMessage, query: &str) -> FoundMessage {
+    let row = inbox::to_chat_message(message);
     FoundMessage {
         conversation_id: row.conversation_id,
         message_id: row.id,
         topic: row.topic,
-        sender: row.sender,
+        sender_id: row.sender_id,
         outbound: row.outbound,
         sent_at: row.sent_at,
         text: FoundMessage::cut_text(&row.body, query),
@@ -70,6 +65,7 @@ mod tests {
             delivery: Delivery::Sent,
             sent_at: 1_700_000_000,
             topic: None,
+            mentions_me: false,
         }
     }
 
@@ -88,11 +84,9 @@ mod tests {
     /// The row has the ids that a history page gives the same message.
     #[test]
     fn a_found_message_has_the_ids_of_its_history_row() {
-        let mut names = NameBook::new();
-        names.remember_user(5, "Ada", "Park");
         let mut source = message("Tea at five?");
         source.topic = Some(MessageTopic::Forum(3));
-        let row = found(&source, &names, Some("Book club"), "tea");
+        let row = found(&source, "tea");
         assert_eq!(row.conversation_id, inbox::conversation_id(42));
         assert_eq!(row.message_id, inbox::message_id(42, 7));
         assert_eq!(
@@ -101,30 +95,30 @@ mod tests {
             "the id parses back"
         );
         assert_eq!(row.topic, Some(MessageTopic::Forum(3)));
-        assert_eq!(row.sender, "Ada Park");
+        assert_eq!(row.sender_id, Some(MessageParty::User(5).id()));
         assert!(!row.outbound);
         assert_eq!(row.sent_at, 1_700_000_000);
         assert_eq!(row.text, "Tea at five?");
     }
 
-    /// A channel post has the chat name as its sender, and a message of
+    /// A channel post has the chat as its sender, and a message of
     /// this account is outbound.
     #[test]
     fn a_post_and_an_own_message_have_their_sender() {
-        let names = NameBook::new();
         let mut post = message("News");
         post.party = MessageParty::Chat(42);
-        assert_eq!(found(&post, &names, Some("Daily"), "news").sender, "Daily");
+        let sender = found(&post, "news").sender_id;
+        assert_eq!(sender, Some(MessageParty::Chat(42).id()));
         let mut own = message("News");
         own.outgoing = true;
-        assert!(found(&own, &names, None, "news").outbound);
+        assert!(found(&own, "news").outbound);
     }
 
     /// A long text keeps the part with the match.
     #[test]
     fn a_long_text_is_cut_around_the_match() {
         let body = format!("{} needle {}", "a ".repeat(600), "b ".repeat(600));
-        let row = found(&message(&body), &NameBook::new(), None, "NEEDLE");
+        let row = found(&message(&body), "NEEDLE");
         assert!(row.text.chars().count() <= FOUND_TEXT_CHARS);
         assert!(row.text.contains("needle"));
     }

@@ -142,6 +142,7 @@ async fn run(cli: Cli) -> i32 {
         helper_version: env!("CARGO_PKG_VERSION"),
         // Signal links with a QR only: no phone number crosses the pipe.
         phone: None,
+        calls: None,
     };
     let adapter = SignalAdapter::new();
     match serve(Box::new(adapter), config, tokio::io::stdin(), stdout).await {

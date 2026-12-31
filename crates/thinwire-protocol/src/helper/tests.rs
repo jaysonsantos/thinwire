@@ -28,6 +28,7 @@ use crate::adapter::{
     emit_chat_list_loaded, emit_conversation, emit_history_loaded, emit_message,
     emit_older_history_loaded, emit_send_accepted, emit_send_rejected, emit_status, emit_stopped,
 };
+use crate::call::{CallBus, CallEnd, CallMedia, CallPacket, CallPhase, CallUpdate};
 use crate::contract::Contract;
 use crate::whatsapp::WhatsAppPhoneVault;
 
@@ -54,8 +55,12 @@ const CAPS: ProtocolCapabilities = ProtocolCapabilities {
     message_actions: crate::MessageActions::NONE,
     typing: false,
     mentions: false,
+    finds_mentions: false,
     message_search: false,
     mark_read: false,
+    calls: false,
+    adapter_call_sound: false,
+    voice_calls_only: false,
 };
 
 /// Short waits, so a restart test takes milliseconds.
@@ -145,6 +150,8 @@ struct Lab {
     adapter_shut_down: AtomicBool,
     /// Unlink commands that the fake adapter got.
     unlinks: AtomicU32,
+    /// The media of the calls, on the side of the helper.
+    calls: Arc<CallBus>,
 }
 
 impl Lab {
@@ -164,6 +171,7 @@ impl Lab {
             release: Notify::new(),
             adapter_shut_down: AtomicBool::new(false),
             unlinks: AtomicU32::new(0),
+            calls: Arc::default(),
         })
     }
 
@@ -284,6 +292,7 @@ async fn fake_process(lab: Arc<Lab>, stdin: DuplexStream, mut stdout: DuplexStre
             let config = ServeConfig {
                 helper_version: "fake",
                 phone: Some(phone),
+                calls: Some(Arc::clone(&lab.calls)),
             };
             let _ = serve(Box::new(adapter), config, stdin, stdout).await;
         }
@@ -358,6 +367,7 @@ impl GatedFake {
             muted: false,
             has_topics: false,
             avatar: Default::default(),
+            mentions_notify: false,
         }
     }
 
@@ -366,7 +376,6 @@ impl GatedFake {
             protocol: PROTOCOL,
             conversation_id: CHAT.into(),
             id: id.into(),
-            sender: "Ana".into(),
             body: body.into(),
             outbound,
             delivery: Delivery::Sent,
@@ -384,6 +393,8 @@ impl GatedFake {
             edited: false,
             keyboard: None,
             link_preview: None,
+            sender_id: (!outbound).then(|| crate::UserId::new("Ana")),
+            mentions_me: false,
         }
     }
 
@@ -465,6 +476,8 @@ impl ProtocolAdapter for GatedFake {
                 conversation_id, ..
             } => {
                 if self.linked && conversation_id == CHAT {
+                    let ana = crate::User::named(crate::UserId::new("Ana"), "Ana");
+                    crate::adapter::emit_user(events, PROTOCOL, ana);
                     emit_message(events, Self::message("m1", "hello", false));
                 } else {
                     Self::failed(events, Some(conversation_id.clone()));
@@ -517,6 +530,29 @@ impl ProtocolAdapter for GatedFake {
                 None,
                 None,
             ),
+            AdapterCommand::StartCall {
+                conversation_id,
+                video,
+                ..
+            } => {
+                let _ = events.send(AdapterEvent::Call {
+                    protocol: PROTOCOL,
+                    update: CallUpdate {
+                        call: 1,
+                        conversation_id,
+                        title: "Ana".into(),
+                        outbound: true,
+                        video,
+                        phase: CallPhase::Active,
+                        muted: false,
+                        camera: video,
+                        peer_muted: false,
+                        peer_camera: video,
+                        video_asked: false,
+                        rings: false,
+                    },
+                });
+            }
             AdapterCommand::Unlink { .. } => {
                 self.lab.unlinks.fetch_add(1, Ordering::SeqCst);
                 self.acknowledged = false;
@@ -1020,6 +1056,61 @@ async fn a_helper_that_dies_starts_again_and_the_account_links_again() {
             *event == AdapterEvent::ChatListLoaded { protocol: PROTOCOL }
         })
         .await;
+}
+
+/// ADR 0019: the media of a call crosses the pipe in both directions, with
+/// no `Ack`, and a helper that dies ends its call.
+#[tokio::test]
+async fn call_media_crosses_the_pipe_and_a_dead_helper_ends_the_call() {
+    let mut probe = Probe::start(Mode::Serve);
+    let bus = Arc::new(CallBus::default());
+    probe.adapter = helper_adapter(&probe.lab, &probe.phone).with_calls(Arc::clone(&bus));
+    assert!(probe.adapter.capabilities().calls);
+    probe.adapter.start(probe.tx.clone());
+    probe.pair(1);
+    probe.until_account(AccountState::Linked).await;
+    probe.send(AdapterCommand::StartCall {
+        protocol: PROTOCOL,
+        conversation_id: CHAT.into(),
+        video: true,
+    });
+    probe
+        .until("Call", |event| matches!(event, AdapterEvent::Call { .. }))
+        .await;
+    let sound = CallPacket {
+        call: 1,
+        media: CallMedia::Audio(vec![-7; crate::call::CALL_AUDIO_FRAME]),
+    };
+    let picture = CallPacket {
+        call: 1,
+        media: CallMedia::Video {
+            data: vec![0, 0, 0, 1, 0x65, 9],
+            timestamp: 77,
+            keyframe: true,
+            orientation: 1,
+        },
+    };
+    let wait = |queue: &'static str| move |_| panic!("no media {queue}");
+    for packet in [sound, picture] {
+        bus.to_service.push(packet.clone());
+        let there = tokio::time::timeout(EVENT_WAIT, probe.lab.calls.to_service.next())
+            .await
+            .unwrap_or_else(wait("in the helper"));
+        assert_eq!(there, packet);
+        probe.lab.calls.from_service.push(packet.clone());
+        let here = tokio::time::timeout(EVENT_WAIT, bus.from_service.next())
+            .await
+            .unwrap_or_else(wait("in the app"));
+        assert_eq!(here, packet);
+    }
+    probe.lab.crash.notify_one();
+    probe
+        .until("the end of the call", |event| {
+            matches!(event, AdapterEvent::Call { update, .. }
+                if update.phase == CallPhase::Ended(CallEnd::Failed))
+        })
+        .await;
+    probe.until_account(AccountState::Linked).await;
 }
 
 /// ADR 0012 "Failure": every open send and retry gets `SendRejected` when
@@ -1641,6 +1732,7 @@ impl Served {
         let config = ServeConfig {
             helper_version: "fake",
             phone: Some(phone),
+            calls: None,
         };
         let task = tokio::spawn(serve(Box::new(adapter), config, helper_in, helper_out));
         Self {

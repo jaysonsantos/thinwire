@@ -23,12 +23,15 @@ if grep -E '^thinwire-(signal|whatsapp)[ @]' <<<"$tree"; then
 fi
 
 playback="$(grep -R -n -E --include='*.rs' 'use (rodio|cpal|symphonia)\b' crates || true)"
-allowed="crates/thinwire/src/app/audio/engine.rs"
+# The player of voice files.
+allowed=(
+  "crates/thinwire/src/app/audio/engine.rs"
+)
 if [[ -n "$playback" ]]; then
   while IFS= read -r hit; do
     file="${hit%%:*}"
-    if [[ "$file" != "$allowed" ]]; then
-      echo "audio playback import outside $allowed: $hit" >&2
+    if [[ " ${allowed[*]} " != *" $file "* ]]; then
+      echo "audio playback import outside ${allowed[*]}: $hit" >&2
       exit 1
     fi
   done <<<"$playback"
