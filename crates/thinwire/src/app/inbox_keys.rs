@@ -335,11 +335,27 @@ fn a_busy_helper_row_reads_busy_and_has_no_restart() {
     );
 }
 
-/// ADR 0013 decision 6: with no helper program the account keeps its row
-/// and shows "WhatsApp helper missing. Reinstall thinwire."
+/// Give the ready inbox a linked account of `protocol` with no helper
+/// program.
+fn linked_with_no_helper(protocol: ProtocolId) -> InboxUi {
+    let mut state = InboxUi::ready();
+    show_protocol(&mut state.snapshot, protocol);
+    state.snapshot.apply(AdapterEvent::Account {
+        protocol,
+        state: thinwire_protocol::AccountState::Linked,
+    });
+    state.snapshot.apply(AdapterEvent::Helper {
+        protocol,
+        state: HelperState::Missing,
+    });
+    state
+}
+
+/// ADR 0013 decision 6: with no helper program a linked account keeps its
+/// row and shows "WhatsApp helper missing. Reinstall thinwire."
 #[test]
 fn a_missing_helper_row_says_reinstall() {
-    let mut harness = harness(InboxUi::with_whatsapp_helper(HelperState::Missing));
+    let mut harness = harness(linked_with_no_helper(ProtocolId::WhatsApp));
     harness.run();
     harness.get_by_label("Helper missing");
     harness.get_by_label("WhatsApp helper missing. Reinstall thinwire.");
@@ -368,17 +384,38 @@ fn a_stopped_signal_helper_row_has_restart_and_the_whatsapp_row_does_not() {
     assert_eq!(harness.state().restarts, [ProtocolId::Signal]);
 }
 
-/// ADR 0013 decision 6 for Signal: with no helper program the account
+/// A service that the user never added has no row and no tile. Its entry
+/// is in Add account, and a click there gives it a row.
+#[test]
+fn a_service_that_is_not_added_is_only_in_add_account() {
+    for collapsed in [false, true] {
+        let mut state = InboxUi::ready();
+        show_protocol(&mut state.snapshot, ProtocolId::Discord);
+        state.settings.set_rail_collapsed(collapsed);
+        let mut harness = harness(state);
+        harness.run();
+        assert!(harness.query_by_label("Discord").is_none(), "{collapsed}");
+        harness.get_by_label("Add account").click();
+        harness.run();
+        harness.get_by_label("Add a Discord account");
+
+        harness
+            .state_mut()
+            .snapshot
+            .select_protocol(ProtocolId::Discord);
+        harness.run();
+        assert!(
+            harness.query_all_by_label("Discord").next().is_some(),
+            "{collapsed}: the open account has a row"
+        );
+    }
+}
+
+/// ADR 0013 decision 6 for Signal: with no helper program a linked account
 /// keeps its row and shows "Signal helper missing. Reinstall thinwire."
 #[test]
 fn a_missing_signal_helper_row_says_reinstall() {
-    let mut state = InboxUi::ready();
-    show_protocol(&mut state.snapshot, ProtocolId::Signal);
-    state.snapshot.apply(AdapterEvent::Helper {
-        protocol: ProtocolId::Signal,
-        state: HelperState::Missing,
-    });
-    let mut harness = harness(state);
+    let mut harness = harness(linked_with_no_helper(ProtocolId::Signal));
     harness.run();
     harness.get_by_label("Helper missing");
     harness.get_by_label("Signal helper missing. Reinstall thinwire.");

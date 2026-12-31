@@ -577,8 +577,8 @@ impl Core {
     /// End each unlink whose row left the linked state. The thinwire mutes
     /// of the account go: the next account must not get them. An account
     /// after account 0 leaves the sidebar and the settings, as Remove does.
-    /// Account 0 stays as a row that is not linked. When no other account
-    /// of its protocol is linked, the saved gate acceptance goes too, so
+    /// Account 0 leaves the sidebar and stays in Add account. When no other
+    /// account of its protocol is linked, the saved gate acceptance goes too, so
     /// the next start does not start the helper by itself.
     fn finish_unlinks(&mut self) {
         self.unlinking
@@ -2109,6 +2109,14 @@ mod tests {
             &Handle::current(),
             CoreConfig::new(settings).with_memory_secrets(),
         );
+        // The sidebar shows account 0 when it is linked.
+        let link = |core: &mut Core| {
+            core.state.apply(AdapterEvent::Account {
+                protocol: ProtocolId::Telegram,
+                state: thinwire_protocol::AccountState::Linked,
+            });
+        };
+        link(&mut core);
         let shown = |core: &Core| -> Vec<ProtocolId> {
             let view = core.view();
             view.account_ids()
@@ -2140,10 +2148,11 @@ mod tests {
 
         let mut saved = path_settings;
         saved.set_account_order(core.settings.account_order().to_vec());
-        let restarted = Core::new(
+        let mut restarted = Core::new(
             &Handle::current(),
             CoreConfig::new(saved).with_memory_secrets(),
         );
+        link(&mut restarted);
         assert_eq!(shown(&restarted), after);
     }
 

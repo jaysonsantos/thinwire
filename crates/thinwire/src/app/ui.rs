@@ -465,6 +465,16 @@ fn add_account_menu(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent
                 format!("Add a {} account", kind.display_name()),
             )
         });
+        // The sidebar has no row for a service that is not linked, so the
+        // reason is here.
+        let missing = snapshot
+            .accounts
+            .iter()
+            .find(|row| row.caps.id == first && row.helper_missing());
+        let entry = match missing {
+            Some(row) => entry.on_disabled_hover_text(row.helper_missing_text()),
+            None => entry,
+        };
         if entry.clicked() {
             out.push(Intent::AddAccount(kind));
             ui.close();
@@ -1132,7 +1142,7 @@ fn collapsed_rail(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>)
                     }
                     let mut clicked = None;
                     for account in snapshot.accounts.iter() {
-                        if !snapshot.shows_in_switcher(account.caps.id) {
+                        if !snapshot.row_in_sidebar(account) {
                             continue;
                         }
                         let unread = snapshot.account_row_unread(account);
@@ -1371,7 +1381,7 @@ fn account_rows(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
     }
     let mut clicked: Option<ProtocolId> = None;
     for account in snapshot.accounts.iter() {
-        if !snapshot.shows_in_switcher(account.caps.id) {
+        if !snapshot.row_in_sidebar(account) {
             continue;
         }
         let unread = snapshot.account_row_unread(account);

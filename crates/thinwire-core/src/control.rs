@@ -496,7 +496,7 @@ fn status(view: &View<'_>) -> Reply {
     let accounts = view
         .accounts
         .iter()
-        .filter(|row| row.signal_retained.is_none() && view.shows_in_switcher(row.caps.id))
+        .filter(|row| row.signal_retained.is_none() && view.account_surface_visible(row.caps.id))
         .map(|row| AccountInfo {
             account: row.caps.id.key(),
             name: row.caps.id.label(),

@@ -34,8 +34,8 @@ pub enum Intent {
     RemoveAccount(ProtocolId),
     /// Unlink a linked account: log out where the protocol has a log out,
     /// and remove the saved session or the saved token. A frontend asks the
-    /// user first. Account 0 stays as a row that is not linked. An account
-    /// after account 0 leaves the sidebar and the settings.
+    /// user first. Account 0 leaves the sidebar and stays in Add account. An
+    /// account after account 0 leaves the sidebar and the settings.
     UnlinkAccount(ProtocolId),
     /// Show one previous Signal account. The slot is not an account id.
     /// Sending stays off. The history stays.
