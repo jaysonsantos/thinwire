@@ -995,20 +995,24 @@ mod tests {
     const FAKE: &str = "test device";
     const BROKEN: &str = "broken device";
 
+    /// A test never opens a device of the computer. So a fake device that
+    /// GStreamer cannot make ends the test: `None` gives the real one.
     pub(super) fn fake_device(kind: CallDeviceKind, name: Option<&str>) -> Option<gst::Element> {
         let factory = match (name?, kind) {
             (FAKE, CallDeviceKind::Camera) => "videotestsrc",
             (FAKE, CallDeviceKind::Microphone) => "audiotestsrc",
             (FAKE, CallDeviceKind::Speaker) => "fakesink",
             (BROKEN, _) => {
-                return gst::ElementFactory::make("filesrc")
+                let element = gst::ElementFactory::make("filesrc")
                     .property("location", "/thinwire-no-such-device")
-                    .build()
-                    .ok();
+                    .build();
+                return Some(element.expect("the broken test device"));
             }
             _ => return None,
         };
-        let element = gst::ElementFactory::make(factory).build().ok()?;
+        let element = gst::ElementFactory::make(factory)
+            .build()
+            .expect("the plugin of the test device");
         if factory == "fakesink" {
             element.set_property("sync", true);
         } else {
