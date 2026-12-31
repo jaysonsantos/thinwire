@@ -94,6 +94,7 @@ fn spawn_applier(folder: &Path, staging: &Path, unpacked: &Path) -> Result<(), P
     let exe = std::env::current_exe().map_err(|_| SWAP_FAILED)?;
     let applier = staging.join(APPLIER_NAME);
     fs::copy(&exe, &applier).map_err(|_| SWAP_FAILED)?;
+    winapply::copy_libraries(folder, staging).map_err(|_| SWAP_FAILED)?;
     let mut command = Command::new(&applier);
     command
         .arg(APPLY_WINDOWS_FLAG)

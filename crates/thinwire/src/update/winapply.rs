@@ -1,8 +1,9 @@
 //! The file steps of the Windows install: unpack a verified archive, and
 //! put its files in the place of the installed files.
 //!
-//! The Windows archive is flat: `thinwire.exe`, the two helpers, `BUILD_ID`,
-//! `LICENSE`, and the folder `THIRD_PARTY_NOTICES`. The installer moves each
+//! The Windows archive is flat: `thinwire.exe`, the two helpers, the
+//! GStreamer libraries, `BUILD_ID`, `LICENSE`, and the folders
+//! `gstreamer-1.0` and `THIRD_PARTY_NOTICES`. The installer moves each
 //! installed entry with the name of a new entry into `.thinwire-update/previous`,
 //! then moves the new entry in. A failure moves every entry back. The next
 //! start deletes `.thinwire-update`. The installer touches no other file of
@@ -173,6 +174,24 @@ fn undo(staged: &Path, done: Vec<(PathBuf, Option<PathBuf>)>, rename: &mut Renam
     }
 }
 
+/// Copy each library next to the program into `to`. The installer is a copy
+/// of the program in another folder, and Windows looks for the libraries of
+/// a program in the folder of that program (ADR 0015).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn copy_libraries(from: &Path, to: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is_library = Path::new(&name)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"));
+        if is_library && entry.file_type()?.is_file() {
+            fs::copy(entry.path(), to.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
 fn remove_any(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
@@ -315,6 +334,33 @@ mod tests {
         entries.retain(|(name, _)| *name != "./thinwire-signal-helper.exe");
         let missing = pack(&dir, &entries);
         assert_eq!(unpack(&missing, &staged, BUILD), Err(BAD_SIGNATURE));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_installer_copy_gets_each_library_and_nothing_else() {
+        let dir = scratch("libraries");
+        let install = dir.join("install");
+        let staging = install.join(STAGING_DIR);
+        fs::create_dir_all(install.join("gstreamer-1.0")).expect("install");
+        fs::create_dir_all(&staging).expect("staging");
+        fs::write(install.join("thinwire.exe"), b"app").expect("app");
+        fs::write(install.join("gstreamer-1.0-0.dll"), b"new").expect("library");
+        fs::write(install.join("GLIB-2.0-0.DLL"), b"glib").expect("library");
+        fs::write(install.join("gstreamer-1.0/gstapp.dll"), b"plugin").expect("plugin");
+        // An earlier install that did not finish left an old copy.
+        fs::write(staging.join("gstreamer-1.0-0.dll"), b"old").expect("stale");
+        copy_libraries(&install, &staging).expect("copy");
+        let mut names: Vec<_> = fs::read_dir(&staging)
+            .expect("staging")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["GLIB-2.0-0.DLL", "gstreamer-1.0-0.dll"]);
+        assert_eq!(
+            fs::read(staging.join("gstreamer-1.0-0.dll")).expect("copy"),
+            b"new"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

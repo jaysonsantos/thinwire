@@ -43,12 +43,16 @@ const KEYFRAME_WAIT: Duration = Duration::from_millis(500);
 
 /// H.264 encoders, the best first. Each one makes a low delay stream with
 /// no B frames. An encoder that is not there, or that does not take a
-/// property, gives the place to the next one.
+/// property, gives the place to the next one. The Media Foundation encoder of
+/// Windows has only the properties that the driver knows, so its second line
+/// has the one that is always there. It makes B frames only when asked.
 const ENCODERS: &[&str] = &[
     "openh264enc bitrate=700000 rate-control=bitrate complexity=low gop-size=60",
     "x264enc tune=zerolatency speed-preset=veryfast bitrate=700 key-int-max=60 bframes=0",
     "vtenc_h264 realtime=true allow-frame-reordering=false bitrate=700 max-keyframe-interval=60",
     "vah264enc bitrate=700 key-int-max=60 b-frames=0",
+    "mfh264enc low-latency=true rc-mode=cbr bitrate=700 gop-size=60",
+    "mfh264enc bitrate=700",
 ];
 
 const DECODERS: &[&str] = &[
@@ -56,6 +60,7 @@ const DECODERS: &[&str] = &[
     "openh264dec",
     "vtdec",
     "vah264dec",
+    "d3d11h264dec",
 ];
 
 /// What the camera gives. A camera can offer a large picture at 5 pictures
@@ -1024,6 +1029,13 @@ mod tests {
         gst::ElementFactory::find(element).is_some()
     }
 
+    /// This system has an element of the list. The first word is its name.
+    fn any_of(list: &[&str]) -> bool {
+        list.iter()
+            .filter_map(|line| line.split_whitespace().next())
+            .any(has)
+    }
+
     fn wait<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
         let end = Instant::now() + Duration::from_secs(15);
         while Instant::now() < end {
@@ -1041,9 +1053,7 @@ mod tests {
     #[test]
     fn a_call_sends_its_camera_and_shows_the_other_one() {
         init().expect("gstreamer");
-        let encodes = ["openh264enc", "x264enc", "vtenc_h264", "vah264enc"];
-        let decodes = ["avdec_h264", "openh264dec", "vtdec", "vah264dec"];
-        if !encodes.into_iter().any(has) || !decodes.into_iter().any(has) || !has("h264parse") {
+        if !any_of(ENCODERS) || !any_of(DECODERS) || !has("h264parse") {
             eprintln!("skipped: this system has no H.264 encoder and decoder");
             return;
         }
@@ -1123,6 +1133,41 @@ mod tests {
         while bus.to_service.try_next().is_some() {}
         std::thread::sleep(Duration::from_millis(300));
         assert!(bus.to_service.try_next().is_none());
+    }
+
+    /// The sending half needs no decoder. The Windows job of the CI has no
+    /// graphics card that decodes H.264, so this is its test of the encoder
+    /// that the release uses there.
+    #[test]
+    fn a_camera_sends_pictures_from_a_keyframe_on() {
+        init().expect("gstreamer");
+        if !cfg!(windows) && (!any_of(ENCODERS) || !has("h264parse")) {
+            eprintln!("skipped: this system has no H.264 encoder");
+            return;
+        }
+        let bus = Arc::new(CallBus::default());
+        let mut engine = CallEngine::new(|| {});
+        engine.set(Want {
+            target: Some(CallTarget {
+                call: 3,
+                bus: Arc::clone(&bus),
+            }),
+            camera: true,
+            microphone: false,
+            devices: devices(FAKE, FAKE),
+        });
+        let mut pictures = 0;
+        wait("five pictures", || {
+            while let Some(packet) = bus.to_service.try_next() {
+                if let CallMedia::Video { data, keyframe, .. } = packet.media {
+                    assert!(data.starts_with(&[0, 0, 0, 1]), "Annex B");
+                    assert!(pictures > 0 || keyframe, "a keyframe first");
+                    pictures += 1;
+                }
+            }
+            (pictures >= 5).then_some(())
+        });
+        assert!(engine.problems().is_empty(), "{:?}", engine.problems());
     }
 
     #[test]

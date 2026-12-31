@@ -150,6 +150,7 @@ jobs:
     outputs:
       notify: ${{ steps.diff.outputs.notify }}
       helpers: ${{ steps.diff.outputs.helpers }}
+      video: ${{ steps.diff.outputs.video }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -163,6 +164,7 @@ jobs:
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git fetch --depth=1 --no-tags origin "$BASE"; then
             echo "notify=true" >> "$GITHUB_OUTPUT"
             echo "helpers=true" >> "$GITHUB_OUTPUT"
+            echo "video=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           shared='Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$'
@@ -170,6 +172,9 @@ jobs:
           # The helper adapter is in thinwire-protocol: its manifest (tokio
           # process support), the adapter contract, and the helper module.
           helpers="^(crates/thinwire-ipc/|crates/thinwire-whatsapp/|crates/thinwire-signal/|crates/thinwire-protocol/Cargo\.toml$|crates/thinwire-protocol/src/(helper/|adapter\.rs$|lib\.rs$|whatsapp\.rs$|signal\.rs$)|scripts/stage-helper\.sh$|scripts/install-protoc\.sh$|${shared})"
+          # The GStreamer runtime of the Windows archive, the player and the
+          # call engine that load it, and the installer of an update that needs it.
+          video="^(crates/thinwire/src/app/(video|call)/|crates/thinwire/src/update/|scripts/(install|bundle)-gstreamer-windows\.sh$|${shared})"
           changed="$(git diff --name-only "$BASE" HEAD)"
           if grep -Eq "$notify" <<<"$changed"; then
             echo "notify=true" >> "$GITHUB_OUTPUT"
@@ -180,6 +185,11 @@ jobs:
             echo "helpers=true" >> "$GITHUB_OUTPUT"
           else
             echo "helpers=false" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -Eq "$video" <<<"$changed"; then
+            echo "video=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "video=false" >> "$GITHUB_OUTPUT"
           fi
 
   notify-os:
@@ -285,6 +295,52 @@ jobs:
             THINWIRE_SIGNAL_HELPER_BIN="target/debug/thinwire-signal-helper${suffix}" \
             scripts/stage-helper.sh "$RUNNER_TEMP/payload" "target/debug/thinwire${suffix}"
 
+  # ADR 0015: the Windows archive carries a small GStreamer runtime. Build
+  # the app with `video`, make that runtime, start the app with no other
+  # GStreamer on the PATH, and play a clip and open the test devices of a
+  # call with these plugins only.
+  video-windows:
+    needs: changes
+    if: needs.changes.outputs.video == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup show
+      - name: Install GStreamer
+        run: |
+          pc="$(cygpath -m "$RUNNER_TEMP")/gstreamer-pkgconfig"
+          scripts/install-gstreamer-windows.sh "$pc"
+          echo "PKG_CONFIG=${pc}/pkg-config.exe" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=${pc}" >> "$GITHUB_ENV"
+      - name: Build the app and its tests
+        run: |
+          cargo build -p thinwire --features video,whatsapp-web --locked
+          cargo test -p thinwire --features video,whatsapp-web --lib --bins --locked --no-run
+      - name: Start the app with the bundled runtime
+        run: |
+          mkdir -p payload
+          cp target/debug/thinwire.exe payload/
+          scripts/bundle-gstreamer-windows.sh payload
+          # An unknown command ends with status 2. A missing library ends
+          # the program before main with another status.
+          status=0
+          payload/thinwire.exe no-such-command || status=$?
+          test "$status" -eq 2
+      - name: Test clips and calls with the bundled plugins
+        run: |
+          PATH="$PWD/payload:$PATH" GST_PLUGIN_PATH="$(cygpath -w payload/gstreamer-1.0)" \
+            cargo test -p thinwire --features video,whatsapp-web --lib --bins --locked -- \
+            a_webm_clip the_release_plugins call::engine update::
+
   ui-snapshot-comment:
     needs: ui-snapshots
     if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (needs.ui-snapshots.result == 'success' || needs.ui-snapshots.result == 'failure')
@@ -324,7 +380,7 @@ jobs:
   check:
     name: check
     if: always()
-    needs: [lint, test, build, release-tree, release-features, ui-snapshots, changes, notify-os, helper-os]
+    needs: [lint, test, build, release-tree, release-features, ui-snapshots, changes, notify-os, helper-os, video-windows]
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -334,6 +390,6 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS"
-          # Only the OS jobs can skip: no notification backend change, or
-          # no helper change.
-          echo "$RESULTS" | jq --exit-status 'to_entries | all(.value.result == "success" or ((.key == "notify-os" or .key == "helper-os") and .value.result == "skipped"))' > /dev/null
+          # Only the OS jobs can skip: no notification backend change, no
+          # helper change, or no change of the Windows video runtime.
+          echo "$RESULTS" | jq --exit-status 'to_entries | all(.value.result == "success" or ((.key == "notify-os" or .key == "helper-os" or .key == "video-windows") and .value.result == "skipped"))' > /dev/null

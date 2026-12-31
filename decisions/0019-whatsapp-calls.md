@@ -18,7 +18,7 @@ Issues #493, #496 and #500 plan another split: the helper owns the devices and t
 
 1. The helper owns the state of the call, the signals, the encryption, the network, and the audio codec. The MIT app owns the microphone, the speaker, the camera, the H.264 codec, and the window. The pipe between them has the new wire version 18.
 2. The app and the helper exchange media on that pipe: sound as 16 kHz mono PCM in frames of 60 ms, and pictures as H.264 (constrained baseline, Annex B). Media lines have no answer, and their queues have a limit: when a side is slow, old media goes, and commands and messages still pass.
-3. The devices and the codec use GStreamer. So calls need the features `whatsapp-web` and `video`. A build without `video` (the Windows zip) shows no call button, and a call that comes shows a note: answer on the phone.
+3. The devices and the codec use GStreamer. So calls need the features `whatsapp-web` and `video`. A build without `video` shows no call button, and a call that comes shows a note: answer on the phone.
 4. The app has one call at a time over all accounts. A second call shows a note and is not refused, because a refusal also ends it on the phone.
 5. No device opens while a call rings. The microphone opens when the call connects. The camera opens only when the user starts a video call, answers with video, or turns the camera on. The settings box opens both for its preview while it shows.
 6. A call shows as a bar over the chats, in the whole window, or in a window of its own that floats. The user changes between them. A close of the floating window does not end the call.
