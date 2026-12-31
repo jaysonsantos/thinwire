@@ -23,10 +23,9 @@ if grep -E '^thinwire-(signal|whatsapp)[ @]' <<<"$tree"; then
 fi
 
 playback="$(grep -R -n -E --include='*.rs' 'use (rodio|cpal|symphonia)\b' crates || true)"
-# The player of voice files, and the ringtone of a call (ADR 0019).
+# The player of voice files.
 allowed=(
   "crates/thinwire/src/app/audio/engine.rs"
-  "crates/thinwire/src/app/call/ring.rs"
 )
 if [[ -n "$playback" ]]; then
   while IFS= read -r hit; do

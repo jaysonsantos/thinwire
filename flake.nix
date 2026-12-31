@@ -37,9 +37,7 @@
           ];
           # Static TDLib (`telegram-tdlib`) links and loads the LLVM C++ runtime.
           cxxLibs = pkgs.lib.optionals isLinux [ pkgs.llvmPackages.libcxx ];
-          # rodio's output device (cpal) links ALSA for in-app voice notes.
-          audioLibs = pkgs.lib.optionals isLinux [ pkgs.alsa-lib ];
-          # In-app video (feature `video`, ADR 0015). The dev shell has the
+          # In-app video and the sound of voice notes (feature `video`, ADR 0015). The dev shell has the
           # libav plugin for H.264, H.265, and VP9. A release ships only LGPL
           # parts and the decoders of the platform.
           gstLibs = [
@@ -54,7 +52,7 @@
           # Point it at nixpkgs mesa (AMD / Intel). NVIDIA hosts need nixGL.
           glDrivers = pkgs.lib.optionals isLinux [ pkgs.mesa ];
           pluginPath = pkgs.lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstLibs;
-          buildInputs = cxxLibs ++ audioLibs ++ gstLibs;
+          buildInputs = cxxLibs ++ gstLibs;
           cargoPackage = pkgs.callPackage ./package.nix {
             inherit buildInputs guiLibs pluginPath;
           };
@@ -100,9 +98,7 @@
 
               RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
               RUST_LOG = "info";
-              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (
-                guiLibs ++ cxxLibs ++ glDrivers ++ audioLibs ++ gstLibs
-              );
+              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (guiLibs ++ cxxLibs ++ glDrivers ++ gstLibs);
               # The app finds the GStreamer plugins of the dev shell, also when
               # it runs after `nix develop --command` returns.
               GST_PLUGIN_SYSTEM_PATH_1_0 = pluginPath;

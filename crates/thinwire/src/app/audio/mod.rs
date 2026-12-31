@@ -1,4 +1,5 @@
 mod engine;
+pub(super) mod output;
 
 use eframe::egui::{self, RichText};
 use thinwire_core::Intent;
@@ -489,6 +490,15 @@ fn same_message(message: &ChatMessage, key: &VoiceKey) -> bool {
         && message.id == key.message_id
 }
 
+/// A build with no `video` feature has no GStreamer, so no speaker.
+const NO_SOUND_LINE: &str = "This build has no sound.";
+
+/// The file is here, and this build cannot play it. A retry does not help.
+/// A download that failed has no file, and it keeps Retry.
+fn no_sound(audio: &MessageAudio) -> bool {
+    cfg!(not(feature = "video")) && audio.file().is_some()
+}
+
 const SLACK_FILES_LINE: &str = "Slack did not grant file access. Remove the thinwire app in Slack, then add the workspace again.";
 
 fn retry_line(audio: &MessageAudio) -> &'static str {
@@ -516,6 +526,10 @@ fn paint(ui: &mut egui::Ui, face: Face, audio: &MessageAudio) -> bool {
                         .color(palette.text2),
                 );
             });
+            false
+        }
+        Face::Retry if no_sound(audio) => {
+            ui.label(RichText::new(NO_SOUND_LINE).small().color(palette.text2));
             false
         }
         Face::Retry => {
@@ -548,7 +562,7 @@ mod tests {
 
     use super::engine::{Cmd, Done};
     use super::{
-        Backend, Effect, Input, NoteState, Player, Session, VoiceKey, clock, note_state,
+        Backend, Effect, Input, NoteState, Player, Session, VoiceKey, clock, no_sound, note_state,
         retry_line, step,
     };
 
@@ -1046,6 +1060,15 @@ mod tests {
         let mut audio = MessageAudio::telegram(1, 3, Some(path())).expect("note");
         audio.mark_failed();
         assert!(matches!(note_state(&audio), NoteState::Local { .. }));
+    }
+
+    #[test]
+    fn only_a_build_with_no_video_says_that_it_has_no_sound() {
+        let mut audio = MessageAudio::telegram(1, 3, None).expect("note");
+        audio.mark_failed();
+        assert!(!no_sound(&audio), "a failed download keeps Retry");
+        let audio = MessageAudio::telegram(1, 3, Some(path())).expect("note");
+        assert_eq!(no_sound(&audio), cfg!(not(feature = "video")));
     }
 
     #[test]
