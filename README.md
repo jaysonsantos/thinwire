@@ -110,9 +110,17 @@ cargo run -p thinwire
 
 ### Nix package
 
+The `Nix cache` workflow publishes builds of `main` to `https://jaysonsantos.cachix.org`. To use this cache, accept the flake's extra substituter and public key when Nix asks. This trusts the cache to supply signed binaries. If you decline, Nix uses your usual caches and builds missing packages locally.
+
 Run `nix build` on Apple silicon or Linux (x86-64 or ARM64). It builds the release profile with every protocol, video, and the WhatsApp and Signal helpers. Run `result/bin/thinwire` on Linux. On macOS, run `open result/Applications/Thinwire.app`.
 
 Nix reads registry checksums from `Cargo.lock`. If you change a Git dependency, update its entry in `cargoLock.outputHashes` in `package.nix`. One hash covers all crates at the same Git revision. Run `nix build --no-link .#default.cargoDeps` to check the dependencies without compiling the app.
+
+The default build uses `crate2nix` to cache compiled crates separately. A change to the UI leaves the helpers and other crates in the cache. Nix generates `Cargo.nix` from the vendored sources during evaluation. If your Nix configuration disables import from derivation, use `nix build .#cargo` to build the whole workspace with Cargo.
+
+Run `nix flake check` on each target platform. Even with `--no-build`, checking `--all-systems` requires a generated crate graph for each platform. Native builders or a populated cache can supply these graphs.
+
+After a Git dependency changes, run `bash scripts/update-crate-hashes.sh` with Cargo on your path. Commit `crate-hashes.json` with the lock file.
 
 The macOS bundle has an ad-hoc signature and uses the native Keychain. Keep the Nix result available: the bundle loads GStreamer from the Nix store. The build includes no publisher credentials. For Telegram, enter your API ID and hash in Advanced.
 

@@ -64,6 +64,7 @@ rustPlatform.buildRustPackage {
   ]
   ++ (if host.isDarwin then [ rcodesign ] else [ makeWrapper ]);
   inherit buildInputs;
+  passthru.tdlib = tdlib;
   dontUseCmakeConfigure = true;
   env.GST_PLUGIN_SYSTEM_PATH_1_0 = pluginPath;
 

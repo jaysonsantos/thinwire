@@ -1,6 +1,13 @@
 {
   description = "thinwire: Rust + egui multi-protocol messenger shell";
 
+  nixConfig = {
+    extra-substituters = [ "https://jaysonsantos.cachix.org" ];
+    extra-trusted-public-keys = [
+      "jaysonsantos.cachix.org-1:ZtmMrY/s1GXFH5tF4rJDPc7GXeEdVFFnVCJkii6G9aY="
+    ];
+  };
+
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
@@ -48,10 +55,15 @@
           glDrivers = pkgs.lib.optionals isLinux [ pkgs.mesa ];
           pluginPath = pkgs.lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstLibs;
           buildInputs = cxxLibs ++ audioLibs ++ gstLibs;
+          cargoPackage = pkgs.callPackage ./package.nix {
+            inherit buildInputs guiLibs pluginPath;
+          };
         in
         {
-          package = pkgs.callPackage ./package.nix {
-            inherit buildInputs guiLibs pluginPath;
+          inherit cargoPackage;
+          package = pkgs.callPackage ./by-crate.nix {
+            package = cargoPackage;
+            inherit pluginPath;
           };
           shell = pkgs.mkShell (
             {
@@ -109,6 +121,7 @@
       packages = nixpkgs.lib.mapAttrs (_: p: {
         default = p.package;
         thinwire = p.package;
+        cargo = p.cargoPackage;
       }) perSystem;
       devShells = nixpkgs.lib.mapAttrs (_: p: { default = p.shell; }) perSystem;
     };
