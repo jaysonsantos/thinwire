@@ -294,22 +294,25 @@ impl Drop for VideoPlayer {
 /// build has none: it uses the plugins of the system or of its bundle.
 const BUILD_PLUGIN_PATH: Option<&str> = option_env!("GST_PLUGIN_SYSTEM_PATH_1_0");
 
-/// The plugin folder of the GStreamer runtime in `Thinwire.app`, for the
-/// binary at `exe` (`Contents/MacOS/thinwire`).
-/// `scripts/stage-os-artifact.sh` copies the runtime to this place.
+/// The plugin folder of the GStreamer runtime that a release ships, for the
+/// binary at `exe`. In `Thinwire.app` the binary is in `Contents/MacOS` and
+/// the plugins are in `Contents/PlugIns`. On Windows the plugins are in
+/// `gstreamer-1.0` next to `thinwire.exe`. `scripts/stage-os-artifact.sh`
+/// copies the runtime to these places. Linux uses the GStreamer of the system.
 fn bundle_plugin_dir(exe: &Path) -> Option<std::path::PathBuf> {
-    let contents = exe.parent()?.parent()?;
-    Some(contents.join(BUNDLE_PLUGIN_DIR))
+    let folder = exe.parent()?;
+    if cfg!(windows) {
+        Some(folder.join("gstreamer-1.0"))
+    } else {
+        Some(folder.parent()?.join("PlugIns"))
+    }
 }
-
-/// The plugin folder in `Contents`, as `scripts/stage-os-artifact.sh` makes it.
-const BUNDLE_PLUGIN_DIR: &str = "PlugIns";
 
 /// Start GStreamer one time. A local build that runs outside its Nix
 /// shell does not see the shell plugins, and `playbin` is in one of them.
 /// So when the environment names no plugin folder, the plugin folders of
-/// the build shell are scanned. A release `Thinwire.app` carries its own
-/// GStreamer runtime, and its plugin folder is scanned too.
+/// the build shell are scanned. The macOS and Windows releases carry their
+/// own GStreamer runtime, and its plugin folder is scanned too.
 pub(crate) fn init() -> Result<(), VideoError> {
     static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let started = *STARTED.get_or_init(|| {
@@ -376,25 +379,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_bundle_plugin_folder_is_the_plugins_folder_of_the_app() {
-        let exe = Path::new("/Applications/Thinwire.app/Contents/MacOS/thinwire");
+    fn the_release_plugins_are_found_from_the_binary() {
+        let (exe, plugins) = if cfg!(windows) {
+            (
+                r"C:\Apps\thinwire\thinwire.exe",
+                r"C:\Apps\thinwire\gstreamer-1.0",
+            )
+        } else {
+            (
+                "/Applications/Thinwire.app/Contents/MacOS/thinwire",
+                "/Applications/Thinwire.app/Contents/PlugIns",
+            )
+        };
         assert_eq!(
-            bundle_plugin_dir(exe).as_deref(),
-            Some(Path::new("/Applications/Thinwire.app/Contents/PlugIns"))
+            bundle_plugin_dir(Path::new(exe)).as_deref(),
+            Some(Path::new(plugins))
         );
-        assert_eq!(bundle_plugin_dir(Path::new("thinwire")), None);
     }
 
     /// The clip is 0.6 s of a 64x36 test picture with a tone: H.264 and
     /// AAC in MP4, made with ffmpeg. It plays to its end with no sound.
     #[test]
     fn an_mp4_clip_plays_to_its_end() {
+        plays_to_its_end("clip.mp4", include_bytes!("fixtures/clip.mp4"));
+    }
+
+    /// The same picture and tone as VP9 and Opus in WebM. It needs no H.264
+    /// decoder, which a Windows computer has only in its graphics card.
+    #[test]
+    fn a_webm_clip_plays_to_its_end() {
+        plays_to_its_end("clip.webm", include_bytes!("fixtures/clip.webm"));
+    }
+
+    fn plays_to_its_end(name: &str, clip: &[u8]) {
         let dir = std::env::temp_dir()
             .join("thinwire-video-tests")
-            .join(std::process::id().to_string());
+            .join(format!("{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("clip.mp4");
-        std::fs::write(&path, include_bytes!("fixtures/clip.mp4")).expect("write");
+        let path = dir.join(name);
+        std::fs::write(&path, clip).expect("write");
         let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = Arc::clone(&frames);
         let mut player = VideoPlayer::open_with(&path, Some("fakesink"), move || {

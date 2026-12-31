@@ -812,11 +812,15 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 fi
 
 if [[ -f dist/thinwire.exe ]]; then
+  # A build with the `video` feature links GStreamer. Copy its runtime next
+  # to the app (ADR 0015). Other builds stay as they are.
+  "${script_dir}/bundle-gstreamer-windows.sh" dist
   leftover="$(find dist -mindepth 1 -maxdepth 1 \
     ! -name 'thinwire.exe' ! -name "${helper_names[0]}.exe" ! -name "${helper_names[1]}.exe" \
+    ! -name '*.dll' ! -name 'gstreamer-1.0' \
     ! -name 'LICENSE' ! -name 'THIRD_PARTY_NOTICES' ! -name 'BUILD_ID' -print)"
   if [[ -n "$leftover" ]]; then
-    echo "::error::Windows payload must be only thinwire.exe, ${helper_names[0]}.exe, ${helper_names[1]}.exe, LICENSE, THIRD_PARTY_NOTICES, and BUILD_ID."
+    echo "::error::Windows payload must be only thinwire.exe, ${helper_names[0]}.exe, ${helper_names[1]}.exe, the GStreamer runtime, LICENSE, THIRD_PARTY_NOTICES, and BUILD_ID."
     printf '%s\n' "$leftover"
     exit 1
   fi
