@@ -253,14 +253,46 @@ fn items<'a>(value: &'a Value, key: &str) -> &'a [Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-/// The largest number in an animated value, with each key frame.
+/// The largest count that an animated value can have in any frame.
+///
+/// The time of a key frame is no count. The timing curve is one: the renderer
+/// does not keep it between the two values, so a curve that goes past them
+/// gives a larger count than each key frame has.
 fn largest(value: Option<&Value>) -> u64 {
+    let Some(value) = value.and_then(|value| value.get("k")) else {
+        return 0;
+    };
+    let mut counts = numbers(Some(value));
+    let mut curve = Vec::new();
+    for frame in value.as_array().into_iter().flatten() {
+        counts.extend(["s", "e"].iter().flat_map(|key| numbers(frame.get(key))));
+        curve.extend(
+            ["i", "o"]
+                .iter()
+                .flat_map(|key| numbers(frame.get(key).and_then(|handle| handle.get("y")))),
+        );
+    }
+    let high = counts.iter().copied().fold(0.0, f64::max);
+    let low = counts.iter().copied().fold(high, f64::min);
+    let past = curve
+        .into_iter()
+        .map(|y| (y - 1.0).max(-y))
+        .fold(0.0, f64::max);
+    let most = (high - low).mul_add(past, high);
+    if most.is_nan() {
+        return u64::MAX;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let most = most.ceil() as u64;
+    most
+}
+
+/// A number, or the numbers of a list.
+fn numbers(value: Option<&Value>) -> Vec<f64> {
     match value {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        Some(Value::Number(number)) => number.as_f64().map_or(0, |number| number.ceil() as u64),
-        Some(Value::Array(values)) => values.iter().map(|v| largest(Some(v))).max().unwrap_or(0),
-        Some(Value::Object(values)) => values.values().map(|v| largest(Some(v))).max().unwrap_or(0),
-        _ => 0,
+        Some(Value::Array(values)) => values.iter().filter_map(Value::as_f64).collect(),
+        Some(value) => value.as_f64().into_iter().collect(),
+        None => Vec::new(),
     }
 }
 
@@ -373,6 +405,26 @@ mod tests {
         assert!(sticker_image(&file).is_some());
     }
 
+    /// Two repeaters with three copies each draw nine circles, also when their
+    /// key frames are late in the animation.
+    #[test]
+    fn the_time_of_a_key_frame_is_no_count() {
+        let count = r#"[{"t":0,"s":[1],"o":{"x":[0.3],"y":[0]},"i":{"x":[0.6],"y":[1]}},
+            {"t":1200,"s":[3]}]"#;
+        let repeater =
+            format!(r#"{{"ty":"rp","c":{{"a":1,"k":{count}}},"o":{{"a":0,"k":0}},"tr":{{}}}},"#);
+        assert!(picture(&circle(0, &repeater.repeat(2), "", "")).is_some());
+
+        let value = |json: &str| largest(Some(&serde_json::from_str(json).unwrap()));
+        assert_eq!(value(&format!(r#"{{"a":1,"k":{count}}}"#)), 3);
+        assert_eq!(value(r#"{"a":0,"k":5}"#), 5);
+        assert_eq!(value(r#"{"a":0,"k":[2.5]}"#), 3);
+        assert_eq!(
+            value(r#"{"k":[{"t":0,"s":[-1e308]},{"t":9,"s":[1e308]}]}"#),
+            u64::MAX
+        );
+    }
+
     /// Each of these stops the renderer or fills the memory.
     #[test]
     fn a_hostile_animation_keeps_the_label() {
@@ -386,6 +438,11 @@ mod tests {
         assert!(picture(&circle(0, &copies("3"), "", "")).is_some());
         assert!(picture(&circle(0, &copies("1e12"), "", "")).is_none());
         assert!(picture(&circle(0, &copies(r#"[{"t":0,"s":[1e12]}]"#), "", "")).is_none());
+
+        // The curve goes far under 0, so the count goes far over 3.
+        let falls = r#"[{"t":-60,"s":[3],"o":{"x":[0.3],"y":[-1e9]},"i":{"x":[0.6],"y":[-1e9]}},
+            {"t":60,"s":[1]}]"#;
+        assert!(picture(&circle(0, &copies(falls), "", "")).is_none());
 
         let star = r#"{"ty":"sr","pt":{"a":0,"k":1e12},"p":{"a":0,"k":[0,0]}},"#;
         assert!(picture(&circle(0, star, "", "")).is_none());
