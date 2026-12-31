@@ -337,7 +337,9 @@ jobs:
           test "$status" -eq 2
       - name: Test clips and calls with the bundled plugins
         run: |
-          PATH="$PWD/payload:$PATH" GST_PLUGIN_PATH="$(cygpath -w payload/gstreamer-1.0)" \
+          # cargo runs the tests in the folder of the crate, so the plugin path
+          # must be absolute.
+          PATH="$PWD/payload:$PATH" GST_PLUGIN_PATH="$(cygpath -wa payload/gstreamer-1.0)" \
             cargo test -p thinwire --features video,whatsapp-web --lib --bins --locked -- \
             a_webm_clip the_release_plugins audio:: call::engine \
             update::winapply update::release windows_apply_args
