@@ -339,7 +339,8 @@ jobs:
         run: |
           PATH="$PWD/payload:$PATH" GST_PLUGIN_PATH="$(cygpath -w payload/gstreamer-1.0)" \
             cargo test -p thinwire --features video,whatsapp-web --lib --bins --locked -- \
-            a_webm_clip the_release_plugins call::engine update::
+            a_webm_clip the_release_plugins call::engine \
+            update::winapply update::release windows_apply_args
 
   ui-snapshot-comment:
     needs: ui-snapshots
