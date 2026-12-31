@@ -91,11 +91,11 @@ The program is target/release/thinwire-signal-helper. Put it next to the
 thinwire binary, or name its path in the thinwire settings file with the key
 signal_helper.
 
-Build the Telegram call helper with the same toolchain. It links the static
-library of ntgcalls, which is not in this tarball. scripts/install-ntgcalls.sh
-downloads the pinned release and prints the line that sets NTGCALLS_LIB_DIR.
-To use your own ntgcalls, set NTGCALLS_LIB_DIR to the folder of its static
-library:
+Build the Telegram call helper with the same toolchain. It links
+ntgcalls, which is not in this tarball. scripts/install-ntgcalls.sh downloads
+the pinned release and prints the lines that set NTGCALLS_LIB_DIR and, on
+macOS, NTGCALLS_DYLIB. To use your own ntgcalls, set NTGCALLS_LIB_DIR to the
+folder of its static library, or on macOS of its shared library:
 
     cargo build --release --offline -p thinwire-telegram-calls \\
       --features telegram-calls --bin thinwire-telegram-calls-helper

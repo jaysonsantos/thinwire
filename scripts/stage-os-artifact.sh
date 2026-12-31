@@ -804,6 +804,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   # A build with the `video` feature links GStreamer. Copy its runtime into
   # the app before the signature (ADR 0015). Other builds stay as they are.
   "${script_dir}/bundle-gstreamer-macos.sh" "$app"
+  # The Telegram call helper links ntgcalls as a shared library (ADR 0020).
+  "${script_dir}/bundle-ntgcalls-macos.sh" "$app"
   leftover="$(find dist -mindepth 1 -maxdepth 1 ! -name 'Thinwire.app' -print)"
   if [[ -n "$leftover" ]]; then
     echo "::error::macOS payload must be only Thinwire.app."

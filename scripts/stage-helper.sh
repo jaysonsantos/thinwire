@@ -173,8 +173,9 @@ stage_one Signal thinwire-signal-helper thinwire-signal signal-local \
   'presage[/\\]src|presage_store_sqlite|libsignal_(protocol|service|core)'
 
 # The Telegram call helper (ADR 0020) is MIT, and it links ntgcalls
-# (LGPL-3.0-only) statically. LGPL-3.0 section 4 asks for the notice, both
-# license texts, and the means to link the helper again with another ntgcalls.
+# (LGPL-3.0-only). LGPL-3.0 section 4 asks for the notice, both license texts,
+# and the means to link the helper again with another ntgcalls. The library is
+# static on Linux and Windows, and a file of the app bundle on macOS.
 calls_name=thinwire-telegram-calls-helper
 if [[ -z "${NTGCALLS_LIB_DIR:-}" ]]; then
   echo "::error::NTGCALLS_LIB_DIR is not set. Run scripts/install-ntgcalls.sh first: the notices of ntgcalls come from there."
@@ -205,9 +206,11 @@ https://github.com/jaysonsantos/thinwire/tree/${source_ref}
 The source of ntgcalls is at
 https://github.com/pytgcalls/ntgcalls/tree/v${ntgcalls_version}
 
-You can change ntgcalls and link the helper with it again. Build the static
-library of ntgcalls, set NTGCALLS_LIB_DIR to its folder, and read
-HELPER-SOURCE.md in the source tarball.
+You can change ntgcalls and link the helper with it again. Build the library
+of ntgcalls (static on Linux and Windows, shared on macOS), set
+NTGCALLS_LIB_DIR to its folder, and read HELPER-SOURCE.md in the source
+tarball. On macOS the library is Contents/Frameworks/libntgcalls.dylib of
+Thinwire.app. Sign the app again after you replace it.
 SOURCE_OFFER
 stage_binary "Telegram call" "$calls_name" thinwire-telegram-calls telegram-calls \
   "${THINWIRE_TELEGRAM_CALLS_HELPER_BIN:-}"

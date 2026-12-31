@@ -65,9 +65,10 @@ let
         '';
       };
       ntgcalls-sys = _: {
-        env.NTGCALLS_LIB_DIR = "${package.ntgcalls}/lib";
+        env = package.ntgcallsEnv;
         propagatedBuildInputs = [ zlib ];
       };
+      thinwire-telegram-calls = _: { env = package.ntgcallsEnv; };
       opusic-sys = _: {
         nativeBuildInputs = [ cmake ];
         dontUseCmakeConfigure = true;

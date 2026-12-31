@@ -38,15 +38,20 @@ let
   ntgcallsArchive = fetchurl {
     url = "https://github.com/pytgcalls/ntgcalls/releases/download/v3.0.7/ntgcalls.${os}-${
       if host.isAarch64 then "arm64" else arch
-    }-static_libs.zip";
+    }-${if host.isDarwin then "shared" else "static"}_libs.zip";
     sha256 =
       {
-        aarch64-darwin = "9776715b22f810b13c57a43757ceae562c62779c54e8b683a5d36c0ce52f2140";
+        aarch64-darwin = "3977496e1e497924991fec215d32fdf3c35545959f4bb622fefb6bd6467d9b70";
         aarch64-linux = "d60d9a6c971b4e18d490a23b69e0a3294fe2b70620657bfecc28dae38883224d";
         x86_64-linux = "8b4b2d1421780f626b231e607134d9bfe752211ea7bbf753b4cd259223727d01";
       }
       .${host.system};
   };
+  # macOS uses the shared library, from its place in the store.
+  ntgcallsEnv = {
+    NTGCALLS_LIB_DIR = "${ntgcalls}/lib";
+  }
+  // lib.optionalAttrs host.isDarwin { NTGCALLS_DYLIB = "1"; };
   ntgcalls = runCommand "ntgcalls-3.0.7" { nativeBuildInputs = [ unzip ]; } ''
     unzip -q ${ntgcallsArchive} -d "$out"
     cp ${./third_party/ntgcalls/GPL-3.0.txt} "$out/GPL-3.0.txt"
@@ -92,10 +97,12 @@ rustPlatform.buildRustPackage {
   ]
   ++ (if host.isDarwin then [ rcodesign ] else [ makeWrapper ]);
   buildInputs = buildInputs ++ [ zlib ];
-  passthru = { inherit tdlib ntgcalls; };
+  passthru = { inherit tdlib ntgcalls ntgcallsEnv; };
   dontUseCmakeConfigure = true;
-  env.GST_PLUGIN_SYSTEM_PATH_1_0 = pluginPath;
-  env.NTGCALLS_LIB_DIR = "${ntgcalls}/lib";
+  env = {
+    GST_PLUGIN_SYSTEM_PATH_1_0 = pluginPath;
+  }
+  // ntgcallsEnv;
 
   postPatch = ''
     substituteInPlace crates/thinwire-protocol/Cargo.toml \
