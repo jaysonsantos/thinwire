@@ -4190,7 +4190,7 @@ async fn send_text(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| ())?
         .as_millis() as u64;
-    let attachments = upload_files(manager, &outbound.files).await?;
+    let (attachments, photo) = upload_files(manager, &outbound.files).await?;
     let caption = outbound.body.trim();
     let own_aci = manager.registration_data().service_ids.aci.to_string();
     // A reply quotes the time and the author of its message. Signal clients
@@ -4209,7 +4209,7 @@ async fn send_text(
     let data_message = DataMessage {
         body: (!caption.is_empty() || attachments.is_empty()).then(|| outbound.body.clone()),
         timestamp: Some(timestamp),
-        attachments,
+        attachments: attachments.clone(),
         quote,
         ..Default::default()
     };
@@ -4238,45 +4238,61 @@ async fn send_text(
         &outbound.conversation_id,
         outbound.request,
     );
-    let sent_at = super::time::sent_at_secs(timestamp);
-    let id = signal_message_id(timestamp, "me");
-    let shown = shown_body(outbound);
-    let conversation = sent_conversation(outbound, sent_at, names, group_titles);
+    let message = sent_message(outbound, timestamp, &attachments, photo, session.media());
+    let id = message.id.clone();
+    let conversation = sent_conversation(outbound, message.sent_at, names, group_titles);
     unread.insert(conversation.id.clone(), 0);
     remember_row(rows, &conversation);
     emit_conversation(events, conversation);
-    emit_message(
-        events,
-        ChatMessage {
-            protocol: ProtocolId::Signal,
-            conversation_id: outbound.conversation_id.clone(),
-            id: id.clone(),
-            body: shown,
-            outbound: true,
-            delivery: Delivery::Sent,
-            sent_at,
-            arrival: thinwire_protocol::Arrival::History,
-            topic: None,
-            links: Vec::new(),
-            photo: None,
-            audio: None,
-            video: None,
-            file: None,
-            reactions: Vec::new(),
-            reply_quote: None,
-            reply_to: outbound.reply_to.clone(),
-            edited: false,
-            keyboard: None,
-            link_preview: None,
-            sender_id: None,
-            mentions_me: false,
-        },
-    );
+    emit_message(events, message);
     // A media row keeps no files, so it cannot be sent again.
     if outbound.files.is_empty() {
         session.remember(&id, &outbound.body).await;
     }
     Ok(timestamp)
+}
+
+/// The row of a message that this app sent. It shows its first photo from
+/// the file of the user, with no download. A video gets its handle, as a
+/// video of another device does.
+fn sent_message(
+    outbound: &Outbound,
+    timestamp: u64,
+    attachments: &[presage::proto::AttachmentPointer],
+    photo: Option<thinwire_protocol::MessagePhoto>,
+    media: &super::media::MediaBook,
+) -> ChatMessage {
+    let shown = shown_body(outbound);
+    // The row shows one file. With more than one and no caption, the count
+    // stays under the photo.
+    let caption =
+        (!outbound.body.trim().is_empty() || attachments.len() > 1).then(|| shown.clone());
+    let mut message = ChatMessage {
+        protocol: ProtocolId::Signal,
+        conversation_id: outbound.conversation_id.clone(),
+        id: signal_message_id(timestamp, "me"),
+        body: shown,
+        outbound: true,
+        delivery: Delivery::Sent,
+        sent_at: super::time::sent_at_secs(timestamp),
+        arrival: thinwire_protocol::Arrival::History,
+        topic: None,
+        links: Vec::new(),
+        photo: None,
+        audio: None,
+        video: None,
+        file: None,
+        reactions: Vec::new(),
+        reply_quote: None,
+        reply_to: outbound.reply_to.clone(),
+        edited: false,
+        keyboard: None,
+        link_preview: None,
+        sender_id: None,
+        mentions_me: false,
+    };
+    media.dress_sent(&mut message, attachments, caption.as_deref(), photo);
+    message
 }
 
 /// `data_message` as a message of the group of `master_key`, with the
@@ -4492,6 +4508,7 @@ fn shown_body(outbound: &Outbound) -> String {
         return outbound.body.clone();
     }
     match outbound.files.as_slice() {
+        [one] if thinwire_protocol::is_gif_mime(one.mime()) => "[GIF]".into(),
         [one] if one.kind == thinwire_protocol::MediaKind::Photo => "[photo]".into(),
         [_] => "[video]".into(),
         many => format!("[{} files]", many.len()),
@@ -4499,26 +4516,45 @@ fn shown_body(outbound: &Outbound) -> String {
 }
 
 /// Read and upload the files of a send. Any failure fails the send: no
-/// message goes out with a part of its files.
+/// message goes out with a part of its files. The photo is the first photo
+/// of the files, for the row. It is `None` when the app cannot draw it.
 async fn upload_files(
     manager: &Manager<SqliteStore, Registered>,
     files: &[thinwire_protocol::OutgoingFile],
-) -> Result<Vec<presage::proto::AttachmentPointer>, ()> {
+) -> Result<
+    (
+        Vec<presage::proto::AttachmentPointer>,
+        Option<thinwire_protocol::MessagePhoto>,
+    ),
+    (),
+> {
     use presage::libsignal_service::sender::AttachmentSpec;
     if files.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     if files.len() > SIGNAL_ATTACHMENTS {
         return Err(());
     }
+    let shown = files
+        .iter()
+        .position(|file| super::media::is_photo_mime(file.mime()));
+    let mut photo = None;
     let mut specs = Vec::with_capacity(files.len());
-    for file in files {
+    for (index, file) in files.iter().enumerate() {
         // An error can hold the path. It stays out of the log.
         let size = tokio::fs::metadata(&file.path).await.map_err(|_| ())?.len();
         if size > thinwire_protocol::MAX_ATTACHMENT_BYTES {
             return Err(());
         }
-        let data = tokio::fs::read(&file.path).await.map_err(|_| ())?;
+        let mut data = tokio::fs::read(&file.path).await.map_err(|_| ())?;
+        if shown == Some(index) {
+            (data, photo) = tokio::task::spawn_blocking(move || {
+                let photo = super::media::photo_from_bytes(&data);
+                (data, photo)
+            })
+            .await
+            .map_err(|_| ())?;
+        }
         specs.push((
             AttachmentSpec {
                 content_type: file.mime().to_string(),
@@ -4539,6 +4575,7 @@ async fn upload_files(
     uploaded
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
+        .map(|pointers| (pointers, photo))
         .map_err(|_| ())
 }
 
@@ -4567,7 +4604,7 @@ fn sent_conversation(
         id: id.clone(),
         title,
         participant: id,
-        preview: outbound.body.clone(),
+        preview: shown_body(outbound),
         unread: 0,
         order: sent_at,
         last_at: sent_at,
@@ -11014,6 +11051,76 @@ VALUES (?, 'Kept', '', ?, ?, ?)";
         assert_eq!(row.unread, 0);
         assert_eq!(row.last_at, 42);
         assert_eq!(row.order, 42);
+    }
+
+    /// A photo that the user sends shows in its row at once, over the
+    /// caption. Before this change the row had only the text.
+    #[test]
+    fn a_sent_photo_shows_in_its_row() {
+        let outbound = |body: &str, names: &[&str]| Outbound {
+            conversation_id: "chat-1".into(),
+            body: body.into(),
+            request: 7,
+            files: names
+                .iter()
+                .map(|name| thinwire_protocol::OutgoingFile::new((*name).into()).expect("media"))
+                .collect(),
+            reply_to: None,
+        };
+        let pointers = |outbound: &Outbound| -> Vec<_> {
+            outbound
+                .files
+                .iter()
+                .map(|file| presage::proto::AttachmentPointer {
+                    content_type: Some(file.mime().into()),
+                    size: Some(1_000),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let photo = || Some(thinwire_protocol::photo_resize::photo(4, 2, vec![1, 2, 3]));
+        let book = super::super::media::MediaBook::default();
+
+        let captioned = outbound("someone pranked?", &["cat.jpg"]);
+        let row = sent_message(&captioned, 1_000, &pointers(&captioned), photo(), &book);
+        assert_eq!(row.body, "someone pranked?");
+        assert!(row.photo.is_some());
+        assert!(row.outbound);
+        assert!(book.waiting_chats().is_empty(), "no download");
+
+        let bare = outbound("", &["cat.jpg"]);
+        let row = sent_message(&bare, 2_000, &pointers(&bare), photo(), &book);
+        assert_eq!(row.body, "", "the photo takes the place of the label");
+        assert!(row.photo.is_some());
+        let chat = sent_conversation(&bare, 2, &HashMap::new(), &HashMap::new());
+        assert_eq!(chat.preview, "[photo]");
+
+        let many = outbound("", &["cat.jpg", "dog.png"]);
+        let row = sent_message(&many, 3_000, &pointers(&many), photo(), &book);
+        assert_eq!(row.body, "[2 files]");
+        assert!(row.photo.is_some());
+
+        // A photo that the app cannot draw keeps the label.
+        let row = sent_message(&bare, 4_000, &pointers(&bare), None, &book);
+        assert_eq!(row.body, "[photo]");
+        assert!(row.photo.is_none());
+        assert!(book.waiting_chats().is_empty(), "no download");
+
+        let clip = outbound("look", &["clip.mp4"]);
+        let row = sent_message(&clip, 5_000, &pointers(&clip), None, &book);
+        assert_eq!(row.body, "look");
+        let video = row.video.expect("a video that plays");
+        assert!(book.video(video.file_id()).is_some());
+
+        let gif = outbound("", &["cat.gif"]);
+        let row = sent_message(&gif, 5_500, &pointers(&gif), None, &book);
+        assert_eq!(row.body, "[GIF]");
+        assert!(row.video.expect("a GIF that plays").is_gif());
+
+        let text = outbound("hello", &[]);
+        let row = sent_message(&text, 6_000, &[], None, &book);
+        assert_eq!(row.body, "hello");
+        assert!(row.photo.is_none() && row.video.is_none());
     }
 
     #[test]
