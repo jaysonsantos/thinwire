@@ -1135,9 +1135,8 @@ mod tests {
         assert!(bus.to_service.try_next().is_none());
     }
 
-    /// The sending half needs no decoder. The Windows job of the CI has no
-    /// graphics card that decodes H.264, so this is its test of the encoder
-    /// that the release uses there.
+    /// The sending half needs no decoder. A Windows computer with no graphics
+    /// card that decodes H.264 tests the encoder of the release with this.
     #[test]
     fn a_camera_sends_pictures_from_a_keyframe_on() {
         init().expect("gstreamer");
