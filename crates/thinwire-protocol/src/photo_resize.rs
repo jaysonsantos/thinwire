@@ -72,15 +72,17 @@ pub fn photo_from_bytes(bytes: &[u8]) -> Option<MessagePhoto> {
     None
 }
 
-/// The longest side of a sticker after it is made smaller, in pixels.
-const STICKER_SIDE: u32 = 512;
+/// The longest side of a sticker after it is made smaller, in pixels. The
+/// next value is for a sticker whose PNG is still too large. A PNG of the
+/// last side always fits the pipe.
+const STICKER_SIDES: [u32; 3] = [512, 384, 256];
 
 /// The image of a sticker, from the downloaded file: encoded bytes that
 /// fit the pipe. A WebP or a PNG file with one picture stays as it is. An
 /// animated sticker becomes a PNG of its first picture, because the app
 /// draws one picture. A file that is too large for the pipe becomes a
 /// smaller PNG. `None` when the bytes are not an image that the decoder
-/// reads: a Lottie sticker is one.
+/// reads.
 #[must_use]
 pub fn sticker_from_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut limits = image::Limits::default();
@@ -103,22 +105,33 @@ pub fn sticker_from_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     // The decoder returns the first picture of an animation.
     let image = reader.decode().ok()?;
-    let small = if image.width().max(image.height()) > STICKER_SIDE {
-        image.resize(
-            STICKER_SIDE,
-            STICKER_SIDE,
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        image
-    };
-    let mut out = Cursor::new(Vec::new());
-    small
-        .to_rgba8()
-        .write_to(&mut out, image::ImageFormat::Png)
-        .ok()?;
-    let out = out.into_inner();
-    (out.len() <= PHOTO_MAX_BYTES).then_some(out)
+    sticker_png(&image)
+}
+
+/// The image of a sticker from its pixels: `rgba` has four bytes for each
+/// pixel of `width` x `height`. `None` when the size does not match.
+#[must_use]
+pub fn sticker_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Option<Vec<u8>> {
+    let image = image::RgbaImage::from_raw(width, height, rgba)?;
+    sticker_png(&image::DynamicImage::ImageRgba8(image))
+}
+
+/// A PNG that fits the pipe, at the largest side that does.
+fn sticker_png(image: &image::DynamicImage) -> Option<Vec<u8>> {
+    STICKER_SIDES.into_iter().find_map(|side| {
+        let small = if image.width().max(image.height()) > side {
+            image.resize(side, side, image::imageops::FilterType::Triangle)
+        } else {
+            image.clone()
+        };
+        let mut out = Cursor::new(Vec::new());
+        small
+            .to_rgba8()
+            .write_to(&mut out, image::ImageFormat::Png)
+            .ok()?;
+        let out = out.into_inner();
+        (out.len() <= PHOTO_MAX_BYTES).then_some(out)
+    })
 }
 
 /// A WebP file with the animation flag in its `VP8X` header.
@@ -342,6 +355,23 @@ mod tests {
         let [red, green, blue, alpha] = image.get_pixel(3, 2).0;
         assert!(red >= 250 && green <= 5 && blue <= 5, "the red picture");
         assert_eq!(alpha, 255);
+    }
+
+    /// The PNG of a sticker with much detail is larger than the pipe takes
+    /// at 512 px. It gets smaller until it fits.
+    #[test]
+    fn a_sticker_with_much_detail_gets_smaller_until_it_fits() {
+        let mut seed = 1_u32;
+        let noise = std::iter::repeat_with(|| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed.to_be_bytes()[0]
+        });
+        let shown = sticker_from_rgba(512, 512, noise.take(512 * 512 * 4).collect())
+            .expect("a picture that fits");
+        assert!(shown.len() <= PHOTO_MAX_BYTES);
+        let (width, height) = image_size(&shown).expect("an image");
+        assert!(width == height && width < 512, "{width}");
+        assert!(sticker_from_rgba(4, 4, vec![0; 3]).is_none());
     }
 
     /// An APNG file has an `acTL` chunk before its image data.

@@ -30,6 +30,8 @@ whatsapp-web = [
   "dep:diesel",
   "dep:rusqlite",
   "dep:thinwire-core",
+  "dep:rasterlottie",
+  "dep:zip",
   "thinwire-protocol/session-cipher",
 ]
 
@@ -77,6 +79,15 @@ rusqlite = { version = "0.41", optional = true, default-features = false, featur
   "bundled-sqlcipher-vendored-openssl",
 ] }
 thinwire-core = { workspace = true, optional = true }
+# A Lottie sticker: a zip file with a vector animation. rasterlottie is pure
+# Rust and draws one frame with no graphics card. `images`: an animation can
+# hold a picture.
+rasterlottie = { version = "0.3.1", optional = true, default-features = false, features = [
+  "images",
+] }
+zip = { version = "9", optional = true, default-features = false, features = [
+  "deflate",
+] }
 
 [dev-dependencies]
 # The adapter contract kit (ADR 0010) for the tests.
@@ -86,6 +97,8 @@ thinwire-ipc.workspace = true
 # whatsapp-rust logs with the `log` crate. The helper test sends a `log`
 # record through the same bridge as the helper program.
 log = "0.4"
+# The pictures that the Lottie tests read back.
+image = { version = "0.25", default-features = false, features = ["png"] }
 tracing-log = "0.2"
 # The clock of the call tests stands still (ADR 0019).
 tokio = { workspace = true, features = ["test-util"] }
