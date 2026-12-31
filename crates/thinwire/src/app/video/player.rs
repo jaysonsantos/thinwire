@@ -404,9 +404,8 @@ mod tests {
         plays_to_its_end("clip.mp4", include_bytes!("fixtures/clip.mp4"));
     }
 
-    /// The same picture and tone as VP9 and Opus in WebM. The Windows job of
-    /// the CI plays it with the plugins that the release ships: its runner
-    /// has no graphics card that decodes H.264.
+    /// The same picture and tone as VP9 and Opus in WebM. It needs no H.264
+    /// decoder, which a Windows computer has only in its graphics card.
     #[test]
     fn a_webm_clip_plays_to_its_end() {
         plays_to_its_end("clip.webm", include_bytes!("fixtures/clip.webm"));

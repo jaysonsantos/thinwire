@@ -53,7 +53,7 @@ The owner preferred GStreamer and accepted FFmpeg.
 - H.264 and H.265 have no software decoder. On a computer whose graphics card or driver does not decode them, for example many virtual machines, such a clip does not play. Windows N needs the Media Feature Pack for AAC.
 - The installer of an update is a copy of `thinwire.exe` in `.thinwire-update`. The app copies the libraries there too, because that copy does not start without them.
 - Calls (ADR `0019`) use the camera and the H.264 encoder of Media Foundation, WASAPI, `webrtcdsp`, and the H.264 decoder of the graphics card. With no such decoder, the call has sound, but it does not show the other person.
-- The CI job `video-windows` builds the app with `video`, starts it with the bundled runtime, plays a WebM clip, and opens a call with test devices. Its runner cannot decode H.264.
+- No pull request job builds the app on Windows (2026-12-31). The build of `os-zips.yml` on `main` is the first one with the runtime, and it does not play a clip.
 
 ## Voice notes and the ringtone (2026-12-31)
 
