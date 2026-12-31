@@ -53,7 +53,13 @@ if [[ "$(cat "$dest/.sha256" 2>/dev/null || true)" != "$sha256" ]]; then
     exit 1
   fi
   mkdir -p "$dest"
-  unzip -qo "$work/ntgcalls.zip" -d "$dest"
+  # The Windows runner image has no `unzip` (see scripts/install-protoc.sh).
+  # `tar.exe` of Windows reads a zip.
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -qo "$work/ntgcalls.zip" -d "$dest"
+  else
+    /c/Windows/System32/tar.exe -xf "$(cygpath -w "$work/ntgcalls.zip")" -C "$(cygpath -w "$dest")"
+  fi
   printf '%s\n' "$sha256" >"$dest/.sha256"
 fi
 
