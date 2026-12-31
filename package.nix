@@ -11,6 +11,8 @@
   unzip,
   zlib,
   makeWrapper,
+  libpulseaudio,
+  alsa-lib,
   rcodesign,
   buildInputs,
   guiLibs,
@@ -49,6 +51,12 @@ let
     unzip -q ${ntgcallsArchive} -d "$out"
     cp ${./third_party/ntgcalls/GPL-3.0.txt} "$out/GPL-3.0.txt"
   '';
+  # The call helper opens one of them at run time. It gets the environment of
+  # the app.
+  soundLibs = [
+    libpulseaudio
+    alsa-lib
+  ];
 in
 rustPlatform.buildRustPackage {
   pname = "thinwire";
@@ -132,7 +140,7 @@ rustPlatform.buildRustPackage {
     else
       ''
         wrapProgram "$out/bin/thinwire" \
-          --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath guiLibs}" \
+          --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath (guiLibs ++ soundLibs)}" \
           --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${pluginPath}"
       '';
   meta.mainProgram = "thinwire";
