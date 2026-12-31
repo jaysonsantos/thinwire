@@ -22,9 +22,14 @@ pub enum Intent {
     /// (#507). The open chat stays open. The choice is saved. Disk I/O runs
     /// off the caller thread.
     SelectAll,
+    /// Open the list of services over the inbox, to add an account.
+    OpenAddAccount,
+    /// Close the list of services. The inbox shows again, as it was.
+    CloseAddAccount,
     /// Add an account of this protocol and open its login screen. Account 0
     /// is used while it is free: not linked and not in a login. Else the
-    /// lowest free account number (ADR 0014).
+    /// lowest free account number (ADR 0014). The sidebar shows the account
+    /// when it links.
     AddAccount(thinwire_protocol::ProtocolKind),
     /// Open the login screen of this account again, for example after its
     /// session ended.

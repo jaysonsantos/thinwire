@@ -128,10 +128,16 @@ fn draw(ui: &mut egui::Ui, state: &mut InboxUi) {
             }
             Intent::SendDraft { .. } => state.sends += 1,
             Intent::RestartHelper(protocol) => state.restarts.push(protocol),
+            Intent::Key(key) if state.snapshot.adding_account() => {
+                state.snapshot.center_key(key, &state.store);
+            }
+            Intent::OpenAddAccount => state.snapshot.open_add_list(),
+            Intent::CloseAddAccount => state.snapshot.close_add_list(),
             intent @ (Intent::AddAccount(_)
             | Intent::LinkAccount(_)
             | Intent::RemoveAccount(_)
-            | Intent::UnlinkAccount(_)) => state.account_intents.push(intent),
+            | Intent::UnlinkAccount(_)
+            | Intent::Slack(_)) => state.account_intents.push(intent),
             Intent::ReplyTo {
                 protocol,
                 conversation_id,
@@ -385,7 +391,7 @@ fn a_stopped_signal_helper_row_has_restart_and_the_whatsapp_row_does_not() {
 }
 
 /// A service that the user never added has no row and no tile. Its entry
-/// is in Add account, and a click there gives it a row.
+/// is in Add account, and Back there shows the inbox again.
 #[test]
 fn a_service_that_is_not_added_is_only_in_add_account() {
     for collapsed in [false, true] {
@@ -397,7 +403,15 @@ fn a_service_that_is_not_added_is_only_in_add_account() {
         assert!(harness.query_by_label("Discord").is_none(), "{collapsed}");
         harness.get_by_label("Add account").click();
         harness.run();
-        harness.get_by_label("Add a Discord account");
+        harness.get_by_label("Add an account");
+        harness.get_by_label_contains("Discord.");
+        assert!(
+            harness.query_by_label("Add account").is_none(),
+            "no sidebar"
+        );
+        harness.get_by_label("Back").click();
+        harness.run();
+        harness.get_by_label("Add account");
 
         harness
             .state_mut()
@@ -525,9 +539,27 @@ fn a_click_on_the_account_name_selects_the_account() {
     assert_eq!(harness.state().snapshot.pane.protocol, ProtocolId::Telegram);
 }
 
-/// ADR 0014: Add account opens a menu of the services, also with a linked
-/// Telegram account. A second account row has its number, Link, and
-/// Remove. Account 0 has neither button.
+/// The first Slack workspace has no row in the sidebar, so its entry in Add
+/// account starts the install.
+#[test]
+fn add_account_starts_the_install_of_the_first_slack_workspace() {
+    let mut state = InboxUi::ready();
+    show_protocol(&mut state.snapshot, ProtocolId::Slack);
+    let mut harness = harness(state);
+    harness.run_steps(3);
+    harness.get_by_label("Add account").click();
+    harness.run_steps(3);
+    harness.get_by_label_contains("Slack.").click();
+    harness.run_steps(3);
+    assert_eq!(
+        harness.state().account_intents,
+        [Intent::Slack(thinwire_core::SlackIntent::Connect)]
+    );
+}
+
+/// ADR 0014: Add account opens the list of services, also with a linked
+/// Telegram account. Esc closes it. A second account row has its number,
+/// Link, and Remove. Account 0 has neither button.
 #[test]
 fn add_account_lists_the_services_and_a_second_row_has_link_and_remove() {
     let mut state = InboxUi::ready();
@@ -537,12 +569,14 @@ fn add_account_lists_the_services_and_a_second_row_has_link_and_remove() {
     harness.run_steps(3);
     harness.get_by_label("Add account").click();
     harness.run_steps(3);
-    harness.get_by_label("Add a Telegram account").click();
+    harness.get_by_label_contains("Telegram. ").click();
     harness.run_steps(3);
     assert!(
-        harness.query_by_label("Add a WhatsApp account").is_none(),
+        harness.query_by_label_contains("WhatsApp. ").is_none(),
         "a hidden service has no entry"
     );
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
     harness.get_by_label("Link").click();
     harness.run_steps(2);
     harness.get_by_label("Remove Telegram 2").click();

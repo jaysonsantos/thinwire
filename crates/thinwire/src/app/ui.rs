@@ -20,8 +20,6 @@ use super::motion;
 use super::theme::{self, radius, size, space};
 use super::theme_mode::ThemeModeEgui;
 use super::thread_layout::{RowLayout, list_time, thread_rows};
-#[cfg(feature = "slack-oauth")]
-use thinwire_core::SlackIntent;
 use thinwire_core::secrets::Persistence;
 use thinwire_core::state::{
     AccountRow, AuthKey, AuthScreen, CenterView, InboxState, KEYCHAIN_READ_FAILED,
@@ -216,20 +214,34 @@ pub(crate) fn draw(
     out: &mut Vec<Intent>,
 ) {
     super::theme_mode::apply(ui.ctx(), snapshot.theme());
+    note_open_menu(ui.ctx());
     #[cfg(feature = "whatsapp-web")]
     if snapshot.whatsapp_pairing_available() && snapshot.whatsapp_gate_open() {
-        super::whatsapp_gate::draw(ui, snapshot, out);
+        with_settings(ui, snapshot, out, |ui, out| {
+            super::whatsapp_gate::draw(ui, snapshot, out);
+        });
         return;
     }
     #[cfg(feature = "signal-local")]
     if snapshot.signal_linking_available() && snapshot.signal_gate_open() {
-        super::signal_gate::draw(ui, snapshot, out);
+        with_settings(ui, snapshot, out, |ui, out| {
+            super::signal_gate::draw(ui, snapshot, out);
+        });
+        return;
+    }
+    super::switcher::note_open_chat(ui.ctx(), snapshot);
+    status_strip(ui, snapshot, out);
+    if snapshot.setup_fills_window() {
+        super::split::remember(ui.ctx(), false);
+        with_settings(ui, snapshot, out, |ui, out| {
+            center_panel(ui, snapshot, hints, player, out);
+        });
+        super::links::confirm(ui);
+        super::unlink::dialog(ui.ctx(), out);
         return;
     }
     super::switcher::shortcut(ui.ctx());
     super::chat_find::shortcut(ui.ctx(), snapshot, out);
-    super::switcher::note_open_chat(ui.ctx(), snapshot);
-    status_strip(ui, snapshot, out);
     account_rail(ui, snapshot, out);
     super::split::remember(ui.ctx(), snapshot.split().is_some());
     match snapshot.split() {
@@ -422,7 +434,7 @@ fn rail_button(ui: &mut egui::Ui, label: &str, icon: Icon) -> egui::Response {
     shown.response
 }
 
-/// The foot of the sidebar: Add account, a Slack workspace, and Settings.
+/// The foot of the sidebar: Add account and Settings.
 fn rail_footer(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
     egui::Panel::bottom("accounts-footer")
         .resizable(false)
@@ -434,52 +446,107 @@ fn rail_footer(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = ROW_GAP;
             // Any service, also one with an account already (ADR 0014).
-            let add = rail_button(ui, "Add account", icons::plus);
-            egui::Popup::menu(&add)
-                .align(egui::RectAlign::TOP_START)
-                .gap(space::XS)
-                .show(|ui| add_account_menu(ui, snapshot, out));
-            add_slack_workspace(ui, snapshot, out);
+            if rail_button(ui, "Add account", icons::plus).clicked() {
+                out.push(Intent::OpenAddAccount);
+            }
             let settings = rail_button(ui, "Settings", icons::gear);
             open_settings_on_request(ui, &settings);
             settings_popup(&settings, snapshot, out);
         });
 }
 
-/// What Add account opens: one entry for each service of this build. A
-/// service whose helper program is missing shows disabled.
-fn add_account_menu(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
-    ui.set_min_width(200.0);
-    ui.spacing_mut().button_padding = egui::vec2(space::S, 6.0);
-    for kind in ProtocolKind::ALL {
-        let first = ProtocolId::primary(kind);
-        if !snapshot.account_surface_visible(first) {
-            continue;
-        }
-        let enabled = !snapshot.helper_missing(first);
-        let entry = ui.add_enabled(enabled, egui::Button::new(kind.display_name()));
-        entry.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                enabled,
-                format!("Add a {} account", kind.display_name()),
-            )
-        });
-        // The sidebar has no row for a service that is not linked, so the
-        // reason is here.
-        let missing = snapshot
-            .accounts
-            .iter()
-            .find(|row| row.caps.id == first && row.helper_missing());
-        let entry = match missing {
-            Some(row) => entry.on_disabled_hover_text(row.helper_missing_text()),
-            None => entry,
-        };
-        if entry.clicked() {
-            out.push(Intent::AddAccount(kind));
-            ui.close();
-        }
+/// "Back" at the top left of each login screen. It stays there while the
+/// screen scrolls. `true` on a click.
+pub(super) fn back_button(ui: &mut egui::Ui) -> bool {
+    ui.scope(|ui| {
+        ui.set_max_width(BACK_WIDTH);
+        rail_button(ui, "Back", icons::chevron_left).clicked()
+    })
+    .inner
+}
+
+/// The width of the Back button.
+const BACK_WIDTH: f32 = 96.0;
+
+/// A window with no sidebar: the services, or a login that fills the
+/// window. `center` is the screen. Settings is at the place that it has in
+/// the sidebar. It uses the empty space beside the card, so it takes no
+/// height from it. A narrow window has no such space: there it gets a strip.
+fn with_settings(
+    ui: &mut egui::Ui,
+    snapshot: &View<'_>,
+    out: &mut Vec<Intent>,
+    center: impl FnOnce(&mut egui::Ui, &mut Vec<Intent>),
+) {
+    let palette = theme::palette(ui);
+    let frame = theme::rail_frame(palette).fill(egui::Color32::TRANSPARENT);
+    let window = ui.available_rect_before_wrap();
+    let beside = (window.width() - theme::LOGIN_CARD_WIDTH) * 0.5;
+    if beside < WELCOME_SETTINGS.x {
+        egui::Panel::bottom("welcome-footer")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(frame.fill(palette.bg))
+            .show(ui, |ui| welcome_settings(ui, snapshot, out));
+        center(ui, out);
+        return;
     }
+    center(ui, out);
+    let corner = egui::Rect::from_min_max(
+        window.left_bottom() - egui::vec2(0.0, WELCOME_SETTINGS.y),
+        window.left_bottom() + egui::vec2(WELCOME_SETTINGS.x, 0.0),
+    );
+    let mut foot = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("welcome-settings")
+            .max_rect(corner)
+            .layout(egui::Layout::bottom_up(egui::Align::Min)),
+    );
+    frame.show(&mut foot, |ui| {
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            welcome_settings(ui, snapshot, out);
+        });
+    });
+}
+
+/// Keep if a menu is open at the start of this frame. Esc closes that menu
+/// in the frame, and then it must do nothing else.
+fn note_open_menu(ctx: &egui::Context) {
+    let open = egui::Popup::is_any_open(ctx);
+    ctx.data_mut(|data| data.insert_temp(open_menu_id(), open));
+}
+
+fn open_menu_id() -> egui::Id {
+    egui::Id::unique("menu-open-at-frame-start")
+}
+
+/// `true` when Esc belongs to a menu that was open in this frame.
+pub(super) fn menu_takes_escape(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp(open_menu_id()).unwrap_or(false))
+}
+
+/// The warning or the link screen of WhatsApp or Signal fills the window.
+fn gate_open(snapshot: &View<'_>) -> bool {
+    #[cfg(feature = "whatsapp-web")]
+    if snapshot.whatsapp_gate_open() {
+        return true;
+    }
+    #[cfg(feature = "signal-local")]
+    if snapshot.signal_gate_open() {
+        return true;
+    }
+    let _ = snapshot;
+    false
+}
+
+/// The space of Settings in a window with no sidebar.
+const WELCOME_SETTINGS: egui::Vec2 = egui::vec2(RAIL_WIDTH_NARROW, 60.0);
+
+fn welcome_settings(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
+    ui.set_max_width(RAIL_WIDTH_NARROW);
+    let settings = rail_button(ui, "Settings", icons::gear);
+    open_settings_on_request(ui, &settings);
+    settings_popup(&settings, snapshot, out);
 }
 
 /// The menu bar asked for Settings: open the menu of the Settings button.
@@ -519,7 +586,9 @@ fn settings_menu(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) 
                 out.push(Intent::Refresh);
                 ui.close();
             }
-            if snapshot.can_add_account() && ui.button("Advanced").clicked() {
+            // Advanced opens a Telegram screen. A gate would hide it.
+            if snapshot.can_add_account() && !gate_open(snapshot) && ui.button("Advanced").clicked()
+            {
                 out.push(Intent::Telegram(TelegramIntent::OpenApiOverride));
                 ui.close();
             }
@@ -1162,7 +1231,6 @@ fn collapsed_rail(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>)
 }
 
 /// The foot of the collapsed sidebar: Add account and Settings as icons.
-/// Add Slack workspace needs the full sidebar.
 fn collapsed_footer(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
     egui::Panel::bottom("accounts-footer-collapsed")
         .resizable(false)
@@ -1173,11 +1241,9 @@ fn collapsed_footer(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent
         }))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = ROW_GAP;
-            let add = rail_icon_button(ui, "Add account", icons::plus);
-            egui::Popup::menu(&add)
-                .align(egui::RectAlign::TOP_START)
-                .gap(space::XS)
-                .show(|ui| add_account_menu(ui, snapshot, out));
+            if rail_icon_button(ui, "Add account", icons::plus).clicked() {
+                out.push(Intent::OpenAddAccount);
+            }
             let settings = rail_icon_button(ui, "Settings", icons::gear);
             open_settings_on_request(ui, &settings);
             settings_popup(&settings, snapshot, out);
@@ -2764,7 +2830,7 @@ fn inbox_row_lines(
 /// Highlight behind a list row or an account row. Hover and selection fade,
 /// so a pointer sweep over the list or a chat switch does not flash. `base`
 /// is the panel under the row. Returns the fill it painted.
-fn row_backdrop(
+pub(super) fn row_backdrop(
     ui: &egui::Ui,
     id: egui::Id,
     rect: egui::Rect,
@@ -2943,7 +3009,8 @@ fn center_panel(
             )
         });
         if escape {
-            let closed = super::call::take_escape(ui.ctx())
+            let closed = menu_takes_escape(ui.ctx())
+                || super::call::take_escape(ui.ctx())
                 || super::switcher::take_escape(ui.ctx())
                 || super::message_menu::take_escape(ui.ctx())
                 || super::emoji_picker::take_escape(ui.ctx())
@@ -2970,6 +3037,12 @@ fn center_panel(
             && !super::switcher::is_open(ui.ctx())
             && !super::chat_find::is_open(snapshot)
             && !super::links::take_enter(ui.ctx())
+            // Enter clicks the service with the focus. With no focus, it
+            // starts the login only when there is one service.
+            && !(snapshot.center_view() == CenterView::FirstRun
+                && (snapshot.adding_account()
+                    || ui.memory(|memory| memory.focused().is_some())
+                    || super::welcome::offered(snapshot).len() > 1))
         {
             out.push(Intent::Key(AuthKey::Enter));
         }
@@ -2992,28 +3065,19 @@ fn center_panel(
             thread(ui, snapshot, hints, player, out);
             return;
         }
-        // A card can be taller than a short window: a long error, or a notice
-        // that wraps. It scrolls then, so Cancel and Change number stay in
-        // reach. `room` is the height that is on screen. Inside a scroll area
-        // `available_height` is not, so each view gets it from here to center
-        // itself, and a card that does not fit starts at the top.
-        let room = (ui.available_height() - space::L * 2.0).max(0.0);
-        egui::ScrollArea::vertical()
-            .id_salt("center-scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::same(space::L as i8))
-                    .show(ui, |ui| match view {
-                        CenterView::Auth => auth::draw(ui, snapshot, room, out),
-                        CenterView::Resuming { connecting } => {
-                            resuming(ui, snapshot, room, connecting);
-                        }
-                        CenterView::FirstRun => first_run(ui, snapshot, room, out),
-                        CenterView::KeychainFailed => keychain_failed(ui, room, out),
-                        CenterView::Thread => {}
-                    });
-            });
+        if view == CenterView::Auth && back_button(ui) {
+            out.push(Intent::Telegram(TelegramIntent::Cancel));
+        }
+        if view == CenterView::FirstRun && snapshot.adding_account() && back_button(ui) {
+            out.push(Intent::CloseAddAccount);
+        }
+        super::login::scroll(ui, "center-scroll", |ui, room| match view {
+            CenterView::Auth => auth::draw(ui, snapshot, room, out),
+            CenterView::Resuming { connecting } => resuming(ui, snapshot, room, connecting),
+            CenterView::FirstRun => first_run(ui, snapshot, room, out),
+            CenterView::KeychainFailed => keychain_failed(ui, room, out),
+            CenterView::Thread => {}
+        });
     });
 }
 
@@ -3061,93 +3125,14 @@ pub(super) fn note_box(ui: &mut egui::Ui, ink: egui::Color32, text: &str) {
         });
 }
 
+/// The list of the services of this build: the welcome screen, or Add account
+/// over the inbox.
 fn first_run(ui: &mut egui::Ui, snapshot: &View<'_>, room: f32, out: &mut Vec<Intent>) {
-    let id = ui.scope_id().with("first-run-card-height");
-    let known = ui.data(|data| data.get_temp::<f32>(id).unwrap_or(0.0));
-    let spare = (room - known).max(0.0);
-    ui.add_space(spare / 2.0);
-    let response = ui
-        .scope(|ui| {
-            theme::show_centered_card(ui, |ui| {
-                let palette = theme::palette(ui);
-                let (tile, _) =
-                    ui.allocate_exact_size(egui::vec2(52.0, 52.0), egui::Sense::hover());
-                paint_protocol_tile(ui, tile, ProtocolId::Telegram, None);
-                ui.add_space(space::M);
-                ui.label(
-                    RichText::new("Start with Telegram")
-                        .text_style(theme::display())
-                        .color(palette.text),
-                );
-                ui.add_space(space::S);
-                if snapshot.has_api_credentials() {
-                    ui.label(
-                        RichText::new(
-                            "Sign in with your phone number, then the login code, then optional 2FA.",
-                        )
-                        .text_style(theme::secondary())
-                        .color(palette.text2),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(
-                            "This build has no Telegram credentials. Open Advanced to set a keychain override.",
-                        )
-                        .text_style(theme::secondary())
-                        .color(palette.text2),
-                    );
-                }
-                if let Some(banner) = super::auth::stub_banner(snapshot) {
-                    ui.add_space(space::M);
-                    note_box(ui, palette.warn, banner);
-                }
-                ui.add_space(space::L);
-                if ui
-                    .add_sized(
-                        egui::vec2(ui.available_width(), 44.0),
-                        egui::Button::new(RichText::new("Add Telegram").color(palette.on_accent))
-                            .fill(palette.accent)
-                            .corner_radius(egui::CornerRadius::same(radius::ROW)),
-                    )
-                    .clicked()
-                {
-                    out.push(Intent::Telegram(TelegramIntent::AddAccount));
-                }
-                add_slack_workspace(ui, snapshot, out);
-            });
-        })
-        .response;
-    ui.data_mut(|data| data.insert_temp(id, response.rect.height()));
+    let kinds = super::welcome::offered(snapshot);
+    super::login::card(ui, room, |ui| {
+        super::welcome::services(ui, snapshot, &kinds, out);
+    });
 }
-
-/// Slack sign-in. Compiled only with `slack-oauth`. The empty twin keeps
-/// the call sites in the default build.
-#[cfg(feature = "slack-oauth")]
-fn add_slack_workspace(ui: &mut egui::Ui, snapshot: &View<'_>, out: &mut Vec<Intent>) {
-    let slack = snapshot
-        .accounts
-        .iter()
-        .find(|row| row.caps.id.is(ProtocolKind::Slack));
-    if slack.is_some_and(|row| row.status == AdapterStatus::Connecting) {
-        if ui.button("Cancel").clicked() {
-            out.push(Intent::Slack(SlackIntent::Cancel));
-        }
-        return;
-    }
-    if slack.is_some_and(|row| row.linked()) {
-        return;
-    }
-    if snapshot.persistence() == Persistence::Loading {
-        ui.add_enabled(false, egui::Button::new("Add Slack workspace"));
-        return;
-    }
-    if ui.button("Add Slack workspace").clicked() {
-        out.push(Intent::Slack(SlackIntent::Connect));
-    }
-}
-
-#[cfg(not(feature = "slack-oauth"))]
-fn add_slack_workspace(_ui: &mut egui::Ui, _snapshot: &View<'_>, _out: &mut Vec<Intent>) {}
 
 fn thread(
     ui: &mut egui::Ui,
@@ -6515,16 +6500,6 @@ mod tests {
         assert!(!strip.contains("stub_banner"));
         assert!(!strip.contains("Telegram is not signed in yet."));
         assert!(ui.contains("stub_banner"));
-    }
-
-    #[test]
-    fn first_run_card_uses_the_spare_height() {
-        let ui = include_str!("ui.rs");
-        let first = &ui[ui.find("fn first_run(").expect("first")..];
-        let first = &first[..first.find("\nfn ").expect("next")];
-        assert!(first.contains("first-run-card-height"));
-        assert!(first.contains("spare / 2.0"));
-        assert!(!first.contains("0.18"));
     }
 
     /// #247: OS reduce-motion sets `animation_time` to 0 and the busy

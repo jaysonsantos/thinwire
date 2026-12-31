@@ -497,6 +497,8 @@ fn status(view: &View<'_>) -> Reply {
         .accounts
         .iter()
         .filter(|row| row.signal_retained.is_none() && view.account_surface_visible(row.caps.id))
+        // A new account after account 0 is no account before it links.
+        .filter(|row| row.caps.id.slot() == 0 || !view.is_unfinished(row.caps.id))
         .map(|row| AccountInfo {
             account: row.caps.id.key(),
             name: row.caps.id.label(),

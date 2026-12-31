@@ -337,12 +337,10 @@ fn a_live_session_hides_add_account_and_cancel_keeps_it() {
     let ui = include_str!("ui.rs");
     let footer = &ui[ui.find("fn rail_footer(").expect("sidebar foot")..];
     let footer = &footer[..footer.find("\nfn ").expect("next")];
-    // ADR 0014: Add account stays, and opens the menu of every service. A
+    // ADR 0014: Add account stays, and opens the list of every service. A
     // linked Telegram account adds a second one, not a new login of the
     // first.
-    let button = footer.find("\"Add account\"").expect("button");
-    let menu = footer.find("add_account_menu").expect("menu");
-    assert!(button < menu, "Add account opens the service menu");
+    assert!(footer.contains("Intent::OpenAddAccount"));
     let menu = &ui[ui.find("fn settings_menu(").expect("settings menu")..];
     let menu = &menu[..menu.find("\nfn ").expect("next")];
     let advanced = menu.find("\"Advanced\"").expect("advanced");
@@ -350,35 +348,6 @@ fn a_live_session_hides_add_account_and_cancel_keeps_it() {
         menu[..advanced].contains("can_add_account()"),
         "Advanced has its own guard"
     );
-}
-
-#[test]
-fn slack_sign_in_is_compiled_only_with_the_feature() {
-    let ui = include_str!("ui.rs");
-    let on = ui
-        .find("#[cfg(feature = \"slack-oauth\")]\nfn add_slack_workspace")
-        .expect("feature-on helper");
-    let off = ui
-        .find("#[cfg(not(feature = \"slack-oauth\"))]\nfn add_slack_workspace")
-        .expect("feature-off helper");
-    let on_body = &ui[on..off];
-    assert!(on_body.contains("Add Slack workspace"));
-    assert!(on_body.contains("Persistence::Loading"));
-    assert!(on_body.contains("SlackIntent::Connect"));
-    assert!(on_body.contains("SlackIntent::Cancel"));
-    let off_body = &ui[off..];
-    let off_body = &off_body[..off_body.find("\nfn ").expect("next")];
-    assert!(
-        !off_body.contains("Add Slack workspace"),
-        "the default build helper draws no Slack control"
-    );
-    let first = &ui[ui.find("fn first_run(").expect("first")..];
-    let first = &first[..first.find("\nfn ").expect("next")];
-    assert!(first.contains("add_slack_workspace("));
-    assert!(!first.contains("Add Slack workspace"));
-    let footer = &ui[ui.find("fn rail_footer(").expect("sidebar foot")..];
-    let footer = &footer[..footer.find("\nfn ").expect("next")];
-    assert!(footer.contains("add_slack_workspace("));
 }
 
 #[test]
@@ -399,7 +368,6 @@ fn auth_ui_is_telegram_only_this_beat() {
     assert!(!src.contains("user_token"));
     let ui = include_str!("ui.rs");
     assert!(ui.contains("not ready"));
-    assert!(ui.contains("Start with Telegram"));
     assert!(!ui.contains("not login peers"));
     assert!(!ui.contains("Experimental chips stay visible"));
     assert!(!ui.contains("tokio worker"));
@@ -429,7 +397,7 @@ fn signal_ui_is_feature_gated_and_uses_the_helper() {
     // The copy lives next to SIGNAL_NOTICE_VERSION so a text change shows
     // the notice again.
     assert!(gate.contains("SIGNAL_NOTICE_RISK"));
-    assert!(gate.contains("colored_label"));
+    assert!(gate.contains("note_box("));
     assert!(gate.contains("SIGNAL_NOTICE_HELPER"));
     assert!(gate.contains("SIGNAL_NOTICE_NO_URL"));
     assert!(
@@ -510,7 +478,7 @@ fn whatsapp_spike_ui_is_feature_gated() {
     assert!(gate.contains(
         "Unofficial linked-device pairing can get a personal account banned. This is not a supported messenger."
     ));
-    assert!(gate.contains("colored_label"));
+    assert!(gate.contains("note_box("));
     assert!(!gate.contains("Review WhatsApp ban risk"));
     assert!(gate.contains("No QR code and no pair code are shown on this screen."));
     assert!(

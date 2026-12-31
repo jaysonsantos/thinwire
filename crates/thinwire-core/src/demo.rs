@@ -75,8 +75,8 @@ const LINES: [&str; 8] = [
 /// One fixed screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scenario {
-    /// No account. The first-run screen.
-    FirstRun,
+    /// No account, in a build with every service.
+    Welcome,
     /// Telegram signed in, no chats yet.
     EmptyInbox,
     /// A chat with a long history, the newest page open.
@@ -158,7 +158,7 @@ pub enum Scenario {
 impl Scenario {
     /// Every scenario, in a fixed order.
     pub const ALL: [Self; 35] = [
-        Self::FirstRun,
+        Self::Welcome,
         Self::EmptyInbox,
         Self::LongChat,
         Self::LongChatLoadingOlder,
@@ -199,7 +199,7 @@ impl Scenario {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::FirstRun => "first_run",
+            Self::Welcome => "welcome",
             Self::EmptyInbox => "empty_inbox",
             Self::LongChat => "long_chat",
             Self::LongChatLoadingOlder => "long_chat_loading_older",
@@ -298,7 +298,10 @@ impl Scenario {
         let mut telegram = telegram_linked(inbox_rows());
         let mut setup = Setup::default();
         match self {
-            Self::FirstRun => telegram = telegram_unlinked(),
+            Self::Welcome => {
+                telegram = telegram_unlinked();
+                setup.visible.extend(ProtocolId::ALL);
+            }
             Self::EmptyInbox => telegram = telegram_linked(Vec::new()),
             Self::LongChat => setup.intents.push(select(ADA)),
             Self::LongChatLoadingOlder => {
@@ -1386,7 +1389,7 @@ mod tests {
     #[test]
     fn a_demo_core_stops_every_adapter() {
         let runtime = runtime();
-        for scenario in [Scenario::FirstRun, Scenario::SeveralProtocols] {
+        for scenario in [Scenario::Welcome, Scenario::SeveralProtocols] {
             let mut core = scenario.build(runtime.handle());
             assert!(
                 core.block_until_stopped(Duration::from_secs(2)),
@@ -1622,7 +1625,8 @@ mod tests {
             let view = core.view();
             let name = scenario.name();
             match scenario {
-                Scenario::FirstRun => {
+                Scenario::Welcome => {
+                    assert!(view.welcome(), "{name}");
                     assert!(!view.telegram_ready(), "{name}");
                     assert!(view.visible_conversations().is_empty(), "{name}");
                 }

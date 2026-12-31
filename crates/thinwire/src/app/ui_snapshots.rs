@@ -184,7 +184,7 @@ macro_rules! shots {
 }
 
 shots! {
-    first_run => FirstRun,
+    welcome => Welcome,
     long_chat => LongChat,
     long_chat_loading_older => LongChatLoadingOlder,
     group_chat => GroupChat,
@@ -933,38 +933,26 @@ mod settings_menu {
     }
 }
 
-/// ADR 0014: a second Telegram account that is not linked shows its number,
-/// Link, and Remove. Add account is open above it with the services of the
-/// build.
-mod add_account_menu {
+/// Add account opens the list of services over the inbox, with Back.
+mod add_account {
     use super::*;
 
     fn shoot_open(theme: ThemeMode, size: [f32; 2]) {
         let name = format!(
-            "add_account_menu-{}-{}x{}",
+            "add_account-{}-{}x{}",
             theme_slug(theme),
             size[0] as u32,
             size[1] as u32
         );
         let (runtime, mut built) = scene(Scenario::LongChat, theme);
-        built.core.dispatch(Intent::AddAccount(
-            thinwire_protocol::ProtocolKind::Telegram,
-        ));
-        built
-            .core
-            .dispatch(Intent::Telegram(thinwire_core::TelegramIntent::Cancel));
+        built.core.dispatch(Intent::OpenAddAccount);
         let mut harness = Harness::builder()
             .with_size(size)
             .wgpu()
             .build_ui_state(draw, built);
         harness.run();
-        harness
-            .get_by_role_and_label(Role::Button, "Add account")
-            .click();
-        harness.run();
         settle_images(&mut harness);
-        harness.get_by_role_and_label(Role::Button, "Add a Telegram account");
-        harness.get_by_role_and_label(Role::Button, "Remove Telegram 2");
+        harness.get_by_role_and_label(Role::Button, "Back");
         harness.snapshot(&name);
         drop(harness);
         drop(runtime);
@@ -1010,11 +998,11 @@ mod login_scrolled {
         settle_images(&mut harness);
         // Without a scroll, the card runs past the bottom of the window. If it
         // fits, this test proves nothing, so it says so.
-        let cancel = harness.get_by_role_and_label(Role::Button, "Cancel").rect();
+        let last = harness.get_by_label("Change number").rect();
         assert!(
-            cancel.bottom() > height,
-            "the card must overflow this window, or the test shows nothing: Cancel ends at {}",
-            cancel.bottom()
+            last.bottom() > height,
+            "the card must overflow this window, or the test shows nothing: it ends at {}",
+            last.bottom()
         );
         harness.hover_at(egui::pos2(size[0] * 0.8, size[1] * 0.5));
         harness.event(egui::Event::MouseWheel {
@@ -1029,7 +1017,7 @@ mod login_scrolled {
         harness.remove_cursor();
         harness.run();
         settle_images(&mut harness);
-        for label in ["Cancel", "Change number"] {
+        for label in ["Back", "Change number"] {
             let rect = harness.get_by_label(label).rect();
             assert!(
                 rect.top() >= 0.0 && rect.bottom() <= height,
@@ -1409,6 +1397,7 @@ mod signal_removed {
         let built = Scene {
             core,
             hints: Hints::default(),
+            call: super::super::call::CallWindow::new(thinwire_protocol::CallHub::default()),
             photo_box_height: 0.0,
             photo_row_height: 0.0,
         };

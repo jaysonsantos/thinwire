@@ -20,6 +20,7 @@ mod inbox_keys;
 mod link_card;
 mod link_preview;
 mod links;
+mod login;
 #[cfg(target_os = "macos")]
 mod macos_menu;
 mod mention;
@@ -51,6 +52,7 @@ mod unlink;
 mod update_prompt;
 #[cfg(feature = "video")]
 mod video;
+mod welcome;
 #[cfg(feature = "whatsapp-web")]
 mod whatsapp_gate;
 
