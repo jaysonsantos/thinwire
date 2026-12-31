@@ -285,6 +285,13 @@ pub struct ProtocolCapabilities {
     /// The adapter answers `StartCall` and sends `Call` events (ADR 0019).
     /// Only a build with the media devices of a call turns it on.
     pub calls: bool,
+    /// The adapter opens the sound devices of a call (ADR 0020). The app
+    /// opens none, and its pictures have no codec ([`CallMedia::Picture`]).
+    ///
+    /// [`CallMedia::Picture`]: crate::call::CallMedia::Picture
+    pub adapter_call_sound: bool,
+    /// Calls have sound and no picture.
+    pub voice_calls_only: bool,
 }
 
 /// What a user can do with one message, by protocol. The message menu shows
@@ -941,6 +948,13 @@ pub enum AdapterCommand {
         call: u64,
         muted: bool,
     },
+    /// The sound devices of the settings, for an adapter that opens them
+    /// (`adapter_call_sound`). It comes before each start and answer, and
+    /// when the user changes a device.
+    SetCallSound {
+        protocol: ProtocolId,
+        sound: thinwire_ipc::CallSound,
+    },
     /// Send the camera of this computer, or stop.
     SetCallCamera {
         protocol: ProtocolId,
@@ -991,6 +1005,7 @@ impl AdapterCommand {
             | Self::EndCall { protocol, .. }
             | Self::SetCallMuted { protocol, .. }
             | Self::SetCallCamera { protocol, .. }
+            | Self::SetCallSound { protocol, .. }
             | Self::React { protocol, .. } => protocol,
             Self::ToAccount { account, .. } => account,
             Self::ConnectDiscord { .. } => ProtocolId::Discord,
@@ -1073,6 +1088,7 @@ impl AdapterCommand {
             | Self::EndCall { protocol, .. }
             | Self::SetCallMuted { protocol, .. }
             | Self::SetCallCamera { protocol, .. }
+            | Self::SetCallSound { protocol, .. }
             | Self::React { protocol, .. } => {
                 *protocol = account;
                 true

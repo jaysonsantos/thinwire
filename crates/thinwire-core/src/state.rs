@@ -3657,11 +3657,45 @@ impl Snapshot {
             .any(|row| row.caps.id == protocol && row.linked() && row.caps.calls)
     }
 
+    fn call_kind(&self, protocol: ProtocolId) -> crate::calls::CallKind {
+        self.accounts
+            .iter()
+            .find(|row| row.caps.id == protocol)
+            .map(|row| crate::calls::CallKind {
+                helper_sound: row.caps.adapter_call_sound,
+                voice_only: row.caps.voice_calls_only,
+            })
+            .unwrap_or_default()
+    }
+
+    /// The header of this chat offers a video call too.
+    #[must_use]
+    pub fn can_video_call(&self, protocol: ProtocolId, conversation_id: &str) -> bool {
+        self.can_call(protocol, conversation_id) && !self.call_kind(protocol).voice_only
+    }
+
+    /// Tell the adapter the sound devices, when it opens them.
+    pub(crate) fn send_call_sound(&mut self, protocol: ProtocolId, devices: &crate::CallDevices) {
+        if self.call_kind(protocol).helper_sound {
+            self.push(AdapterCommand::SetCallSound {
+                protocol,
+                sound: thinwire_protocol::CallSound {
+                    microphone: devices.microphone.clone(),
+                    speaker: devices.speaker.clone(),
+                },
+            });
+        }
+    }
+
     fn apply_call(&mut self, protocol: ProtocolId, update: thinwire_protocol::CallUpdate) {
         let devices = self.call_devices(protocol);
-        let note = self
-            .calls
-            .apply(protocol, update, devices, crate::core::unix_now());
+        let note = self.calls.apply(
+            protocol,
+            update,
+            devices,
+            self.call_kind(protocol),
+            crate::core::unix_now(),
+        );
         if let Some(text) = note.notice {
             self.show_notice(protocol, text);
         }
@@ -3695,6 +3729,10 @@ impl Snapshot {
             && self
                 .conversation(protocol, conversation_id)
                 .is_some_and(|row| !row.is_group && !row.placeholder)
+            && !matches!(
+                self.chat_status(protocol, conversation_id),
+                Some(thinwire_protocol::ChatStatus::Bot)
+            )
     }
 
     pub fn start_call(&mut self, protocol: ProtocolId, conversation_id: &str, video: bool) {
@@ -3702,7 +3740,7 @@ impl Snapshot {
             self.push(AdapterCommand::StartCall {
                 protocol,
                 conversation_id: conversation_id.to_owned(),
-                video,
+                video: video && !self.call_kind(protocol).voice_only,
             });
         }
     }

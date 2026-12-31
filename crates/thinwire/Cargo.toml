@@ -15,6 +15,9 @@ telegram-tdlib = [
   "thinwire-core/telegram-tdlib",
   "thinwire-protocol/telegram-tdlib",
 ]
+# Telegram voice calls through the `thinwire-telegram-calls-helper` process
+# (ADR 0020). The app does not link the media library.
+telegram-calls = ["telegram-tdlib"]
 slack-oauth = ["thinwire-core/slack-oauth", "thinwire-protocol/slack-oauth"]
 # WhatsApp through the `thinwire-whatsapp-helper` process (ADR 0013). The
 # app does not link the AGPL client: it talks to the helper over a pipe.

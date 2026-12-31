@@ -14,11 +14,18 @@
 //! A change to a wire type that an older peer cannot read must raise
 //! [`PROTOCOL_VERSION`].
 
+mod call_pipe;
 mod frame;
+mod pictures;
 mod secret;
 mod wire;
 
+pub use call_pipe::{
+    CALL_PIPE_VERSION, CallBytes, CallOrder, CallProtocol, CallReport, CallServer, CallServerKind,
+    CallSound, CallStart,
+};
 pub use frame::{FrameError, FrameReader, MAX_LINE_BYTES, decode, encode, write_line};
+pub use pictures::{Picture, PictureLink, picture_bytes};
 pub use secret::SecretText;
 pub use wire::{
     AppLine, HelperLine, HelperRefusal, PROTOCOL_VERSION, WireAccountState, WireArrival, WireAudio,

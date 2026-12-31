@@ -64,6 +64,7 @@ pub struct CoreConfig {
     memory_secrets: bool,
     clock: Clock,
     helpers: Option<HelperBuilder>,
+    telegram_calls: Option<thinwire_protocol::TelegramCalls>,
 }
 
 impl std::fmt::Debug for CoreConfig {
@@ -112,6 +113,7 @@ impl CoreConfig {
             memory_secrets: false,
             clock: Clock::System,
             helpers: None,
+            telegram_calls: None,
         }
     }
 
@@ -128,6 +130,13 @@ impl CoreConfig {
     #[must_use]
     pub fn with_helper_builder(mut self, builder: HelperBuilder) -> Self {
         self.helpers = Some(builder);
+        self
+    }
+
+    /// Make and take Telegram voice calls with the call helper (ADR 0020).
+    #[must_use]
+    pub fn with_telegram_calls(mut self, calls: thinwire_protocol::TelegramCalls) -> Self {
+        self.telegram_calls = Some(calls);
         self
     }
 
@@ -255,6 +264,16 @@ fn log_send_answer_at_close(event: &AdapterEvent) {
     }
 }
 
+impl Core {
+    /// Tell the adapter of the call that runs the sound devices.
+    fn send_call_sound(&mut self) {
+        if let Some(call) = self.state.call() {
+            self.state
+                .send_call_sound(call.protocol, self.settings.call_devices());
+        }
+    }
+}
+
 /// How long the core waits for the adapter to end an account after the
 /// user unlinked it. The helpers wait 5 s for the service.
 const UNLINK_WAIT: Duration = Duration::from_secs(30);
@@ -329,10 +348,26 @@ impl Core {
             Arc::clone(&secrets) as Arc<dyn SlackSecretVault>,
             Arc::clone(&whatsapp_phone),
             replacements,
+            config.telegram_calls.clone(),
             Some(factory),
         );
+        let telegram_calls = config
+            .telegram_calls
+            .as_ref()
+            .filter(|calls| {
+                thinwire_protocol::TelegramAdapter::uses_tdlib_hook() && calls.installed()
+            })
+            .map(thinwire_protocol::TelegramCalls::has_pictures);
         let mut core = Self::with_host(runtime, config, secrets, whatsapp_phone, host);
         core.account_stores = stores;
+        // Before the other accounts: they copy the row of account 0.
+        for row in &mut core.state.accounts {
+            if row.caps.id.is(ProtocolKind::Telegram) {
+                row.caps.calls = telegram_calls.is_some();
+                row.caps.adapter_call_sound = telegram_calls.is_some();
+                row.caps.voice_calls_only = telegram_calls == Some(false);
+            }
+        }
         core.restore_accounts();
         core
     }
@@ -1259,13 +1294,21 @@ impl Core {
                 protocol,
                 conversation_id,
                 video,
-            } => self.state.start_call(protocol, &conversation_id, video),
-            Intent::AnswerCall { video } => self.state.answer_call(video),
+            } => {
+                self.state
+                    .send_call_sound(protocol, self.settings.call_devices());
+                self.state.start_call(protocol, &conversation_id, video);
+            }
+            Intent::AnswerCall { video } => {
+                self.send_call_sound();
+                self.state.answer_call(video);
+            }
             Intent::EndCall => self.state.end_call(),
             Intent::SetCallMuted(muted) => self.state.set_call_muted(muted),
             Intent::SetCallCamera(on) => self.state.set_call_camera(on),
             Intent::SetCallDevice { kind, device } => {
                 self.settings.set_call_device(kind, device);
+                self.send_call_sound();
             }
             Intent::SetUnreadBadge(on) => self.settings.set_unread_badge(on),
             Intent::SetLocalControl(on) => self.settings.set_local_control(on),

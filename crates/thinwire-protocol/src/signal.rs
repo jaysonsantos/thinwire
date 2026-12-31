@@ -34,6 +34,8 @@ const CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_search: false,
     mark_read: true,
     calls: false,
+    adapter_call_sound: false,
+    voice_calls_only: false,
 };
 
 /// File name of the Signal helper program, without `.exe`.
@@ -182,6 +184,8 @@ const HELPER_CAPABILITIES: ProtocolCapabilities = ProtocolCapabilities {
     message_search: false,
     mark_read: true,
     calls: false,
+    adapter_call_sound: false,
+    voice_calls_only: false,
 };
 
 /// The Signal adapter of a `signal-local` build: it runs the AGPL client in
