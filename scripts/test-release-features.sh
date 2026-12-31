@@ -17,7 +17,8 @@ cd "$(dirname "$script_dir")"
 # The MIT app with the release protocol features. No AGPL crate is in this
 # build: the WhatsApp and Signal clients are behind the helper adapters.
 # `video` (ADR 0015) plays clips through GStreamer: the dev shell has it.
-release_features=(telegram-tdlib slack-oauth discord-bot whatsapp-web signal-local video)
+# Also test the app side of Telegram calls. Only local builds ship the helper.
+release_features=(telegram-tdlib telegram-calls slack-oauth discord-bot whatsapp-web signal-local video)
 app_packages=(-p thinwire -p thinwire-core -p thinwire-protocol -p thinwire-ipc)
 app_features="$(printf 'thinwire/%s,' "${release_features[@]}")"
 app_features="${app_features%,}"
