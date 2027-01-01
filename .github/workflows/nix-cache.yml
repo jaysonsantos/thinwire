@@ -33,12 +33,12 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
       # The Cachix daemon also uploads intermediate Rust libraries, which
       # are build inputs and do not appear in the final package's closure.
-      - name: Build the app and both helpers
+      - name: Build the app and its helpers
         env:
           SYSTEM: ${{ matrix.system }}
         run: |
           nix build --accept-flake-config ".#packages.$SYSTEM.default"
-          for program in thinwire thinwire-whatsapp-helper thinwire-signal-helper; do
+          for program in thinwire thinwire-whatsapp-helper thinwire-signal-helper thinwire-telegram-calls-helper; do
             test -x "result/bin/$program"
           done
           result/bin/thinwire --help >/dev/null
