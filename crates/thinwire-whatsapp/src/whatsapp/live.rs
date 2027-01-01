@@ -1435,9 +1435,9 @@ impl WhatsAppSender for LiveSender {
             let reference = |class| MediaRef {
                 class,
                 direct_path: upload.direct_path.clone(),
-                media_key: upload.media_key.to_vec(),
-                file_sha256: upload.file_sha256.to_vec(),
-                file_enc_sha256: upload.file_enc_sha256.to_vec(),
+                media_key: upload.media_key.as_bytes().to_vec(),
+                file_sha256: upload.file_sha256.as_bytes().to_vec(),
+                file_enc_sha256: upload.file_enc_sha256.as_bytes().to_vec(),
                 file_length: upload.file_length,
                 mime: file.mime().to_string(),
             };
@@ -1476,10 +1476,10 @@ impl WhatsAppSender for LiveSender {
                     image.url = Some(upload.url);
                     image.mimetype = Some(file.mime().to_string());
                     image.caption = caption;
-                    image.file_sha256 = Some(upload.file_sha256.to_vec());
+                    image.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
                     image.file_length = Some(upload.file_length);
-                    image.media_key = Some(upload.media_key.to_vec());
-                    image.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+                    image.media_key = Some(upload.media_key.as_bytes().to_vec());
+                    image.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
                     image.direct_path = Some(upload.direct_path);
                     image.media_key_timestamp = Some(upload.media_key_timestamp);
                     message.image_message = MessageField::some(image);
@@ -1489,13 +1489,14 @@ impl WhatsAppSender for LiveSender {
                     video.url = Some(upload.url);
                     video.mimetype = Some(file.mime().to_string());
                     video.caption = caption;
-                    video.file_sha256 = Some(upload.file_sha256.to_vec());
+                    video.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
                     video.file_length = Some(upload.file_length);
-                    video.media_key = Some(upload.media_key.to_vec());
-                    video.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+                    video.media_key = Some(upload.media_key.as_bytes().to_vec());
+                    video.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
                     video.direct_path = Some(upload.direct_path);
                     video.media_key_timestamp = Some(upload.media_key_timestamp);
-                    video.streaming_sidecar = upload.streaming_sidecar;
+                    video.streaming_sidecar =
+                        upload.streaming_sidecar.map(|sidecar| sidecar.into_vec());
                     message.video_message = MessageField::some(video);
                 }
             }
@@ -1876,7 +1877,12 @@ mod tests {
             SendFailure::Unlinked
         );
         assert_eq!(
-            classify_send_error(&SendError::InvalidRequest("111@s.whatsapp.net".into())),
+            classify_send_error(&SendError::InvalidRequest(
+                whatsapp_rust::error::InvalidSendRequest::InvalidKeyFieldValue {
+                    field: whatsapp_rust::error::KeyField::RemoteJid,
+                    value: "111@s.whatsapp.net".into(),
+                }
+            )),
             SendFailure::Rejected
         );
         let debug = format!("{:?}", SendFailure::Rejected);
