@@ -1,7 +1,7 @@
 //! The file steps of the Windows install: unpack a verified archive, and
 //! put its files in the place of the installed files.
 //!
-//! The Windows archive is flat: `thinwire.exe`, the two helpers, the
+//! The Windows archive is flat: `thinwire.exe`, the three helpers, the
 //! GStreamer libraries, `BUILD_ID`, `LICENSE`, and the folders
 //! `gstreamer-1.0` and `THIRD_PARTY_NOTICES`. The installer moves each
 //! installed entry with the name of a new entry into `.thinwire-update/previous`,
