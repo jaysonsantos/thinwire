@@ -28,6 +28,7 @@ use super::inbox::{
     Voice, WaContact, WaMessage, WaReaction,
 };
 use super::link::{Callbacks, LinkBackend, StartError, Started};
+use super::lottie;
 use super::path::{
     prepare_session_dir, remove_device_store, restrict_store_file, revoked_marker,
     whatsapp_device_store_path,
@@ -699,25 +700,24 @@ fn fits(length: Option<u64>, max: u64) -> bool {
 }
 
 /// The sticker of a sticker message, when the app can draw it: a WebP or a
-/// PNG image of [`STICKER_DOWNLOAD_MAX`] or less. An animated sticker shows
-/// its first picture. A Lottie sticker is not an image, so its row keeps
-/// "[sticker]".
+/// PNG image, or a Lottie animation, of [`STICKER_DOWNLOAD_MAX`] or less. An
+/// animated sticker shows one picture.
 fn sticker_of(message: &wa::Message) -> Option<Sticker> {
     let sticker = message.get_base_message().sticker_message.as_option()?;
-    if sticker.is_lottie == Some(true) {
-        return None;
-    }
-    let drawable = sticker
-        .mimetype
-        .as_deref()
-        .is_none_or(|mime| mime == "image/webp" || mime == "image/png");
+    let mime = if sticker.is_lottie == Some(true) {
+        Some(lottie::MIME)
+    } else {
+        sticker.mimetype.as_deref()
+    };
+    let drawable =
+        mime.is_none_or(|mime| ["image/webp", "image/png", lottie::MIME].contains(&mime));
     if !drawable || !fits(sticker.file_length, STICKER_DOWNLOAD_MAX) {
         return None;
     }
     Some(Sticker {
         width: sticker.width.unwrap_or(0),
         height: sticker.height.unwrap_or(0),
-        media: media_ref(MediaClass::Sticker, sticker, sticker.mimetype.as_deref())?,
+        media: media_ref(MediaClass::Sticker, sticker, mime)?,
         photo: false,
     })
 }
@@ -951,7 +951,18 @@ fn forward_source(message: &WaMessage) -> Option<wa::Message> {
             file!(sticker, &picture.media, "image/webp");
             sticker.width = (picture.width > 0).then_some(picture.width);
             sticker.height = (picture.height > 0).then_some(picture.height);
-            out.sticker_message = MessageField::some(sticker);
+            // WhatsApp sends a Lottie sticker in a wrapper of its own.
+            if picture.media.mime == lottie::MIME {
+                sticker.is_lottie = Some(true);
+                sticker.is_animated = Some(true);
+                let mut inner = wa::Message::default();
+                inner.sticker_message = MessageField::some(sticker);
+                let mut wrapper = wa::message::FutureProofMessage::default();
+                wrapper.message = MessageField::some(inner);
+                out.lottie_sticker_message = MessageField::some(wrapper);
+            } else {
+                out.sticker_message = MessageField::some(sticker);
+            }
         }
     } else if let Some(voice) = &message.voice {
         let mut audio = wa::message::AudioMessage::default();
@@ -1518,15 +1529,15 @@ impl WhatsAppSender for LiveSender {
                 .await
                 .map_err(|_| ())?;
             match media.class {
-                // An animated sticker becomes its first picture, and a
-                // large one becomes smaller, so the image fits one line.
-                MediaClass::Sticker => tokio::task::spawn_blocking(move || {
-                    thinwire_protocol::photo_resize::sticker_from_bytes(&bytes)
-                })
-                .await
-                .map_err(|_| ())?
-                .filter(|bytes| bytes.len() <= MEDIA_MAX_BYTES)
-                .ok_or(()),
+                // An animated sticker becomes one picture, and a large one
+                // becomes smaller, so the image fits one line.
+                MediaClass::Sticker => {
+                    tokio::task::spawn_blocking(move || lottie::sticker_image(&bytes))
+                        .await
+                        .map_err(|_| ())?
+                        .filter(|bytes| bytes.len() <= MEDIA_MAX_BYTES)
+                        .ok_or(())
+                }
                 // A photo crosses the pipe as an image that fits one line.
                 MediaClass::Image => tokio::task::spawn_blocking(move || {
                     thinwire_protocol::photo_resize::photo_from_bytes(&bytes)
@@ -2232,10 +2243,10 @@ mod tests {
         );
     }
 
-    /// A WebP sticker can be drawn, also an animated one. A Lottie sticker
-    /// and a large file cannot: their rows keep "[sticker]".
+    /// A WebP and a Lottie sticker can be drawn, also an animated one. A
+    /// large file cannot: its row keeps "[sticker]".
     #[test]
-    fn only_a_small_image_sticker_downloads() {
+    fn only_a_small_sticker_downloads() {
         let with = |edit: fn(&mut wa::message::StickerMessage)| {
             let mut sticker = wa::message::StickerMessage::default();
             downloadable!(sticker);
@@ -2256,24 +2267,23 @@ mod tests {
         // An animated sticker can be larger than one line of the pipe: the
         // helper sends its first picture.
         assert!(sticker_of(&with(|sticker| sticker.file_length = Some(900_000))).is_some());
-        assert!(sticker_of(&with(|sticker| sticker.is_lottie = Some(true))).is_none());
         assert!(sticker_of(&with(|sticker| sticker.file_length = Some(10_000_000))).is_none());
         assert!(sticker_of(&with(|sticker| sticker.media_key = None)).is_none());
-        // A Lottie sticker in its wrapper is a row with the label. Before
-        // this change the row did not show at all.
+        // A Lottie sticker comes in a wrapper, and a forward keeps both.
         let mut lottie = wa::Message::default();
         lottie.lottie_sticker_message =
             whatsapp_rust::waproto::protobuf::MessageField::some(wrapped(with(|sticker| {
                 sticker.is_lottie = Some(true)
             })));
         assert_eq!(body_of(&lottie).as_deref(), Some("[sticker]"));
-        assert!(picture_of(&lottie).is_none());
-        assert!(
-            sticker_of(&with(
-                |sticker| sticker.mimetype = Some("application/was".into())
-            ))
-            .is_none()
-        );
+        assert!(!lost_media(&lottie));
+        let drawn = picture_of(&lottie).expect("a Lottie sticker");
+        assert_eq!(drawn.media.mime, lottie::MIME);
+        let forward = forward_source(&cached(lottie)).expect("a forward");
+        assert!(forward.lottie_sticker_message.is_set() && !forward.sticker_message.is_set());
+        let inner = forward.get_base_message().sticker_message.as_option();
+        assert_eq!(inner.and_then(|sticker| sticker.is_lottie), Some(true));
+        assert!(sticker_of(&with(|sticker| sticker.mimetype = Some("video/mp4".into()))).is_none());
         assert!(sticker_of(&wa::Message::text("hi")).is_none());
     }
 
