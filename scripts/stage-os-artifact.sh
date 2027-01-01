@@ -6,10 +6,11 @@
 # variable is set. Developer ID uses a secure timestamp. An empty variable
 # keeps the ad-hoc signature. Linux and Windows: flat binaries plus notices.
 #
-# The payload has three programs (ADR 0013): the MIT app, and next to it
-# the AGPL-3.0-only WhatsApp helper and the AGPL-3.0-only Signal helper. The
-# app does not link a helper. The AGPL text and the offer of the helper
-# source ship with each one.
+# The payload has four programs: the MIT app, and next to it the
+# AGPL-3.0-only WhatsApp helper and the AGPL-3.0-only Signal helper (ADR
+# 0013), and the Telegram call helper, which links the LGPL-3.0-only ntgcalls
+# (ADR 0020). The app does not link a helper. The license texts and the offer
+# of the helper source ship with each one.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -151,9 +152,11 @@ else
   bin=dist/thinwire
 fi
 
-# The AGPL helpers, their license, their source offers, and the notices of
-# the protocol code (ADR 0013). The same script runs in pull-request CI.
-helper_names=(thinwire-whatsapp-helper thinwire-signal-helper)
+# The helpers, their licenses, their source offers, and the notices of the
+# protocol code (ADR 0013, 0020). The same script runs in pull-request CI.
+agpl_helper_names=(thinwire-whatsapp-helper thinwire-signal-helper)
+calls_helper_name=thinwire-telegram-calls-helper
+helper_names=("${agpl_helper_names[@]}" "$calls_helper_name")
 "$script_dir/stage-helper.sh" dist "$bin"
 
 if [[ "$(uname -s)" == "Linux" ]]; then
@@ -683,6 +686,9 @@ sign_macos_app() {
   # the entitlements that a target already has.
   codesign --force --sign - --entitlements crates/thinwire/assets/entitlements.plist \
     "$app/Contents/MacOS/thinwire"
+  # The Telegram call helper opens the microphone itself (ADR 0020).
+  codesign --force --sign - --entitlements crates/thinwire/assets/entitlements-telegram-calls.plist \
+    "$app/Contents/MacOS/${calls_helper_name}"
   if [[ -n "${MACOS_SIGNING_P12:-}" ]]; then
     echo "macOS signing: stable identity"
     import_macos_signing_identity
@@ -789,7 +795,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
       exit 1
     fi
   done
-  for helper_name in "${helper_names[@]}"; do
+  for helper_name in "${agpl_helper_names[@]}"; do
     if [[ ! -f "$app/Contents/Resources/THIRD_PARTY_NOTICES/${helper_name}-AGPL-3.0.txt" || ! -f "$app/Contents/Resources/THIRD_PARTY_NOTICES/${helper_name}-SOURCE.md" ]]; then
       echo "::error::Thinwire.app Resources are missing the AGPL text or the source offer of ${helper_name}."
       exit 1
@@ -798,6 +804,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   # A build with the `video` feature links GStreamer. Copy its runtime into
   # the app before the signature (ADR 0015). Other builds stay as they are.
   "${script_dir}/bundle-gstreamer-macos.sh" "$app"
+  # The Telegram call helper links ntgcalls as a shared library (ADR 0020).
+  "${script_dir}/bundle-ntgcalls-macos.sh" "$app"
   leftover="$(find dist -mindepth 1 -maxdepth 1 ! -name 'Thinwire.app' -print)"
   if [[ -n "$leftover" ]]; then
     echo "::error::macOS payload must be only Thinwire.app."
@@ -815,12 +823,16 @@ if [[ -f dist/thinwire.exe ]]; then
   # A build with the `video` feature links GStreamer. Copy its runtime next
   # to the app (ADR 0015). Other builds stay as they are.
   "${script_dir}/bundle-gstreamer-windows.sh" dist
+  helper_filter=()
+  for helper_name in "${helper_names[@]}"; do
+    helper_filter+=(! -name "${helper_name}.exe")
+  done
   leftover="$(find dist -mindepth 1 -maxdepth 1 \
-    ! -name 'thinwire.exe' ! -name "${helper_names[0]}.exe" ! -name "${helper_names[1]}.exe" \
+    ! -name 'thinwire.exe' "${helper_filter[@]}" \
     ! -name '*.dll' ! -name 'gstreamer-1.0' \
     ! -name 'LICENSE' ! -name 'THIRD_PARTY_NOTICES' ! -name 'BUILD_ID' -print)"
   if [[ -n "$leftover" ]]; then
-    echo "::error::Windows payload must be only thinwire.exe, ${helper_names[0]}.exe, ${helper_names[1]}.exe, the GStreamer runtime, LICENSE, THIRD_PARTY_NOTICES, and BUILD_ID."
+    echo "::error::Windows payload must be only thinwire.exe, the helpers (${helper_names[*]}), the GStreamer runtime, LICENSE, THIRD_PARTY_NOTICES, and BUILD_ID."
     printf '%s\n' "$leftover"
     exit 1
   fi
@@ -908,11 +920,15 @@ with tarfile.open(archive, "r:gz") as tf:
     if not has_license or not has_notice or not has_font_notice:
         raise SystemExit(f"{archive} is missing LICENSE, the TDLib notice, or the Inter OFL")
 
-    # ADR 0013: one WhatsApp helper and one Signal helper next to the app
-    # binary, each with the AGPL text and the source offer, and the notices
-    # of the protocol code.
+    # One of each helper next to the app binary, each with its license text
+    # and the source offer, and the notices of the protocol code (ADR 0013,
+    # 0020).
     binary_dir = norm(binary.name).rpartition("/")[0]
-    for helper_name in ("thinwire-whatsapp-helper", "thinwire-signal-helper"):
+    for helper_name in (
+        "thinwire-whatsapp-helper",
+        "thinwire-signal-helper",
+        "thinwire-telegram-calls-helper",
+    ):
         helpers = [
             m for m in members
             if m.isfile()
@@ -936,6 +952,10 @@ with tarfile.open(archive, "r:gz") as tf:
         "thinwire-whatsapp-helper-SOURCE.md",
         "thinwire-signal-helper-AGPL-3.0.txt",
         "thinwire-signal-helper-SOURCE.md",
+        "thinwire-telegram-calls-helper-SOURCE.md",
+        "ntgcalls-LICENSE-LGPL-3.0.txt",
+        "ntgcalls-GPL-3.0.txt",
+        "ntgcalls-THIRD_PARTY_NOTICES.md",
         "whatsapp-rust-LICENSE-MIT.txt",
         "tdlib-rs-LICENSE-APACHE.txt",
         "twilight-LICENSE-ISC.md",

@@ -34,7 +34,7 @@ chmod -R u+w "$app"
 # A local Nix app loads libraries with ad-hoc signatures from the store.
 # Hardened runtime library validation would reject those libraries.
 sign=(/usr/bin/codesign --force --sign "$identity" --timestamp=none)
-for helper in thinwire-whatsapp-helper thinwire-signal-helper; do
+for helper in thinwire-whatsapp-helper thinwire-signal-helper thinwire-telegram-calls-helper; do
   "${sign[@]}" "$app/Contents/MacOS/$helper"
 done
 "${sign[@]}" --entitlements crates/thinwire/assets/entitlements.plist "$app"

@@ -6,11 +6,19 @@
 # The script checks the SHA-256 of the release. In GitHub Actions the next
 # steps get NTGCALLS_LIB_DIR. Elsewhere the script prints the export line.
 #
+# macOS gets the shared library, and NTGCALLS_DYLIB=1 tells `ntgcalls-sys` so:
+# no linker reads the static one (crates/thinwire-telegram-calls/build.rs).
+# Linux and Windows get the static library.
+#
+# The Windows library uses the static C runtime. Build the helper there with
+# RUSTFLAGS="-C target-feature=+crt-static", so that it has one C runtime.
+#
 # Environment:
 #   NTGCALLS_DIR  where to put the release (default: the user cache folder)
 set -euo pipefail
 
 version=3.0.7
+kind=static
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)
     asset=linux-x86_64
@@ -22,7 +30,12 @@ case "$(uname -s)-$(uname -m)" in
     ;;
   Darwin-arm64)
     asset=macos-arm64
-    sha256=9776715b22f810b13c57a43757ceae562c62779c54e8b683a5d36c0ce52f2140
+    kind=shared
+    sha256=3977496e1e497924991fec215d32fdf3c35545959f4bb622fefb6bd6467d9b70
+    ;;
+  MINGW*-x86_64 | MSYS*-x86_64)
+    asset=windows-x86_64
+    sha256=f2367a3ab9cbe845608fb701cd854b17255edeadbedafb9cb59353d8721d502e
     ;;
   *)
     echo "::error::No pinned ntgcalls release for $(uname -s) $(uname -m)."
@@ -30,11 +43,11 @@ case "$(uname -s)-$(uname -m)" in
     ;;
 esac
 
-dest="${NTGCALLS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/thinwire-build/ntgcalls-${version}}"
+dest="${NTGCALLS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/thinwire-build/ntgcalls-${version}-${kind}}"
 if [[ "$(cat "$dest/.sha256" 2>/dev/null || true)" != "$sha256" ]]; then
   work="$(mktemp -d)"
   trap 'rm -rf "$work"' EXIT
-  url="https://github.com/pytgcalls/ntgcalls/releases/download/v${version}/ntgcalls.${asset}-static_libs.zip"
+  url="https://github.com/pytgcalls/ntgcalls/releases/download/v${version}/ntgcalls.${asset}-${kind}_libs.zip"
   curl --fail --silent --show-error --location --retry 3 --output "$work/ntgcalls.zip" "$url"
   if command -v sha256sum >/dev/null 2>&1; then
     got="$(sha256sum "$work/ntgcalls.zip" | cut -d' ' -f1)"
@@ -46,12 +59,26 @@ if [[ "$(cat "$dest/.sha256" 2>/dev/null || true)" != "$sha256" ]]; then
     exit 1
   fi
   mkdir -p "$dest"
-  unzip -qo "$work/ntgcalls.zip" -d "$dest"
+  # The Windows runner image has no `unzip` (see scripts/install-protoc.sh).
+  # `tar.exe` of Windows reads a zip.
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -qo "$work/ntgcalls.zip" -d "$dest"
+  else
+    /c/Windows/System32/tar.exe -xf "$(cygpath -w "$work/ntgcalls.zip")" -C "$(cygpath -w "$dest")"
+  fi
   printf '%s\n' "$sha256" >"$dest/.sha256"
 fi
 
+# The linker of Windows needs a Windows path: C:/..., not /c/...
+if command -v cygpath >/dev/null 2>&1; then
+  dest="$(cygpath -m "$dest")"
+fi
+settings=("NTGCALLS_LIB_DIR=${dest}/lib")
+if [[ "$kind" == shared ]]; then
+  settings+=("NTGCALLS_DYLIB=1")
+fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
-  echo "NTGCALLS_LIB_DIR=${dest}/lib" >>"$GITHUB_ENV"
+  printf '%s\n' "${settings[@]}" >>"$GITHUB_ENV"
 else
-  echo "export NTGCALLS_LIB_DIR=${dest}/lib"
+  printf 'export %s\n' "${settings[@]}"
 fi
