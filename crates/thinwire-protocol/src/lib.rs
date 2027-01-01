@@ -357,6 +357,7 @@ mod tests {
             build.features,
             [
                 "telegram-tdlib",
+                "telegram-calls",
                 "whatsapp-web",
                 "signal-local",
                 "discord-bot",
@@ -369,6 +370,12 @@ mod tests {
                 "cargo build --release -p thinwire-whatsapp --features whatsapp-web --bin thinwire-whatsapp-helper"
             ),
             "the release builds the WhatsApp helper as its own program"
+        );
+        assert!(
+            release.contains(
+                "cargo build --release -p thinwire-telegram-calls --features telegram-calls --bin thinwire-telegram-calls-helper"
+            ),
+            "the release builds the Telegram call helper as its own program"
         );
         assert!(
             release.contains(
