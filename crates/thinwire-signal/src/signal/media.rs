@@ -56,11 +56,16 @@ pub(super) enum Kind {
     File,
 }
 
+/// A still image: it shows as the photo of its row.
+pub(super) fn is_photo_mime(content: &str) -> bool {
+    content.starts_with("image/") && !thinwire_protocol::is_gif_mime(content)
+}
+
 pub(super) fn kind(pointer: &AttachmentPointer) -> Kind {
     let content = pointer.content_type.as_deref().unwrap_or("");
     if thinwire_protocol::is_gif_mime(content) {
         Kind::Gif
-    } else if content.starts_with("image/") {
+    } else if is_photo_mime(content) {
         Kind::Photo
     } else if content.starts_with("video/") {
         if pointer.flags.unwrap_or(0) & GIF_FLAG != 0 {
@@ -254,6 +259,30 @@ impl MediaBook {
         }
     }
 
+    /// [`Self::dress`] for a message that this app sent. `photo` is the
+    /// first photo of its files, so the row does not download it. With no
+    /// `photo`, the app cannot draw the file, and a download would give the
+    /// same bytes: the row keeps its label.
+    pub(super) fn dress_sent(
+        &self,
+        message: &mut ChatMessage,
+        attachments: &[AttachmentPointer],
+        caption: Option<&str>,
+        photo: Option<MessagePhoto>,
+    ) {
+        if attachments
+            .iter()
+            .any(|pointer| kind(pointer) == Kind::Photo)
+        {
+            let mut book = self.lock();
+            let state = photo.map_or(PhotoState::Failed, PhotoState::Ready);
+            book.photos.insert(message.id.clone(), state);
+            book.order.push_back(message.id.clone());
+            trim(&mut book);
+        }
+        self.dress(message, attachments, caption, None);
+    }
+
     /// The chats that have a photo download that waits.
     pub(super) fn waiting_chats(&self) -> Vec<String> {
         self.lock().waiting.keys().cloned().collect()
@@ -389,8 +418,8 @@ fn trim(book: &mut Book) {
     }
 }
 
-/// The photo that crosses the pipe, from the downloaded file.
-fn photo_from_bytes(bytes: &[u8]) -> Option<MessagePhoto> {
+/// The photo that crosses the pipe, from the file.
+pub(super) fn photo_from_bytes(bytes: &[u8]) -> Option<MessagePhoto> {
     thinwire_protocol::photo_resize::photo_from_bytes(bytes)
 }
 
