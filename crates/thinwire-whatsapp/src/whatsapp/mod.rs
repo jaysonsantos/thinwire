@@ -21,6 +21,8 @@ mod cipher;
 mod live;
 #[cfg(feature = "whatsapp-web")]
 mod live_call;
+#[cfg(feature = "whatsapp-web")]
+mod lottie;
 
 pub use path::{
     SessionLock, SessionLockError, clear_voice_files, lock_session, set_account, set_session_dir,
