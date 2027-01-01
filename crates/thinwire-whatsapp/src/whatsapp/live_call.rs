@@ -57,7 +57,7 @@ pub(super) fn news_of(event: &Event) -> Option<CallNews> {
 fn action_news(call: &IncomingCall) -> Option<CallNews> {
     // A call from a time with no connection. The library says that it was
     // missed.
-    if call.offline || call.call_ended {
+    if call.offline || call.is_call_ended() {
         return None;
     }
     let caller = || call.from.to_non_ad().to_string();
